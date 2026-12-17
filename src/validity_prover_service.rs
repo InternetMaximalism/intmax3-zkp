@@ -1331,7 +1331,9 @@ struct ParsedReceipt {
     status: u64,
     block_number: u64,
     block_hash: Bytes32,
-    to: Address,
+    /// State roots of the `Finalized` logs emitted BY THE CONFIGURED ROLLUP in this transaction.
+    /// The receipt's outer `to` is deliberately not kept: see
+    /// `validate_l1_finalization_evidence_at_position`.
     finalized_roots: Vec<Bytes32>,
 }
 
@@ -1777,12 +1779,19 @@ fn validate_l1_finalization_evidence_at_position(
             "transaction receipt changed during read-back (possible reorg)",
         ));
     }
-    if receipt.transaction_hash != transaction_hash
-        || receipt.status != 1
-        || receipt.to != config.rollup
-    {
+    // SECURITY: the outer destination of the transaction is NOT authority. `IntmaxRollup.finalize`
+    // is permissionless and the proof bytes are public once posted, so anyone can finalize the
+    // candidate through a contract, a multicall, a 4337 account or a constructor (`to` absent).
+    // Requiring `receipt.to == rollup` let one such outsider transaction leave the candidate
+    // unacknowledgeable for ever: the producer's own call then emits nothing (already finalized)
+    // and no later candidate could be proved. What identifies the finalization is the `Finalized`
+    // log emitted by the configured rollup (`parse_receipt` keeps only that address's logs), the
+    // rollup's pinned runtime-code hash, and the getters read at the same durable head below
+    // (`isFinalizedStateRoot`, latest finalized block and root). The public validity publisher
+    // already treats the outer fields this way.
+    if receipt.transaction_hash != transaction_hash || receipt.status != 1 {
         return Err(l1_rejected(
-            "receipt hash/status/destination does not identify a successful direct rollup finalization",
+            "receipt hash/status does not identify a successful finalization transaction",
         ));
     }
     if !receipt
@@ -2070,12 +2079,6 @@ fn parse_receipt(json: &str, rollup: Address) -> Result<ParsedReceipt, ValidityP
     let status = parse_quantity_field(object, "status")?;
     let block_number = parse_quantity_field(object, "blockNumber")?;
     let block_hash = parse_bytes32_field(object, "blockHash")?;
-    let to = object
-        .get("to")
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| l1_rejected("receipt has no direct destination address"))?
-        .parse::<Address>()
-        .map_err(|e| l1_rejected(&format!("parse receipt destination: {e}")))?;
     let logs = object
         .get("logs")
         .and_then(serde_json::Value::as_array)
@@ -2126,7 +2129,6 @@ fn parse_receipt(json: &str, rollup: Address) -> Result<ParsedReceipt, ValidityP
         status,
         block_number,
         block_hash,
-        to,
         finalized_roots,
     })
 }
@@ -3182,7 +3184,6 @@ mod l1_evidence_tests {
             status: 1,
             block_number: 100,
             block_hash: word(100),
-            to: rollup(),
             finalized_roots: vec![root],
         };
         L1FinalizationEvidence {
@@ -3458,6 +3459,49 @@ mod l1_evidence_tests {
             )
             .is_err()
         );
+    }
+
+    /// `finalize` is permissionless: a finalization sent through a contract (outer `to` is the
+    /// wrapper) or from a constructor (outer `to` is null) must still be acknowledged, because the
+    /// producer's own later call emits nothing. Only the configured rollup's own log counts.
+    #[test]
+    fn finalization_through_a_wrapper_or_a_constructor_is_acknowledged() {
+        let root = word(7);
+        let tx = word(9);
+        let wrapper = Address::from_u32_slice(&[0x9999_9999; 5]).expect("address");
+        let log = |emitter: Address, state_root: Bytes32| {
+            serde_json::json!({
+                "address": emitter.to_hex(),
+                "topics": [FINALIZED_EVENT_TOPIC, word(1).to_hex()],
+                "data": state_root.to_hex(),
+            })
+        };
+        for outer_to in [
+            serde_json::Value::String(wrapper.to_hex()),
+            serde_json::Value::Null,
+        ] {
+            let json = serde_json::json!({
+                "transactionHash": tx.to_hex(),
+                "status": "0x1",
+                "blockNumber": "0x64",
+                "blockHash": word(100).to_hex(),
+                "to": outer_to,
+                "logs": [log(wrapper, word(8)), log(rollup(), root)],
+            })
+            .to_string();
+            let receipt = parse_receipt(&json, rollup()).expect("receipt parses");
+            // The wrapper's own look-alike event is not evidence.
+            assert_eq!(receipt.finalized_roots, vec![root]);
+            let mut via_wrapper = evidence(root, tx);
+            via_wrapper.first_receipt = receipt.clone();
+            via_wrapper.second_receipt = receipt;
+            validate_l1_finalization_evidence(&via_wrapper, &config(), tx, root, 7)
+                .expect("a third-party finalization of the candidate root is acknowledged");
+            // The same transaction is no evidence for another root.
+            assert!(
+                validate_l1_finalization_evidence(&via_wrapper, &config(), tx, word(8), 7).is_err()
+            );
+        }
     }
 
     #[test]

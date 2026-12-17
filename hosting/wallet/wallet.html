@@ -108,7 +108,7 @@
 
 <script type="module">
 const $ = (id) => document.getElementById(id);
-const log = (m, cls='') => { const l=$('log'); l.innerHTML += `\n${cls?`[${cls}] `:''}${m}`; l.scrollTop = l.scrollHeight; };
+const log = (m, cls='') => { const l=$('log'); l.appendChild(document.createTextNode(`\n${cls?`[${cls}] `:''}${m}`)); l.scrollTop = l.scrollHeight; };
 const worker = new Worker('./wallet-worker.js', { type: 'module' });
 const buttons = ['btnKeygen','btnGenesis','btnSign','btnImport','btnBalance','btnSend','btnCosign','btnFinalize'];
 const setEnabled = (on) => buttons.forEach(b => { $(b).disabled = !on; });

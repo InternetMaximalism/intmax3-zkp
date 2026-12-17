@@ -5,7 +5,7 @@
   "lib/polygon-plonky2": {
     "branch": {
       "name": "main",
-      "rev": "497be5286fb8d2b69627db44f74fa4345d0c9527"
+      "rev": "9ce4cf346212c1ac130d24f84a183c3e9f8f2cd2"
     }
   }
 }

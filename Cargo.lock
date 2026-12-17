@@ -1399,27 +1399,14 @@ dependencies = [
  "num-bigint 0.4.6",
  "num-complex",
  "once_cell",
- "p3-air 0.4.3",
- "p3-air 0.5.3",
+ "p3-air",
  "p3-baby-bear",
  "p3-batch-stark",
- "p3-challenger 0.4.2",
- "p3-commit 0.4.2",
- "p3-dft 0.4.2",
- "p3-field 0.4.3",
  "p3-field 0.5.3",
- "p3-fri 0.4.2",
- "p3-goldilocks",
  "p3-lookup",
- "p3-matrix 0.4.3",
  "p3-matrix 0.5.3",
- "p3-maybe-rayon 0.4.3",
- "p3-merkle-tree 0.4.2",
- "p3-poseidon2 0.4.2",
  "p3-poseidon2-air",
- "p3-symmetric 0.4.2",
  "p3-symmetric 0.5.3",
- "p3-uni-stark 0.4.2",
  "plonky2",
  "plonky2_bn254",
  "plonky2_keccak",
@@ -1819,16 +1806,6 @@ dependencies = [
 
 [[package]]
 name = "p3-air"
-version = "0.4.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "daee3082e2ca0db2ac876c43c9c8fd53204b0fcb95cfe7258d21f4a925ad82c4"
-dependencies = [
- "p3-field 0.4.3",
- "p3-matrix 0.4.3",
-]
-
-[[package]]
-name = "p3-air"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c824e8d7c7ddf208b742eac8d48e0b2d52d22fa013578a7762bf6931dbab1f46"
@@ -1861,14 +1838,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9123efa7645acd6d0a3f61b56823e306551dfb8566c070595e4a59cfb7c3cb54"
 dependencies = [
  "hashbrown 0.16.1",
- "p3-air 0.5.3",
+ "p3-air",
  "p3-challenger 0.5.3",
- "p3-commit 0.5.3",
+ "p3-commit",
  "p3-field 0.5.3",
  "p3-lookup",
  "p3-matrix 0.5.3",
  "p3-maybe-rayon 0.5.3",
- "p3-uni-stark 0.5.3",
+ "p3-uni-stark",
  "p3-util 0.5.3",
  "serde",
  "tracing",
@@ -1900,21 +1877,6 @@ dependencies = [
  "p3-symmetric 0.5.3",
  "p3-util 0.5.3",
  "tracing",
-]
-
-[[package]]
-name = "p3-commit"
-version = "0.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "498211e7b9a0f8366b410b4a9283ae82ff2fc91f473b1c5816aa6e90e74b125d"
-dependencies = [
- "itertools 0.14.0",
- "p3-challenger 0.4.2",
- "p3-dft 0.4.2",
- "p3-field 0.4.3",
- "p3-matrix 0.4.3",
- "p3-util 0.4.3",
- "serde",
 ]
 
 [[package]]
@@ -1992,33 +1954,14 @@ dependencies = [
 
 [[package]]
 name = "p3-fri"
-version = "0.4.2"
-dependencies = [
- "itertools 0.14.0",
- "p3-challenger 0.4.2",
- "p3-commit 0.4.2",
- "p3-dft 0.4.2",
- "p3-field 0.4.3",
- "p3-interpolation 0.4.3",
- "p3-matrix 0.4.3",
- "p3-maybe-rayon 0.4.3",
- "p3-util 0.4.3",
- "rand 0.9.4",
- "serde",
- "thiserror",
- "tracing",
-]
-
-[[package]]
-name = "p3-fri"
 version = "0.5.3"
 dependencies = [
  "itertools 0.14.0",
  "p3-challenger 0.5.3",
- "p3-commit 0.5.3",
+ "p3-commit",
  "p3-dft 0.5.3",
  "p3-field 0.5.3",
- "p3-interpolation 0.5.3",
+ "p3-interpolation",
  "p3-matrix 0.5.3",
  "p3-maybe-rayon 0.5.3",
  "p3-util 0.5.3",
@@ -2027,37 +1970,6 @@ dependencies = [
  "spin 0.10.0",
  "thiserror",
  "tracing",
-]
-
-[[package]]
-name = "p3-goldilocks"
-version = "0.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "64716244b5612622d4e78a4f48b74f6d3bb7b4085b7b6b25364b1dfca7198c66"
-dependencies = [
- "num-bigint 0.4.6",
- "p3-challenger 0.4.2",
- "p3-dft 0.4.2",
- "p3-field 0.4.3",
- "p3-mds 0.4.2",
- "p3-poseidon2 0.4.2",
- "p3-symmetric 0.4.2",
- "p3-util 0.4.3",
- "paste",
- "rand 0.9.4",
- "serde",
-]
-
-[[package]]
-name = "p3-interpolation"
-version = "0.4.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f27a3696641a8f4ec990ff8c91862fb4f3b4ff29f589f78005d046023fe3550f"
-dependencies = [
- "p3-field 0.4.3",
- "p3-matrix 0.4.3",
- "p3-maybe-rayon 0.4.3",
- "p3-util 0.4.3",
 ]
 
 [[package]]
@@ -2104,11 +2016,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a9698f0b4875ce5e44665088ced76a5c997e5818fab82cf4d973c83cbe5951ad"
 dependencies = [
  "hashbrown 0.16.1",
- "p3-air 0.5.3",
+ "p3-air",
  "p3-field 0.5.3",
  "p3-matrix 0.5.3",
  "p3-maybe-rayon 0.5.3",
- "p3-uni-stark 0.5.3",
+ "p3-uni-stark",
  "serde",
  "tracing",
 ]
@@ -2186,27 +2098,10 @@ dependencies = [
 
 [[package]]
 name = "p3-merkle-tree"
-version = "0.4.2"
-dependencies = [
- "itertools 0.14.0",
- "p3-commit 0.4.2",
- "p3-field 0.4.3",
- "p3-matrix 0.4.3",
- "p3-maybe-rayon 0.4.3",
- "p3-symmetric 0.4.2",
- "p3-util 0.4.3",
- "rand 0.9.4",
- "serde",
- "thiserror",
- "tracing",
-]
-
-[[package]]
-name = "p3-merkle-tree"
 version = "0.5.3"
 dependencies = [
  "itertools 0.14.0",
- "p3-commit 0.5.3",
+ "p3-commit",
  "p3-field 0.5.3",
  "p3-matrix 0.5.3",
  "p3-maybe-rayon 0.5.3",
@@ -2307,7 +2202,7 @@ dependencies = [
 name = "p3-poseidon2-air"
 version = "0.5.3"
 dependencies = [
- "p3-air 0.5.3",
+ "p3-air",
  "p3-field 0.5.3",
  "p3-matrix 0.5.3",
  "p3-maybe-rayon 0.5.3",
@@ -2341,30 +2236,12 @@ dependencies = [
 
 [[package]]
 name = "p3-uni-stark"
-version = "0.4.2"
-dependencies = [
- "itertools 0.14.0",
- "p3-air 0.4.3",
- "p3-challenger 0.4.2",
- "p3-commit 0.4.2",
- "p3-dft 0.4.2",
- "p3-field 0.4.3",
- "p3-matrix 0.4.3",
- "p3-maybe-rayon 0.4.3",
- "p3-util 0.4.3",
- "serde",
- "thiserror",
- "tracing",
-]
-
-[[package]]
-name = "p3-uni-stark"
 version = "0.5.3"
 dependencies = [
  "itertools 0.14.0",
- "p3-air 0.5.3",
+ "p3-air",
  "p3-challenger 0.5.3",
- "p3-commit 0.5.3",
+ "p3-commit",
  "p3-field 0.5.3",
  "p3-matrix 0.5.3",
  "p3-maybe-rayon 0.5.3",
@@ -2825,21 +2702,21 @@ name = "regev_plonky3"
 version = "0.1.0"
 dependencies = [
  "hashbrown 0.16.1",
- "p3-air 0.5.3",
+ "p3-air",
  "p3-baby-bear",
  "p3-batch-stark",
  "p3-challenger 0.5.3",
- "p3-commit 0.5.3",
+ "p3-commit",
  "p3-dft 0.5.3",
  "p3-field 0.5.3",
- "p3-fri 0.5.3",
+ "p3-fri",
  "p3-keccak",
  "p3-lookup",
  "p3-matrix 0.5.3",
  "p3-maybe-rayon 0.5.3",
- "p3-merkle-tree 0.5.3",
+ "p3-merkle-tree",
  "p3-symmetric 0.5.3",
- "p3-uni-stark 0.5.3",
+ "p3-uni-stark",
  "p3-util 0.5.3",
  "rand 0.10.1",
  "rand_chacha 0.10.0",

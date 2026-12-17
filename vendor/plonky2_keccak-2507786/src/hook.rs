@@ -40,7 +40,10 @@ impl<F: RichField + Extendable<D>, C: GenericConfig<D, F = F> + 'static, const D
 where
     <C as GenericConfig<D>>::Hasher: AlgebraicHasher<F>,
 {
-    #[cfg(not(feature = "not-constrain-keccak"))]
+    // SECURITY: there is exactly one `constrain`. The upstream `not-constrain-keccak` feature
+    // replaced it with an empty body, which leaves every `builder.keccak256` output a free
+    // witness; Cargo features are additive across the dependency graph, so the switch is removed
+    // here rather than left for a build flag to turn on.
     fn constrain(&self, builder: &mut CircuitBuilder<F, D>) {
         use crate::generators::stark_proof_generator::Keccak256StarkProofGenerator;
         use plonky2::iop::generator::{SimpleGenerator as _, WitnessGeneratorRef};
@@ -53,9 +56,6 @@ where
         }
         builder.add_generators(vec![WitnessGeneratorRef::new(generator.adapter())]);
     }
-
-    #[cfg(feature = "not-constrain-keccak")]
-    fn constrain(&self, _builder: &mut CircuitBuilder<F, D>) {}
 
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self

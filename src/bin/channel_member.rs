@@ -1349,6 +1349,16 @@ where
             controlled.slot, record.member_count
         ));
     }
+    // SECURITY: a delegate join posts no block, so its head never carries a block authorization.
+    // `DelegateJoin` is outside both exit-kit classes below, so the "only an H2=0 successor"
+    // refusal there does not cover it; refuse here, before any ledger lookup or signer call.
+    if purpose == StateSigningPurpose::DelegateJoin && successor.h2_tag != Bytes32::default() {
+        return Err(format!(
+            "DELEGATE-JOIN REFUSAL: successor {} carries a nonzero h2_tag; a join is a header-only \
+             (H2=0) transition and must not inherit its predecessor's block authorization",
+            successor.digest
+        ));
+    }
     if purpose.is_terminal() != plan_digest.is_some() {
         return Err(
             "close-funding requires exactly one plan_digest; other purposes forbid it".into(),
@@ -12190,6 +12200,32 @@ mod join_regev_key_gate_tests {
 /// NOT FIXED HERE (tracked, pre-existing): R3 itself — there is still no in-circuit
 /// `Σ slot balances <= channel fund`. Removing the two injection lanes means the CLI/browser flow
 /// never creates a state that violates conservation, but it is not a proof that no state can.
+/// The header of a delegate-join successor: the fields a join changes that are not slot rows.
+///
+/// A delegate join is a header-only (H2=0) re-signed transition, exactly like a balance refresh,
+/// and every such transition MUST advance `epoch` by one. Omitting it left the join head with an
+/// epoch equal to its parent's, which is malformed as an off-chain advance: the producer's
+/// replay-fenced public head (`sync_offchain_heads`) and the live balance's signed-head bind
+/// both require `epoch == previous.epoch + 1`, so a post-join deposit could never be journaled
+/// ("stale/skipped counters" at the producer; "channel record changed" at the live balance).
+/// Small block and every base asset cursor stay put — a join moves no funds. See the refresh
+/// next-state in `wallet_core` for the canonical header-only shape this mirrors.
+///
+/// SECURITY: `h2_tag` is RESET, never inherited. When the predecessor is a block-carrying head
+/// (an inter-channel debit or a burn) its tag is that block's tx-tree root. A join that kept it
+/// was a second N-of-N head carrying the same block authorization, and one the honest stack can
+/// never use: the producer refuses an off-chain head with a nonzero tag and then refuses every
+/// later state for a broken `prev_digest` link, and the live balance's signed-head bind refuses
+/// it too, so one join request right after a send or a withdrawal left the channel able only to
+/// close. The pending block is authorized by the predecessor itself, which keeps its tag.
+fn join_successor_header(prev: &ChannelState) -> ChannelState {
+    let mut state = prev.clone();
+    state.prev_digest = state.digest;
+    state.epoch += 1;
+    state.h2_tag = Bytes32::default();
+    state
+}
+
 fn join_delegate(
     prev: &CliState,
     mut nd: MemberInfo,
@@ -12279,17 +12315,7 @@ fn join_delegate(
     // Membership add: keep the CURRENT balance state (preserving every slot's ciphertext + any
     // sends), add the new delegate's slot, bump epoch + delegate_count + state_version, clear sigs,
     // members re-sign.
-    let mut state = prev.snapshot.state.clone();
-    state.prev_digest = state.digest;
-    // A delegate join is a header-only (H2=0) re-signed transition, exactly like a balance refresh,
-    // and every such transition MUST advance `epoch` by one. Omitting it left the join head with an
-    // epoch equal to its parent's, which is malformed as an off-chain advance: the producer's
-    // replay-fenced public head (`sync_offchain_heads`) and the live balance's signed-head bind
-    // both require `epoch == previous.epoch + 1`, so a post-join deposit could never be journaled
-    // ("stale/skipped counters" at the producer; "channel record changed" at the live balance).
-    // Small block and every base asset cursor stay put — a join moves no funds. See the refresh
-    // next-state in `wallet_core` for the canonical header-only shape this mirrors.
-    state.epoch += 1;
+    let mut state = join_successor_header(&prev.snapshot.state);
     state.balance_state.delegate_count = new_delegate_count;
     // SECURITY (A-1): a JOINING delegate opens at the canonical ZERO ciphertext in EVERY token
     // position — including position 0, which used to receive the joiner-supplied `genesis_ct`. See
@@ -22860,6 +22886,47 @@ mod signing_ledger_tests {
         )
         .unwrap_err();
         assert!(refusal.contains(needle), "unexpected refusal: {refusal}");
+        assert!(cli.state_signing_ledger.is_empty());
+    }
+
+    /// A delegate join made on top of a block-carrying head (inter-channel debit, burn) must not
+    /// inherit that head's `h2_tag`, and the signing primitive refuses a join head that does.
+    #[test]
+    fn a_delegate_join_never_carries_a_block_authorization() {
+        let mut cli = fixture();
+        let tag =
+            Bytes32::from_hex("0x2222222222222222222222222222222222222222222222222222222222222222")
+                .unwrap();
+        let mut debit_head = cli.snapshot.state.clone();
+        debit_head.h2_tag = tag;
+        debit_head = debit_head.with_computed_digest();
+
+        let join = join_successor_header(&debit_head);
+        assert_eq!(join.h2_tag, Bytes32::default());
+        assert_eq!(join.prev_digest, debit_head.digest);
+        assert_eq!(join.epoch, debit_head.epoch + 1);
+        assert_eq!(join.small_block_number, debit_head.small_block_number);
+
+        let mut inheriting = child_of(&cli.snapshot.state, 1);
+        inheriting.h2_tag = tag;
+        inheriting = inheriting.with_computed_digest();
+        let record = cli.snapshot.record.clone();
+        let controlled = cli.controlled[0].clone();
+        let refusal = ledgered_state_signature_with(
+            &mut cli,
+            &record,
+            &controlled,
+            &inheriting,
+            StateSigningPurpose::DelegateJoin,
+            None,
+            None,
+            |_| panic!("a join head with a nonzero h2_tag must be refused before signing"),
+        )
+        .unwrap_err();
+        assert!(
+            refusal.contains("DELEGATE-JOIN REFUSAL"),
+            "unexpected refusal: {refusal}"
+        );
         assert!(cli.state_signing_ledger.is_empty());
     }
 

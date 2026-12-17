@@ -18,6 +18,7 @@ const { extractSlimAnchor } = require('./slim-wire');
 const { publicBacking } = require('./public-backing');
 const { installBrowserClaimRoutes } = require('./browser-claim-routes');
 const { pkgAssets } = require('./pkg-assets');
+const { depositTicketParams } = require('./wallet-ticket-store');
 const pExecFile = promisify(execFile);
 
 const ROOT = __dirname;
@@ -1085,12 +1086,13 @@ app.get('/api/tickets/history', (req, res) => {
 // purely so the pending/history UI can label an ERC-20 deposit instead of assuming ETH.
 app.post('/api/ticket/deposit', (req, res) => {
   const ch = reqChannel(req);
-  const { amount, depositor, txHash, recipientSlot, tokenIndex } = req.body || {};
-  if (!amount || !depositor || !txHash) return res.status(400).json({ error: 'needs { amount, depositor, txHash, recipientSlot }' });
+  // SECURITY: the stored ticket is shown to every user of the channel. `depositTicketParams`
+  // admits one shape per field, so no markup or oversized value can be stored through this route.
+  const params = depositTicketParams(req.body);
+  if (!params) return res.status(400).json({ error: 'needs { amount: decimal base units, depositor: 0x address, txHash: 0x 32-byte hash, recipientSlot }' });
+  const { txHash } = params;
   const existing = findActiveTicket(ch, 'deposit');
   if (existing) return res.status(409).json({ error: 'deposit already pending', ticket: existing });
-  const params = { amount: String(amount), depositor, recipientSlot: recipientSlot || 0, txHash };
-  if (Number.isInteger(tokenIndex) && tokenIndex >= 0 && tokenIndex <= 0xffffffff) params.tokenIndex = tokenIndex;
   const ticket = upsertTicket(ch, {
     id: 'dep_' + Date.now(), type: 'deposit', status: 'l1_done',
     createdAt: Date.now(), updatedAt: Date.now(),

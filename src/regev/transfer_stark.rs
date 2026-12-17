@@ -5485,7 +5485,8 @@ mod zk_margin {
     /// publishes: per query the opened LDE row and (through the quotient chunks) its next-row
     /// image; plus the out-of-domain openings at `zeta` and `g * zeta`, one extension element
     /// (`CHALLENGE_DIMENSION` base-field relations) each. Written out here independently of
-    /// `p3_fri::zk_revealed_evaluations` so that the two cannot drift apart silently.
+    /// `zk_revealed_evaluations` of the vendored `p3-fri` 0.5.3 so that the two cannot drift
+    /// apart silently.
     fn published_evaluations(num_queries: usize) -> usize {
         let per_query = 2;
         let out_of_domain_points = 2;

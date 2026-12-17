@@ -304,7 +304,12 @@ function renderHistory(items) {
     const top = document.createElement('div');
     top.style.cssText = 'display:flex;justify-content:space-between;gap:12px';
     const left = document.createElement('span');
-    left.innerHTML = '<b>' + label + '</b>' + (amt ? ' — ' + amt : '');
+    // SECURITY: a ticket is relay-supplied data that any caller of the relay can write. Its type
+    // and amount go in as text nodes only, never as markup.
+    const name = document.createElement('b');
+    name.textContent = String(label);
+    left.appendChild(name);
+    if (amt) left.appendChild(document.createTextNode(' — ' + amt));
     const right = document.createElement('span');
     right.style.cssText = 'color:var(--muted)';
     right.textContent = fmtTime(t.archivedAt || t.updatedAt);
