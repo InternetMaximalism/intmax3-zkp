@@ -58,6 +58,17 @@ contract RedTeamRound3Test is CloseSettlementBase {
         intent.finalChannelStateDigest = keccak256(abi.encodePacked("final_state", epoch, stateVersion));
     }
 
+    /// Immunefi #104920: a pending close can be cancelled only once the era's first intent is
+    /// `MIN_CLOSE_RESPONSE_SECS` old.
+    function _elapseCancelDelay() internal {
+        vm.warp(vm.getBlockTimestamp() + manager.MIN_CLOSE_RESPONSE_SECS());
+    }
+
+    /// Immunefi #105667: after a cancel no close can be requested before `closeThawUntil`.
+    function _elapseThaw() internal {
+        vm.warp(manager.closeThawUntil());
+    }
+
     // ════════════════════════════════════════════════════════════════════════
     // BREAK 1 — A1 x A3: the C-3 permanent brick.  *** MOOT (2026-10-09) ***
     //
@@ -90,9 +101,12 @@ contract RedTeamRound3Test is CloseSettlementBase {
         ChannelSettlementManager.CloseIntent memory stale1 = _intentAt(9, 28);
         manager.submitCloseIntent(stale1, _closeProof(stale1));
         bytes32 d1 = manager.computeCloseIntentDigest(stale1);
-        manager.cancelClose(_cancelRequest(d1, 30), _cancelProof(_cancelRequest(d1, 30)));
+        bytes memory cancelProof1 = _cancelProof(_cancelRequest(d1, 30));
+        _elapseCancelDelay();
+        manager.cancelClose(_cancelRequest(d1, 30), cancelProof1);
         assertEq(manager.highestCancelledRevivedStateVersion(), 30, "floor spent");
 
+        _elapseThaw();
         _requestCloseAndElapseGrace();
         ChannelSettlementManager.CloseIntent memory stale2 = _intentAt(9, 28);
         manager.submitCloseIntent(stale2, _closeProof(stale2));
@@ -120,6 +134,10 @@ contract RedTeamRound3Test is CloseSettlementBase {
     //   ladder's absolute end moves from `horizon` to `horizon + minResponse` --
     //   a fixed overshoot independent of the number of rungs, so H-3's property
     //   (the ladder cannot be walked indefinitely) is preserved.
+    //
+    //   CORRECTION (Immunefi #104922). R3-4 later made that end FIXED for tail
+    //   replacements too, which cut their response floor (to zero at the end).
+    //   The fixed end is removed: every admitted rung keeps `minResponse`.
     // ════════════════════════════════════════════════════════════════════════
 
     /// BLOCKED (passes = the attack no longer works). Body preserved VERBATIM through the setup;
@@ -224,9 +242,12 @@ contract RedTeamRound3Test is CloseSettlementBase {
         );
     }
 
-    /// The H-3 property must not weaken: the ladder is still ABSOLUTELY bounded. R3-4 opens the
-    /// already-budgeted tail to strictly-newer responses, but no replacement can move the fixed
-    /// `horizon + minResponse` end by one second.
+    /// The H-3 property up to the horizon is unchanged: the ladder walked to the horizon ends
+    /// `minResponse` past it. Immunefi #104922: what R3-4 added on top — one fixed
+    /// `horizon + minResponse` end for every tail replacement — is gone, because it cut the
+    /// response floor (to zero for a rung landing at that end). A tail replacement now keeps a
+    /// full `minResponse` of its own; the ladder is bounded by the supply of strictly newer signed
+    /// states, and it ends when none is submitted inside that interval.
     function test_R3_FIXED_A2_ladderIsStillBoundedAtHorizonPlusMinResponse() external {
         _requestCloseAndElapseGrace();
         ChannelSettlementManager.CloseIntent memory rung0 = _intentAt(9, 10);
@@ -236,18 +257,19 @@ contract RedTeamRound3Test is CloseSettlementBase {
 
         uint64 nextVersion = _walkLadderToHorizon(11);
         uint64 deadline = manager.getPendingClose().challengeDeadline;
-        assertEq(deadline, horizon + minResp, "ladder end is the absolute cap");
+        assertEq(deadline, horizon + minResp, "a ladder walked to the horizon ends minResponse past it");
 
-        // R3-4: one second into the tail, a strictly-newer state is admissible and wins, but its
-        // deadline stays pinned to the same absolute end rather than buying another response rung.
+        // One second into the tail, a strictly-newer state is admissible and wins. It gets the
+        // whole response floor, not the `minResponse - 1` the fixed end left it.
         vm.warp(uint256(horizon) + 1);
         assertLt(vm.getBlockTimestamp(), uint256(deadline), "the response window is still open");
         ChannelSettlementManager.CloseIntent memory extra = _intentAt(9, nextVersion);
         manager.submitCloseIntent(extra, _closeProof(extra));
-        assertEq(manager.getPendingClose().challengeDeadline, deadline, "tail response cannot extend end");
+        uint64 tailDeadline = manager.getPendingClose().challengeDeadline;
+        assertEq(tailDeadline, horizon + 1 + minResp, "#104922: a tail response keeps the full floor");
 
-        // Only after the fixed end is every further rung refused.
-        vm.warp(uint256(deadline) + 1);
+        // Only after the pending close's own deadline is every further rung refused.
+        vm.warp(uint256(tailDeadline) + 1);
         ChannelSettlementManager.CloseIntent memory tooLate = _intentAt(9, nextVersion + 1);
         bytes memory tooLateProof = _closeProof(tooLate);
         vm.expectRevert(ChannelSettlementManager.ChallengeWindowClosed.selector);
@@ -259,23 +281,26 @@ contract RedTeamRound3Test is CloseSettlementBase {
 
     /// R3-4 composition regression: an earlier era consumed cancel(v30), so a later final stale
     /// rung cannot be answered by cancel. The v30 close replacement must remain usable during the
-    /// fixed response tail, and must not extend that tail.
+    /// response tail. Immunefi #104922: it keeps a full response interval of its own.
     function test_R3_FIXED_A1xA2_spentCancelVersionCanReplaceInResponseTail() external {
         _requestCloseAndElapseGrace();
         ChannelSettlementManager.CloseIntent memory era1 = _intentAt(9, 27);
         manager.submitCloseIntent(era1, _closeProof(era1));
         bytes32 d1 = manager.getPendingClose().closeIntentDigest;
-        manager.cancelClose(_cancelRequest(d1, 30), _cancelProof(_cancelRequest(d1, 30)));
+        bytes memory cancelProof1 = _cancelProof(_cancelRequest(d1, 30));
+        _elapseCancelDelay();
+        manager.cancelClose(_cancelRequest(d1, 30), cancelProof1);
         assertEq(manager.highestCancelledRevivedStateVersion(), 30, "v30 cancel consumed");
 
+        _elapseThaw();
         _requestCloseAndElapseGrace();
         ChannelSettlementManager.CloseIntent memory stale = _intentAt(9, 27);
         manager.submitCloseIntent(stale, _closeProof(stale));
         uint64 horizon = manager.closeChallengeHorizon();
         uint64 nextVersion = _walkLadderToHorizon(28);
         assertEq(nextVersion, 30, "v29 is the final stale rung at the horizon");
-        uint64 absoluteEnd = horizon + manager.MIN_CLOSE_RESPONSE_SECS();
-        assertEq(manager.getPendingClose().challengeDeadline, absoluteEnd);
+        uint64 minResp = manager.MIN_CLOSE_RESPONSE_SECS();
+        assertEq(manager.getPendingClose().challengeDeadline, horizon + minResp);
 
         vm.warp(uint256(horizon) + 1);
         bytes32 d2 = manager.getPendingClose().closeIntentDigest;
@@ -287,9 +312,10 @@ contract RedTeamRound3Test is CloseSettlementBase {
         ChannelSettlementManager.CloseIntent memory head = _intentAt(9, 30);
         manager.submitCloseIntent(head, _closeProof(head));
         assertEq(manager.getPendingClose().finalStateVersion, 30, "spent cancel material still replaces");
-        assertEq(manager.getPendingClose().challengeDeadline, absoluteEnd, "tail remains fixed");
+        uint64 headDeadline = manager.getPendingClose().challengeDeadline;
+        assertEq(headDeadline, horizon + 1 + minResp, "#104922: the tail response keeps the full floor");
 
-        vm.warp(uint256(absoluteEnd) + 1);
+        vm.warp(uint256(headDeadline) + 1);
         ChannelSettlementManager.CloseIntent memory tooLate = _intentAt(9, 31);
         bytes memory tooLateProof = _closeProof(tooLate);
         vm.expectRevert(ChannelSettlementManager.ChallengeWindowClosed.selector);
@@ -350,9 +376,12 @@ contract RedTeamRound3Test is CloseSettlementBase {
         ChannelSettlementManager.CloseIntent memory a = _intentAt(9, 10);
         manager.submitCloseIntent(a, _closeProof(a));
         bytes32 d = manager.computeCloseIntentDigest(a);
-        manager.cancelClose(_cancelRequest(d, 30), _cancelProof(_cancelRequest(d, 30)));
+        bytes memory cancelProofA = _cancelProof(_cancelRequest(d, 30));
+        _elapseCancelDelay();
+        manager.cancelClose(_cancelRequest(d, 30), cancelProofA);
         assertEq(manager.highestCancelledRevivedStateVersion(), 30, "floor high");
 
+        _elapseThaw();
         _requestCloseAndElapseGrace();
         ChannelSettlementManager.CloseIntent memory b = _intentAt(9, 20);
         manager.submitCloseIntent(b, _closeProof(b));

@@ -44,6 +44,8 @@ function configure(rollup) {
   producer.configureLocalValidity({ ...config, chainId: cli.chainId() });
   // Anvil's `finalized` tag lags; keep the daemon's actual finalized read-back, advance empty blocks.
   if (devnet()) cli.sh('cast', ['rpc', 'anvil_mine', '0x40', '--rpc-url', cli.RPC]);
+  // A candidate a close freeze withheld before a restart is still withheld: watch it again.
+  resumeWithheld();
 }
 
 // Acknowledge only a finalized L1 finalization; off the devnet the finalized head trails the
@@ -156,12 +158,127 @@ function refuseFrozenChannels(ch, posting) {
     `validity candidate ${posting.receipt.candidateId} can never post: ${detail}. IntmaxRollup reverts ` +
     'the whole batch on the first such sub-block, and the producer journal cannot drop a committed block. ' +
     (recoverable
-      ? 'Operator action: cancel the pending close (cancelClose unfreezes the channel) and this exact candidate posts as is.'
+      ? 'A holder of a newer signed head must cancel the pending close (cancelClose unfreezes the channel and opens ' +
+        'the thaw window, closeThawUntil); this relay watches the freeze and republishes this exact candidate by ' +
+        'itself as soon as it lifts.'
       : 'The channel has exited: this span is permanently unpostable. The producer is halted at this candidate; see doc/architecture-audit/detail2.md §K.1 (M7, 2026-10-15) for the owner decision.'));
   error.code = 'VALIDITY_CANDIDATE_CONTAINS_FROZEN_CHANNEL_BLOCK';
   error.frozenChannels = stuck;
+  if (recoverable) watchWithheld(ch, posting.receipt.candidateId, stuck.map(s => s.channelId));
   throw error;
 }
+
+// ── Immunefi #105667: post the withheld block INSIDE the thaw ────────────────────────────────
+// `cancelClose` thaws the channel until `closeThawUntil` (CLOSE_THAW_SECS, 6 h): `requestClose`
+// reverts `ChannelThawing` before it. That window exists for exactly one thing: the block producer
+// posting the block the cancelled freeze withheld, after which the stale head can never be closed
+// again. It is a fund-safety assumption of the Manager, so it must not wait for an operator: a
+// candidate refused above for a FROZEN channel is remembered, the freeze is watched with three
+// cheap views per channel every WALLET_L1_THAW_POLL_MS, and the exact same candidate is published
+// the moment no channel in it is frozen any more. The watch survives a relay restart
+// (producer/wallet-l1-withheld.json) and ends when the candidate is published or a channel in it
+// has exited (then the span is permanently unpostable, as before).
+//
+// Limit (not fixable here): a candidate that also carries a block of ANOTHER channel that is
+// still frozen stays withheld until that channel thaws too (IntmaxRollup reverts the whole batch).
+const THAW_POLL_MS = Number(process.env.WALLET_L1_THAW_POLL_MS || 15_000);
+const THAW_REPUBLISH_RETRY_MS = Number(process.env.WALLET_L1_THAW_REPUBLISH_RETRY_MS || 60_000);
+const THAW_REPUBLISH_ATTEMPTS = Number(process.env.WALLET_L1_THAW_REPUBLISH_ATTEMPTS || 5);
+const withheld = new Map(); // publishing channel -> { candidateId, channels, since, attempts }
+const withheldFile = () => path.join(cli.WORK, 'producer', 'wallet-l1-withheld.json');
+function later(ms, fn) {
+  const timer = setTimeout(fn, ms);
+  if (timer && typeof timer.unref === 'function') timer.unref();
+}
+function persistWithheld() {
+  try {
+    cli.writeJson(withheldFile(), [...withheld].map(([ch, w]) => ({ ch, candidateId: w.candidateId, channels: w.channels, since: w.since })));
+  } catch (e) { console.error(`[wallet-l1] could not persist the withheld-candidate watch: ${(e && e.message) || e}`); }
+}
+function resumeWithheld() {
+  let saved;
+  try { saved = fs.existsSync(withheldFile()) ? cli.readJson(withheldFile()) : []; } catch (e) { return; }
+  for (const w of Array.isArray(saved) ? saved : []) {
+    if (w && /^0x[0-9a-f]{64}$/i.test(String(w.candidateId)) && Array.isArray(w.channels)) watchWithheld(w.ch, w.candidateId, w.channels);
+  }
+}
+function watchWithheld(ch, candidateId, channelIds) {
+  const key = Number(ch);
+  const known = withheld.get(key);
+  if (known && known.candidateId === candidateId) {
+    known.channels = channelIds.map(Number); // the same candidate, possibly another frozen channel
+    persistWithheld();
+    return;
+  }
+  const entry = { candidateId, channels: channelIds.map(Number), since: Date.now(), attempts: 0 };
+  withheld.set(key, entry);
+  persistWithheld();
+  console.error(`[wallet-l1] channel ${ch}: candidate ${candidateId} is withheld by the close freeze of channel(s) ` +
+    `${entry.channels.join(',')}; checking the freeze every ${THAW_POLL_MS} ms and republishing as soon as a cancelClose lifts it`);
+  later(THAW_POLL_MS, () => pollWithheld(key, entry));
+}
+function forgetWithheld(key, entry) {
+  if (withheld.get(key) !== entry) return;
+  withheld.delete(key);
+  persistWithheld();
+}
+// The Manager's thaw deadline for a channel, for the log and the retry budget. Null when unknown
+// (a Manager deployed before the thaw rule has no such getter).
+function closeThawUntil(materializer, channelId) {
+  try {
+    const manager = view(materializer, 'managerOfChannel(uint32)(address)', channelId);
+    if (ZERO_ADDRESS.test(manager)) return null;
+    const until = Number(cli.sh('cast', ['call', manager, 'closeThawUntil()(uint64)', '--rpc-url', cli.RPC]).trim().split(/\s+/)[0]);
+    return Number.isFinite(until) && until > 0 ? until : null;
+  } catch (e) { return null; }
+}
+function pollWithheld(key, entry) {
+  if (withheld.get(key) !== entry) return; // superseded by a newer candidate, or already published
+  const materializer = materializerOf(key);
+  let frozen, exited;
+  try {
+    if (!materializer) throw new Error('no close materializer is recorded for this rollup');
+    exited = entry.channels.filter(id => !ZERO_WORD.test(view(materializer, 'materializedChannelExit(uint32)(bytes32)', id)));
+    frozen = entry.channels.filter(id => view(materializer, 'frozenGeneration(uint32)(uint64)', id) !== '0');
+  } catch (e) {
+    // An RPC read failed: this is a watch, keep its cadence.
+    return later(THAW_POLL_MS, () => pollWithheld(key, entry));
+  }
+  if (exited.length > 0) {
+    forgetWithheld(key, entry);
+    console.error(`[wallet-l1] channel ${key}: channel(s) ${exited.join(',')} exited while candidate ${entry.candidateId} was withheld; ` +
+      'its span is permanently unpostable (operator decision needed)');
+    return;
+  }
+  if (frozen.length > 0) return later(THAW_POLL_MS, () => pollWithheld(key, entry));
+  const thawUntil = entry.channels.map(id => closeThawUntil(materializer, id)).filter(Boolean).sort((a, b) => a - b)[0] || null;
+  console.log(`[wallet-l1] channel ${key}: the close freeze of channel(s) ${entry.channels.join(',')} was cancelled` +
+    (thawUntil ? ` (no close can be requested before L1 time ${thawUntil})` : '') +
+    `; publishing the withheld candidate ${entry.candidateId} now`);
+  entry.attempts += 1;
+  publish(key).then(() => {
+    forgetWithheld(key, entry);
+    console.log(`[wallet-l1] channel ${key}: withheld candidate ${entry.candidateId} is posted and finalized; the head before it can no longer be closed`);
+  }, (e) => {
+    if (withheld.get(key) !== entry) return; // a newer candidate took over the watch
+    if (e && e.code === 'VALIDITY_CANDIDATE_CONTAINS_FROZEN_CHANNEL_BLOCK') {
+      // Frozen again before the post landed (or another channel of the span is frozen): keep watching.
+      return later(THAW_POLL_MS, () => pollWithheld(key, entry));
+    }
+    const text = [e && e.message, e && e.stdout, e && e.stderr].filter(Boolean).map(String).join('\n').trim();
+    const insideThaw = thawUntil !== null && Date.now() / 1000 < thawUntil;
+    if (!insideThaw && entry.attempts >= THAW_REPUBLISH_ATTEMPTS) {
+      forgetWithheld(key, entry);
+      console.error(`[wallet-l1] channel ${key}: publishing the withheld candidate ${entry.candidateId} failed ${entry.attempts}x ` +
+        `and the thaw window is over; operator action needed: …${text.slice(-700)}`);
+      return;
+    }
+    console.error(`[wallet-l1] channel ${key}: publishing the withheld candidate ${entry.candidateId} failed (attempt ${entry.attempts}); ` +
+      `next attempt in ${THAW_REPUBLISH_RETRY_MS} ms` + (insideThaw ? `, thaw window open until L1 time ${thawUntil}` : '') + `: …${text.slice(-700)}`);
+    later(THAW_REPUBLISH_RETRY_MS, () => pollWithheld(key, entry));
+  });
+}
+function withheldCandidate(ch) { const w = withheld.get(Number(ch)); return w ? { candidateId: w.candidateId, channels: [...w.channels], since: w.since } : null; }
 
 async function publishCandidate(ch, prove) {
     await producer.enableLocalValidity();
@@ -226,4 +343,4 @@ function publishLater(ch, why) {
 }
 function publishPending(ch) { return publishing.get(Number(ch)) || null; }
 
-module.exports = { deploymentConfig, configure, publish, publishLater, publishPending, frozenChannelsInCandidate };
+module.exports = { deploymentConfig, configure, publish, publishLater, publishPending, frozenChannelsInCandidate, withheldCandidate };

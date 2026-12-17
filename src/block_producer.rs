@@ -1312,6 +1312,24 @@ impl ProductionBlockProducer {
             .flatten()
     }
 
+    /// The head digest that must be posted with block `block_number`
+    /// (`IntmaxRollup.postBlockAndSubmitWithHeads`): `Some(IMCH digest)` of the channel state the
+    /// block's members N-of-N signed for a block that applies a member signature, `None` for a
+    /// block that applies none (it is posted with a zero digest).
+    ///
+    /// SECURITY (Immunefi #104962): the validity circuit seals the chain value of every signing
+    /// block with this digest and `IntmaxRollup` with the digest it is given, so this value, and
+    /// only this value, makes the posted batch finalizable. It is public: it is the keccak of the
+    /// co-signed channel state, never a key or a signature. Once the block is finalized L1
+    /// exposes it through `isFinalizedPostedHead`, which is what lets any member close on this
+    /// head without holding every co-signer's signature.
+    pub fn posted_head_digest(
+        &self,
+        block_number: crate::common::u63::BlockNumber,
+    ) -> Option<crate::ethereum_types::bytes32::Bytes32> {
+        self.witness.posted_head_digest(block_number)
+    }
+
     /// Clone the fully replayed public witness history for a wallet-owned balance prover. This is
     /// deliberately available only through the keyless facade, after the local-key invariant has
     /// been checked; production callers never receive fixture key-generation APIs from a fresh

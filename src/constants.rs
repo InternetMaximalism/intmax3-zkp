@@ -386,6 +386,19 @@ mod tests {
                 "IMTC SETTLED_TX_CHAIN_DOMAIN (balance_state.rs)",
                 0x494d_5443,
             ),
+            // Settled-tx-chain entry kinds (Immunefi #105989) — referenced via the pub consts.
+            (
+                "IMTD SETTLED_DEPOSIT_ENTRY_DOMAIN (balance_state.rs)",
+                crate::common::balance_state::SETTLED_DEPOSIT_ENTRY_DOMAIN,
+            ),
+            (
+                "IMTR SETTLED_RECEIVE_ENTRY_DOMAIN (balance_state.rs)",
+                crate::common::balance_state::SETTLED_RECEIVE_ENTRY_DOMAIN,
+            ),
+            (
+                "IMTS SETTLED_SEND_ENTRY_DOMAIN (balance_state.rs)",
+                crate::common::balance_state::SETTLED_SEND_ENTRY_DOMAIN,
+            ),
             ("IMRC REGEV_CT_DOMAIN (regev/encrypt.rs)", 0x494d_5243),
             ("IMRK REGEV_PK_DOMAIN (regev/keys.rs)", 0x494d_524b),
             ("IMRR REGEV_PK_ROOT_DOMAIN (regev/keys.rs)", 0x494d_5252),

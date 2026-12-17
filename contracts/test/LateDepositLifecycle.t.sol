@@ -16,6 +16,8 @@ contract LateDepositRollup is MockRollupRegistry {
     address public immutable deployer = msg.sender;
     uint64 public blockNumber = 10;
     uint64 public latestFinalizedBlockNumber = 10;
+    /// Read by `bindManager` when the post journal starts (Immunefi #104937).
+    uint64 public depositCount;
     CloseFundingMaterializer public materializer;
     mapping(uint32 => uint256) public escrow;
     mapping(bytes32 => bool) public unfinalizedRoot;
@@ -52,7 +54,7 @@ contract LateDepositLifecycleTest is CloseSettlementBase {
     address depositor = makeAddr("stranded depositor");
 
     event LateDepositClaimed(uint32 indexed channelId, bytes32 indexed nullifier, address depositor,
-        uint32 tokenIndex, uint64 amount, bytes32 nextCommitment, uint64 anchorBlock);
+        uint32 tokenIndex, uint64 amount);
 
     function setUp() public override {
         super.setUp();
@@ -110,7 +112,7 @@ contract LateDepositLifecycleTest is CloseSettlementBase {
     {
         return abi.encode(_depositPi(previous, next, EXT, 10, nf, payee, asset, amount));
     }
-    /// 59-limb late-incoming statement (the sibling lane sharing the cursor).
+    /// 59-limb late-incoming statement (the sibling lane sharing the start set and nullifier set).
     function _incomingProof(bytes32 previous, bytes32 next, bytes32 nf, address recipient, uint32 asset, uint64 amount)
         internal view returns (bytes memory)
     {
@@ -122,17 +124,14 @@ contract LateDepositLifecycleTest is CloseSettlementBase {
         pi[55] = asset; pi[56] = amount >> 32; pi[57] = uint32(amount); pi[58] = 1;
         return abi.encode(pi);
     }
-    function _cursor() internal view returns (bytes32) {
-        return materializer.lateBalanceStateCommitment(uint32(CHANNEL_ID));
-    }
+    /// Every late claim starts from an attested Balance state of the closed head (here the one
+    /// the exit was materialized with); there is no cursor (Immunefi #104912, #104915).
     function _refund(uint32 asset, uint64 amount, address payee, uint256 id) internal returns (bytes32 nf) {
-        bytes32 previous = _cursor();
         nf = keccak256(abi.encode("deposit", id));
-        materializer.claimLateDeposit(manager, _depositProof(previous, keccak256(abi.encode(previous, id)), nf, payee, asset, amount));
+        materializer.claimLateDeposit(manager, _depositProof(INITIAL, keccak256(abi.encode(INITIAL, id)), nf, payee, asset, amount));
     }
     function _assertUntouched(bytes32 nf) internal view {
-        assertEq(_cursor(), INITIAL);
-        assertEq(materializer.lateBalanceAnchorBlock(uint32(CHANNEL_ID)), 10);
+        assertTrue(materializer.isLateClaimStart(uint32(CHANNEL_ID), INITIAL));
         assertFalse(materializer.lateReceiveNullifierUsed(uint32(CHANNEL_ID), nf));
         assertEq(registry.pendingWithdrawals(depositor), 0);
         assertEq(registry.pendingTokenWithdrawals(TOKEN, depositor), 0);
@@ -143,16 +142,17 @@ contract LateDepositLifecycleTest is CloseSettlementBase {
         vm.expectRevert(CloseFundingMaterializer.InvalidLateDeposit.selector);
     }
 
-    function test_nativeRefundCreditsDepositorOnRollupAndAdvancesCursor() external {
+    function test_nativeRefundCreditsDepositorOnRollupAndLeavesTheStartSetUnchanged() external {
         bytes32 nf = keccak256(abi.encode("deposit", uint256(1)));
         bytes32 next = keccak256(abi.encode(INITIAL, uint256(1)));
         vm.expectEmit(true, true, true, true, address(materializer));
-        emit LateDepositClaimed(uint32(CHANNEL_ID), nf, depositor, 0, 17, next, 10);
+        emit LateDepositClaimed(uint32(CHANNEL_ID), nf, depositor, 0, 17);
         _refund(0, 17, depositor, 1);
         assertEq(registry.pendingWithdrawals(depositor), 17);
         assertEq(rollup.escrow(0), 1e30 - 75 - 17);
-        assertEq(_cursor(), next);
-        assertEq(materializer.lateBalanceAnchorBlock(uint32(CHANNEL_ID)), 10);
+        // The claim's `next` commitment is not a start for anyone; the attested state still is.
+        assertFalse(materializer.isLateClaimStart(uint32(CHANNEL_ID), next));
+        assertTrue(materializer.isLateClaimStart(uint32(CHANNEL_ID), INITIAL));
         assertTrue(materializer.lateReceiveNullifierUsed(uint32(CHANNEL_ID), nf));
         // The Manager is not involved: no late cap, no channel credit, original funds untouched.
         assertEq(manager.lateIncomingFundAmount(0), 0);
@@ -173,23 +173,28 @@ contract LateDepositLifecycleTest is CloseSettlementBase {
         assertEq(registry.pendingTokenWithdrawals(TOKEN, address(manager)), 40);
     }
 
-    function test_anchorAdvancesWithTheClaimAndCannotGoBackwards() external {
+    /// The anchor of a claim is not a cursor: each claim is one step from the closed head, so a
+    /// claim anchored at an earlier finalized state than a previous claim is as good as any. It
+    /// only has to be finalized (and the step itself proves it extends the start's own state).
+    function test_anchorMustBeFinalizedButIsNotSerializedAcrossClaims() external {
         bytes32 later = keccak256("later finalized state");
         rollup.setLatestFinalized(14);
-        bytes32 nf = keccak256("anchored");
-        materializer.claimLateDeposit(manager, abi.encode(_depositPi(INITIAL, keccak256("n1"), later, 13, nf, depositor, 0, 1)));
-        assertEq(materializer.lateBalanceAnchorBlock(uint32(CHANNEL_ID)), 13);
+        materializer.claimLateDeposit(manager, abi.encode(_depositPi(INITIAL, keccak256("n1"), later, 13, keccak256("anchored"), depositor, 0, 1)));
+        materializer.claimLateDeposit(manager, abi.encode(_depositPi(INITIAL, keccak256("n2"), EXT, 12, keccak256("earlier"), depositor, 0, 1)));
+        assertEq(registry.pendingWithdrawals(depositor), 2);
         _expectInvalid();
-        materializer.claimLateDeposit(manager, abi.encode(_depositPi(keccak256("n1"), keccak256("n2"), EXT, 12, keccak256("back"), depositor, 0, 1)));
-        _expectInvalid();
-        materializer.claimLateDeposit(manager, abi.encode(_depositPi(keccak256("n1"), keccak256("n2"), later, 15, keccak256("ahead"), depositor, 0, 1)));
+        materializer.claimLateDeposit(manager, abi.encode(_depositPi(INITIAL, keccak256("n3"), later, 15, keccak256("ahead"), depositor, 0, 1)));
     }
 
+    /// With no cursor, the L1 nullifier set is the whole double-claim defence: the same deposit
+    /// from the same start, or from the `next` state of its own first claim, is refused.
     function test_replayedNullifierReverts() external {
         bytes32 nf = _refund(0, 9, depositor, 1);
-        bytes32 previous = _cursor();
         _expectInvalid();
-        materializer.claimLateDeposit(manager, _depositProof(previous, keccak256("other next"), nf, depositor, 0, 9));
+        materializer.claimLateDeposit(manager, _depositProof(INITIAL, keccak256("other next"), nf, depositor, 0, 9));
+        _expectInvalid();
+        materializer.claimLateDeposit(manager,
+            _depositProof(keccak256(abi.encode(INITIAL, uint256(1))), keccak256("other next"), nf, depositor, 0, 9));
         assertEq(registry.pendingWithdrawals(depositor), 9);
     }
 
@@ -217,18 +222,20 @@ contract LateDepositLifecycleTest is CloseSettlementBase {
         _assertUntouched(nf);
     }
 
-    function test_prevMismatchingCursorReverts() external {
+    function test_prevThatNoBackingAttestedReverts() external {
         bytes32 nf = keccak256("stale");
         _expectInvalid();
-        materializer.claimLateDeposit(manager, _depositProof(keccak256("not the cursor"), keccak256("next"), nf, depositor, 0, 4));
+        materializer.claimLateDeposit(manager, _depositProof(keccak256("never attested"), keccak256("next"), nf, depositor, 0, 4));
+        _expectInvalid();
+        materializer.claimLateDeposit(manager, _depositProof(bytes32(0), keccak256("next"), nf, depositor, 0, 4));
         _assertUntouched(nf);
     }
 
-    function test_nextEqualToPrevReverts() external {
-        bytes32 nf = keccak256("no-op");
-        _expectInvalid();
-        materializer.claimLateDeposit(manager, _depositProof(INITIAL, INITIAL, nf, depositor, 0, 4));
-        _assertUntouched(nf);
+    /// The proof's `next` commitment carries no L1 meaning; its value cannot reject a claim.
+    function test_nextCommitmentIsIgnored() external {
+        materializer.claimLateDeposit(manager, _depositProof(INITIAL, INITIAL, keccak256("no-op"), depositor, 0, 4));
+        materializer.claimLateDeposit(manager, _depositProof(INITIAL, bytes32(0), keccak256("zero"), depositor, 0, 5));
+        assertEq(registry.pendingWithdrawals(depositor), 9);
     }
 
     function test_unfinalizedExtendedStateReverts() external {
@@ -251,7 +258,7 @@ contract LateDepositLifecycleTest is CloseSettlementBase {
         assertEq(registry.pendingWithdrawals(depositor), 4);
     }
 
-    function test_invalidCryptographyCannotTouchEscrowOrCursor() external {
+    function test_invalidCryptographyCannotTouchEscrowOrNullifiers() external {
         bytes32 nf = keccak256("bad crypto");
         lateDepositVerifier.setVerdict(false);
         vm.expectRevert(MockPinnedMleVerifierV2.MockMleVerificationRejected.selector);
@@ -259,12 +266,11 @@ contract LateDepositLifecycleTest is CloseSettlementBase {
         _assertUntouched(nf);
     }
 
-    function test_escrowFailurePreservesCursorAndCanRetryExactProof() external {
+    function test_escrowFailureIsAtomicAndCanRetryExactProof() external {
         bytes32 nf = keccak256("retry");
         bytes memory proof = _depositProof(INITIAL, keccak256("next"), nf, depositor, TOKEN, 8);
         rollup.setEscrow(TOKEN, 7);
         vm.expectRevert(bytes("insufficient escrow")); materializer.claimLateDeposit(manager, proof);
-        assertEq(_cursor(), INITIAL);
         assertFalse(materializer.lateReceiveNullifierUsed(uint32(CHANNEL_ID), nf));
         rollup.setEscrow(TOKEN, 8);
         materializer.claimLateDeposit(manager, proof);
@@ -272,49 +278,42 @@ contract LateDepositLifecycleTest is CloseSettlementBase {
         assertEq(rollup.escrow(TOKEN), 0);
     }
 
-    function test_lateDepositThenLateIncomingShareOneCursor() external {
+    /// Both lanes start from the closed head's attested Balance state, in either order and
+    /// without building on each other's `next` (the old cursor forced exactly that serialization).
+    function test_bothLanesClaimFromTheClosedHeadInAnyOrder() external {
         bytes32 a = keccak256("after deposit"); bytes32 b = keccak256("after incoming");
         materializer.claimLateDeposit(manager, _depositProof(INITIAL, a, keccak256("d"), depositor, 0, 11));
-        assertEq(_cursor(), a);
-        // The incoming lane must build on the deposit's successor, not on INITIAL any more.
-        // (`_incomingProof` reads the manager, so build it before arming the expected revert.)
-        bytes memory stale = _incomingProof(INITIAL, b, keccak256("i"), alice, 0, 3);
-        vm.expectRevert(CloseFundingMaterializer.InvalidLateIncoming.selector);
-        materializer.claimLateIncoming(manager, stale);
-        materializer.claimLateIncoming(manager, _incomingProof(a, b, keccak256("i"), alice, 0, 3));
-        assertEq(_cursor(), b);
+        materializer.claimLateIncoming(manager, _incomingProof(INITIAL, b, keccak256("i"), alice, 0, 3));
+        materializer.claimLateIncoming(manager, _incomingProof(INITIAL, a, keccak256("i2"), bob, TOKEN, 3));
+        materializer.claimLateDeposit(manager, _depositProof(INITIAL, b, keccak256("d2"), depositor, TOKEN, 11));
         assertEq(registry.pendingWithdrawals(depositor), 11);
+        assertEq(registry.pendingTokenWithdrawals(TOKEN, depositor), 11);
         assertEq(manager.withdrawalCredits(0, alice), 3);
         assertEq(manager.lateIncomingFundAmount(0), 3);
-    }
-
-    function test_lateIncomingThenLateDepositShareOneCursor() external {
-        bytes32 a = keccak256("after incoming"); bytes32 b = keccak256("after deposit");
-        materializer.claimLateIncoming(manager, _incomingProof(INITIAL, a, keccak256("i"), bob, TOKEN, 3));
-        assertEq(_cursor(), a);
-        _expectInvalid();
-        materializer.claimLateDeposit(manager, _depositProof(INITIAL, b, keccak256("d"), depositor, TOKEN, 11));
-        materializer.claimLateDeposit(manager, _depositProof(a, b, keccak256("d"), depositor, TOKEN, 11));
-        assertEq(_cursor(), b);
-        assertEq(registry.pendingTokenWithdrawals(TOKEN, depositor), 11);
         assertEq(manager.withdrawalCredits(TOKEN, bob), 3);
         assertEq(rollup.escrow(TOKEN), 1e30 - 40 - 3 - 11);
+        // A claim's `next` is never a start: nobody can be forced to (or allowed to) build on it.
+        bytes memory chained = _incomingProof(a, keccak256("c"), keccak256("i3"), alice, 0, 3);
+        vm.expectRevert(CloseFundingMaterializer.InvalidLateIncoming.selector);
+        materializer.claimLateIncoming(manager, chained);
+        _expectInvalid();
+        materializer.claimLateDeposit(manager, _depositProof(b, keccak256("c"), keccak256("d3"), depositor, 0, 11));
     }
 
     function test_crossLaneNullifierReplayReverts() external {
         bytes32 nf = keccak256("one nullifier tree");
         // Consumed by the deposit lane first: the incoming lane must refuse it.
         materializer.claimLateDeposit(manager, _depositProof(INITIAL, keccak256("a"), nf, depositor, 0, 2));
-        bytes memory replay = _incomingProof(keccak256("a"), keccak256("b"), nf, alice, 0, 2);
+        bytes memory replay = _incomingProof(INITIAL, keccak256("b"), nf, alice, 0, 2);
         vm.expectRevert(CloseFundingMaterializer.InvalidLateIncoming.selector);
         materializer.claimLateIncoming(manager, replay);
-        assertEq(_cursor(), keccak256("a"));
         // And the other direction, with a fresh nullifier consumed by the incoming lane first.
         bytes32 nf2 = keccak256("another");
-        materializer.claimLateIncoming(manager, _incomingProof(keccak256("a"), keccak256("b"), nf2, alice, 0, 2));
+        materializer.claimLateIncoming(manager, _incomingProof(INITIAL, keccak256("b"), nf2, alice, 0, 2));
         _expectInvalid();
-        materializer.claimLateDeposit(manager, _depositProof(keccak256("b"), keccak256("c"), nf2, depositor, 0, 2));
-        assertEq(_cursor(), keccak256("b"));
+        materializer.claimLateDeposit(manager, _depositProof(INITIAL, keccak256("c"), nf2, depositor, 0, 2));
+        assertEq(registry.pendingWithdrawals(depositor), 2);
+        assertEq(manager.lateIncomingFundAmount(0), 2);
     }
 
     function test_unboundOrOpenChannelRejected() external {

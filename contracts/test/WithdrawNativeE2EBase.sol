@@ -8,6 +8,7 @@ import {IPinnedMleVerifierV2} from "../src/IPinnedMleVerifierV2.sol";
 import {PinnedMleVerifierV2} from "@mle/PinnedMleVerifierV2.sol";
 import {FixtureLib} from "../script/FixtureLib.sol";
 import {TestProofDaVerifier} from "./helpers/ProofDaTestHelper.sol";
+import {PostedHeads} from "./helpers/PostedHeads.sol";
 
 
 /// @title Shared real-fixture harness for the native-ETH withdrawal E2E suites.
@@ -184,8 +185,20 @@ abstract contract WithdrawNativeE2EBase is Test {
         subBlocks[0] = _subBlock(i);
         subId = rollup.nextSubmissionId();
         bytes32 pin = rollup.pendingChainsPin();
+        PostedHeads.Head memory postHead1 = PostedHeads.read(rollup);
+        // Read before `vm.prank`: the fixture's own head digest for this block (Immunefi #104962).
+        bytes32[] memory postHeads = PostedHeads.fromLifecycle(lifecycleJson, string.concat(".blocks[", vm.toString(i), "]"));
         vm.prank(poster);
-        rollup.postBlockAndSubmit{value: STAKE}(subBlocks, proofHash, proofLength, stateRoot, pin);
+        rollup.postBlockAndSubmitWithHeads{value: STAKE}(
+            subBlocks,
+            postHeads,
+            proofHash,
+            proofLength,
+            stateRoot,
+            pin,
+            postHead1.number,
+            postHead1.chain
+        );
     }
 
     function _subBlock(uint256 i) internal view returns (IntmaxRollup.SubBlock memory sb) {

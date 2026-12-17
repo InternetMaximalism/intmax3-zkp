@@ -70,6 +70,17 @@ contract CloseLifecycleRedTeamTest is CloseSettlementBase {
         });
     }
 
+    /// Immunefi #104920: a pending close can be cancelled only once the era's first intent is
+    /// `MIN_CLOSE_RESPONSE_SECS` old.
+    function _elapseCancelDelay() internal {
+        vm.warp(vm.getBlockTimestamp() + manager.MIN_CLOSE_RESPONSE_SECS());
+    }
+
+    /// Immunefi #105667: after a cancel no close can be requested before `closeThawUntil`.
+    function _elapseThaw() internal {
+        vm.warp(manager.closeThawUntil());
+    }
+
     function _intentAt(uint64 epoch, uint64 stateVersion)
         internal pure returns (ChannelSettlementManager.CloseIntent memory intent)
     {
@@ -112,11 +123,13 @@ contract CloseLifecycleRedTeamTest is CloseSettlementBase {
         uint256 roundsEveSurvived = 0;
 
         for (uint256 i = 0; i < ROUNDS; i++) {
+            // Immunefi #105667: the cancel of the previous round left the channel thawing.
+            if (i != 0) _elapseThaw();
             uint64 freezeNonce = manager.currentCloseFreezeNonce();
             uint64 cancellationFloor = manager.highestCancelledRevivedStateVersion();
             vm.prank(alice);
             manager.requestClose(freezeNonce, cancellationFloor);
-            vm.warp(block.timestamp + GRACE);
+            vm.warp(vm.getBlockTimestamp() + GRACE);
             manager.submitCloseIntent(honestIntent, _closeProof(honestIntent));
 
             // H-3's horizon is live for this era...
@@ -129,7 +142,14 @@ contract CloseLifecycleRedTeamTest is CloseSettlementBase {
             // cancel, and A1 deliberately does not take that away. Every replay AFTER it is refused
             // by the monotone floor, because it exhibits no material newer than the cancel that
             // already consumed v21. Eve's censorship collapses from unbounded to a single round.
+            //
+            // Immunefi #104920: "she does not even have to wait" is no longer true — the cancel
+            // is refused until the era's first intent is an hour old.
             if (i == 0) {
+                vm.prank(eve);
+                vm.expectPartialRevert(ChannelSettlementManager.CancelTooEarly.selector);
+                manager.cancelClose(req, replayedProof);
+                _elapseCancelDelay();
                 vm.prank(eve);
                 manager.cancelClose(req, replayedProof);
                 roundsEveSurvived += 1;
@@ -157,7 +177,7 @@ contract CloseLifecycleRedTeamTest is CloseSettlementBase {
         // alice still exits with the only state she holds (v20), floor or no floor. This is the
         // property the round-1 "minimum close state version" latch could NOT have provided.
         assertTrue(manager.getPendingClose().active, "alice's close survived the failed cancel");
-        vm.warp(block.timestamp + CHALLENGE_PERIOD + 1);
+        vm.warp(vm.getBlockTimestamp() + CHALLENGE_PERIOD + 1);
         manager.finalizeCloseGuarded(manager.getPendingClose().closeIntentDigest, manager.closeRequestGeneration());
         assertEq(
             uint8(manager.channelStatus()),
@@ -178,9 +198,11 @@ contract CloseLifecycleRedTeamTest is CloseSettlementBase {
 
         _requestCloseAndElapseGrace();
         manager.submitCloseIntent(intent, _closeProof(intent));
+        _elapseCancelDelay();
         vm.prank(eve);
         manager.cancelClose(req, proof); // round 1
 
+        _elapseThaw();
         _requestCloseAndElapseGrace();
         manager.submitCloseIntent(intent, _closeProof(intent));
         vm.prank(eve);
@@ -324,16 +346,18 @@ contract CloseLifecycleRedTeamTest is CloseSettlementBase {
             "every admitted rung, at every instant up to the horizon, keeps a usable window"
         );
 
-        // R3-4: the already-budgeted response tail also admits a strictly-newer replacement, but
-        // it cannot extend the fixed horizon+minResponse end.
+        // R3-4 / Immunefi #104922: the response tail also admits a strictly-newer replacement,
+        // and that replacement keeps the full response floor. The former fixed
+        // `horizon + minResponse` end cut it to `minResponse - 1` here, and to zero for a rung
+        // landing at that end.
         vm.warp(uint256(horizon) + 1);
         ChannelSettlementManager.CloseIntent memory tooLate = _intentAt(9, 14);
         bytes memory tooLateProof = _closeProof(tooLate);
         manager.submitCloseIntent(tooLate, tooLateProof);
         assertEq(
             manager.getPendingClose().challengeDeadline,
-            horizon + minResponse,
-            "tail response cannot extend the absolute end"
+            horizon + 1 + minResponse,
+            "#104922: a tail response keeps a full MIN_CLOSE_RESPONSE_SECS"
         );
 
         // Strict deadline ownership adds exactly one timestamp so replacement and finalization
@@ -349,12 +373,12 @@ contract CloseLifecycleRedTeamTest is CloseSettlementBase {
         vm.expectRevert(ChannelSettlementManager.ChallengeWindowClosed.selector);
         manager.submitCloseIntent(afterEnd, afterEndProof);
         manager.finalizeCloseGuarded(manager.getPendingClose().closeIntentDigest, manager.closeRequestGeneration());
-        assertLe(
+        assertEq(
             vm.getBlockTimestamp(),
-            uint256(horizon) + minResponse + 1,
+            uint256(horizon) + 1 + minResponse + 1,
             "exit lands one timestamp after the final response interval"
         );
-        // v14 — the R3-4 response in the already-budgeted tail — is what settles.
+        // v14 — the R3-4 response in the tail — is what settles.
         assertEq(manager.finalizedStateVersion(), 14);
     }
 
@@ -366,7 +390,12 @@ contract CloseLifecycleRedTeamTest is CloseSettlementBase {
     /// REFUTED (fix holds). The C-3 soundness claim — `requestClose(+1) -> submitCloseIntent* ->
     /// cancelClose(-1)` is a NO-OP on the machine — is checked field by field against EVERY piece
     /// of close-lifecycle storage the round trip touches, including a replacement ladder in the
-    /// middle. Nothing is left behind.
+    /// middle.
+    ///
+    /// Immunefi #105667 / #104992: two things are now DELIBERATELY left behind, and are asserted
+    /// below — the thaw (`closeThawUntil`) and the one-cancel mark of the cancelled close
+    /// (`cancelledCloseIntent`). The round trip was never a no-op for the channel: it spent cancel
+    /// material and, with a same-block re-freeze, withheld the pending block for good.
     function test_REFUTED_C3_roundTripIsAGenuineStorageNoOp() external {
         uint64 nonce0 = manager.currentCloseFreezeNonce();
         uint8 status0 = uint8(manager.channelStatus());
@@ -381,8 +410,19 @@ contract CloseLifecycleRedTeamTest is CloseSettlementBase {
         ChannelSettlementManager.CloseIntent memory b = _intentAt(9, 11);
         manager.submitCloseIntent(b, _closeProof(b)); // a replacement rung, for good measure
         bytes32 digest = manager.computeCloseIntentDigest(b);
-        manager.cancelClose(_cancelRequest(digest, 12), _cancelProof(_cancelRequest(digest, 12)));
+        bytes memory cancelProof = _cancelProof(_cancelRequest(digest, 12));
+        _elapseCancelDelay();
+        manager.cancelClose(_cancelRequest(digest, 12), cancelProof);
 
+        assertEq(
+            manager.closeThawUntil(),
+            vm.getBlockTimestamp() + manager.CLOSE_THAW_SECS(),
+            "#105667: the thaw outlives the round trip"
+        );
+        assertTrue(manager.cancelledCloseIntent(digest), "#104992: the cancelled close keeps its mark");
+        assertFalse(
+            manager.cancelledCloseIntent(manager.computeCloseIntentDigest(a)), "only the cancelled close is marked"
+        );
         assertEq(manager.currentCloseFreezeNonce(), nonce0, "era restored");
         assertEq(uint8(manager.channelStatus()), status0, "status restored");
         assertEq(manager.closeRequestedAt(), requestedAt0, "closeRequestedAt restored");
@@ -440,13 +480,16 @@ contract CloseLifecycleRedTeamTest is CloseSettlementBase {
         assertGt(manager.closeChallengeHorizon(), 0, "armed on the first intent");
 
         bytes32 digest = manager.computeCloseIntentDigest(a);
-        manager.cancelClose(_cancelRequest(digest, 12), _cancelProof(_cancelRequest(digest, 12)));
+        bytes memory cancelProof = _cancelProof(_cancelRequest(digest, 12));
+        _elapseCancelDelay();
+        manager.cancelClose(_cancelRequest(digest, 12), cancelProof);
         assertEq(manager.closeChallengeHorizon(), 0, "cleared with the era");
         assertFalse(manager.getPendingClose().active, "and pendingClose went with it");
 
         // Next era re-anchors from scratch: a full window, not a stale clamp into the past.
+        _elapseThaw();
         _requestCloseAndElapseGrace();
-        uint256 t = block.timestamp;
+        uint256 t = vm.getBlockTimestamp();
         manager.submitCloseIntent(a, _closeProof(a));
         assertEq(manager.closeChallengeHorizon(), t + 2 * CHALLENGE_PERIOD, "re-anchored");
         assertEq(manager.getPendingClose().challengeDeadline, t + CHALLENGE_PERIOD, "full window");
@@ -517,19 +560,22 @@ contract CloseLifecycleRedTeamTest is CloseSettlementBase {
         ChannelSettlementManager.CloseIntent memory bait = _intentAt(9, 10);
         manager.submitCloseIntent(bait, _closeProof(bait));
         bytes32 d = manager.computeCloseIntentDigest(bait);
+        bytes memory baitCancelProof = _cancelProof(_cancelRequest(d, 9_999));
+        _elapseCancelDelay();
         vm.prank(eve);
-        manager.cancelClose(_cancelRequest(d, 9_999), _cancelProof(_cancelRequest(d, 9_999)));
+        manager.cancelClose(_cancelRequest(d, 9_999), baitCancelProof);
         assertEq(manager.highestCancelledRevivedStateVersion(), 9_999, "floor is maximal");
 
         // Alice, holding only v20 — far BELOW the floor — still closes and exits.
+        _elapseThaw();
         uint64 freezeNonce = manager.currentCloseFreezeNonce();
         uint64 cancellationFloor = manager.highestCancelledRevivedStateVersion();
         vm.prank(alice);
         manager.requestClose(freezeNonce, cancellationFloor);
-        vm.warp(block.timestamp + GRACE);
+        vm.warp(vm.getBlockTimestamp() + GRACE);
         ChannelSettlementManager.CloseIntent memory honest = _intentAt(9, 20);
         manager.submitCloseIntent(honest, _closeProof(honest));
-        vm.warp(block.timestamp + CHALLENGE_PERIOD + 1);
+        vm.warp(vm.getBlockTimestamp() + CHALLENGE_PERIOD + 1);
         manager.finalizeCloseGuarded(manager.getPendingClose().closeIntentDigest, manager.closeRequestGeneration());
 
         assertEq(

@@ -294,16 +294,31 @@ fn inter_channel_live_send_and_credit() {
         "bundle apply does not change channel_fund"
     );
 
-    // The SAME tx leaf is chained exactly once on both sides. A folds it in the debit state; B
-    // recomputes and folds it in the fund-import state. The bundle is only the ciphertext
-    // accounting half of that receive and therefore leaves the chain unchanged.
-    let a_leaf = descriptor.inter_channel_tx.tx_leaf_hash().expect("tx leaf");
+    // ONE transfer is chained exactly once on each side, as two DIFFERENT kind-tagged entries
+    // (Immunefi #105989 / #106841): A folds the IMTS entry of its base send in the debit state; B
+    // recomputes and folds the IMTR entry of the received transfer in the fund-import state. The
+    // bundle is only the ciphertext accounting half of that receive and therefore leaves the
+    // chain unchanged.
     use intmax3_zkp::common::balance_state::settled_tx_chain_push;
-    let b_import_chain_expected =
-        settled_tx_chain_push(b.snapshot.state.balance_state.settled_tx_chain, a_leaf);
+    let b_receive_entry = descriptor
+        .inter_channel_tx
+        .settled_receive_entry(descriptor.amount)
+        .expect("receive entry");
+    assert_ne!(
+        b_receive_entry,
+        descriptor
+            .inter_channel_tx
+            .settled_send_entry(descriptor.amount)
+            .expect("send entry"),
+        "a receipt must never be the chain step of the send it receives"
+    );
+    let b_import_chain_expected = settled_tx_chain_push(
+        b.snapshot.state.balance_state.settled_tx_chain,
+        b_receive_entry,
+    );
     assert_eq!(
         credit.fund_import_state.balance_state.settled_tx_chain, b_import_chain_expected,
-        "B fund import chains the SAME tx leaf the sender chained"
+        "B fund import chains the IMTR entry of the transfer the sender sent"
     );
     assert_eq!(
         credit.bundle_apply_state.balance_state.settled_tx_chain,

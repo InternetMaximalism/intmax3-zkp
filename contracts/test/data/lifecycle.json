@@ -1,6 +1,6 @@
 {
   "genesis_state_root": "0x65fab2e06add194475e8e31c05e3765d286956d7297ab88e008e9c223391c70e",
-  "final_state_root": "0x8f690679d09fc9ef4efc0ddef419c60dc70fe838503d2b8b64ae3ccddac27ddd",
+  "final_state_root": "0x5250586fdd4d28031161e4189e49ad4403747f1a51be78d6d916e5132ebdf837",
   "registration": {
     "channel_id": 1,
     "bp_member_slot": 0,
@@ -41,7 +41,8 @@
         0,
         0
       ],
-      "block_number": 1
+      "block_number": 1,
+      "head_digest": "0x0000000000000000000000000000000000000000000000000000000000000000"
     },
     {
       "channel_id": 0,
@@ -51,7 +52,8 @@
         0,
         0
       ],
-      "block_number": 2
+      "block_number": 2,
+      "head_digest": "0x0000000000000000000000000000000000000000000000000000000000000000"
     },
     {
       "channel_id": 1,
@@ -61,7 +63,8 @@
         1,
         0
       ],
-      "block_number": 3
+      "block_number": 3,
+      "head_digest": "0xe18a469196787a195bb05029cd634afc0ce73c5b45d5754c2d0a4f16a6c30176"
     }
   ],
   "vpis": {
@@ -69,10 +72,10 @@
     "initial_block_chain": "0x0000000000000000000000000000000000000000000000000000000000000000",
     "initial_ext_commitment": "0x65fab2e06add194475e8e31c05e3765d286956d7297ab88e008e9c223391c70e",
     "final_block_number": 3,
-    "final_block_chain": "0xf58cb4eb47b47a41c097d5f75d3145c405a43bdf29145ef5f8184ed85b3d14bf",
-    "final_ext_commitment": "0x8f690679d09fc9ef4efc0ddef419c60dc70fe838503d2b8b64ae3ccddac27ddd",
+    "final_block_chain": "0xe14561836563863cd03cb0afc518879a4e088086f5ace451eb0943ac697284c3",
+    "final_ext_commitment": "0x5250586fdd4d28031161e4189e49ad4403747f1a51be78d6d916e5132ebdf837",
     "prover": "0x0000000000000000000000000000000000000000"
   },
-  "proof_hash": "0xeb364ef3eeeab743adb71cf9b8b3bcdcf60ddfb6fe0e702e8d012bb4e00210c2",
-  "proof_length": 122668
+  "proof_hash": "0x98dcbcbf0d3c408fd820401b399ec59e41fec5a78a3ab227d0064757051103da",
+  "proof_length": 123052
 }

@@ -371,6 +371,12 @@ async function main() {
       if (fw) await lock(() => runtime.dispatch({ source: 'timer', kind: 'settle_due', closeIntentDigest: fw.params && fw.params.closeIntentDigest }));
       const pw = store.findTicket((t) => t.type === 'partial_withdrawal' && t.status === 'settle_finalizable');
       if (pw) await lock(() => runtime.dispatch({ source: 'timer', kind: 'pw_finalize_due', authDigest: pw.params && pw.params.authDigest }));
+      // A stale-close cancel the Manager deferred (CancelTooEarly, Immunefi #104920) is resumed at
+      // the L1 time it named, once, here: never by the chain watcher re-running the event.
+      const deferred = store.get('staleCloseDeferred');
+      if (deferred && Date.now() / 1000 >= Number(deferred.retryAt)) {
+        await lock(() => runtime.dispatch({ source: 'timer', kind: 'stale_close_due' }));
+      }
     }
   }
 

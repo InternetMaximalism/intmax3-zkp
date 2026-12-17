@@ -11,7 +11,8 @@ use p3_commit::ExtensionMmcs;
 use p3_dft::Radix2DitParallel;
 use p3_field::extension::BinomialExtensionField;
 use p3_field::Field;
-use p3_fri::{FriParameters, HidingFriPcs, TwoAdicFriPcs};
+use p3_field::BasedVectorSpace;
+use p3_fri::{zk_min_blinding_rows, FriParameters, HidingFriPcs, TwoAdicFriPcs};
 use p3_keccak::{Keccak256Hash, KeccakF};
 use p3_merkle_tree::{MerkleTreeHidingMmcs, MerkleTreeMmcs};
 use p3_symmetric::{
@@ -129,6 +130,19 @@ pub fn zk_test_config() -> RegevZkStarkConfig {
     zk_config_with(ZkRng::seed_from_u64(0), ZkFriSpec::TEST)
 }
 
+/// Dimension of [`Challenge`] over [`Val`] (the quartic BabyBear extension).
+pub const CHALLENGE_DIMENSION: usize = <Challenge as BasedVectorSpace<Val>>::DIMENSION;
+
+/// Number of uniformly random codeword columns the hiding PCS appends to EVERY committed matrix.
+///
+/// SECURITY (Immunefi #104925 / #104944): these columns are what masks the FRI batch — the
+/// commit-phase openings are values of `sum_k alpha^k f_k`, and they are independent of the
+/// witness only if the random columns alone span the challenge field, i.e. there are at least
+/// [`CHALLENGE_DIMENSION`] of them. (Immunefi #105020: the count is also a constant of the
+/// verifying key; the PCS verifier rejects any opening that carries a different number.)
+pub const ZK_NUM_RANDOM_CODEWORDS: usize = 4;
+const _: () = assert!(ZK_NUM_RANDOM_CODEWORDS >= CHALLENGE_DIMENSION);
+
 /// FRI parameters for the hiding configs. `log_blowup` must stay >= 2: the
 /// hiding PCS spends part of the degree budget on the random codeword.
 pub struct ZkFriSpec {
@@ -140,6 +154,23 @@ pub struct ZkFriSpec {
 }
 
 impl ZkFriSpec {
+    /// The smallest trace height that may be proved under this spec.
+    ///
+    /// SECURITY (Immunefi #104925 / #104944): the hiding PCS blinds a height-`h` trace with `h`
+    /// random rows, and a proof publishes `2 * num_queries + 2 * CHALLENGE_DIMENSION`
+    /// base-field evaluations of every witness column (one LDE row and one next-row image per
+    /// query, plus the openings at `zeta` and `g * zeta`; see
+    /// [`p3_fri::zk_revealed_evaluations`] for the derivation). A shorter trace is not hidden
+    /// at all: the 8-row hash-signature trace gave up its secret key to a 9-unknown linear
+    /// solve. The bound carries a factor-2 margin and is enforced three times: at compile time
+    /// against every production trace height (`src/regev`), by the PCS prover (panics) and by
+    /// the PCS verifier (rejects).
+    ///
+    /// Production: `2 * (2 * 42 + 2 * 4) = 184`, so the minimum power-of-two height is 256.
+    pub const fn min_zk_trace_height(&self) -> usize {
+        zk_min_blinding_rows(self.num_queries, CHALLENGE_DIMENSION)
+    }
+
     /// ~100-bit conjectured security at rate 1/4.
     ///
     /// `max_log_arity = 4` (not 1): measured at n = 2048 it is both faster to
@@ -202,7 +233,13 @@ fn zk_config_with(mut rng: ZkRng, spec: ZkFriSpec) -> RegevZkStarkConfig {
         query_proof_of_work_bits: spec.query_proof_of_work_bits,
         mmcs: challenge_mmcs,
     };
-    let pcs = ZkPcs::new(Dft::default(), val_mmcs, fri_params, 4, mask_rng);
+    let pcs = ZkPcs::new(
+        Dft::default(),
+        val_mmcs,
+        fri_params,
+        ZK_NUM_RANDOM_CODEWORDS,
+        mask_rng,
+    );
     let challenger = ZkChallenger::from_hasher(vec![], ByteHash {});
     RegevZkStarkConfig::new(pcs, challenger)
 }

@@ -9,9 +9,12 @@ mod e2e_flow;
 pub mod h1_gadget;
 pub mod post_close_claim_circuit;
 pub mod post_close_claim_pis;
+pub mod signed_head_circuit;
 pub mod state_update_verifier;
 pub mod withdrawal_claim_circuit;
 pub mod withdrawal_claim_pis;
 
 pub mod late_deposit_circuit;
 pub mod late_incoming_circuit;
+#[cfg(all(test, feature = "authenticated-tail-receive"))]
+pub(crate) mod late_incoming_signed_head_tests;

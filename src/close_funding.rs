@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     circuits::balance::common::recipient::calculate_recipient_from_address,
     common::{
-        balance_state::settled_tx_chain_push,
+        balance_state::{settled_send_entry_for_transfers, settled_tx_chain_push},
         channel::{ChannelState, token_funds_digest},
         channel_id::ChannelId,
         transfer::Transfer,
@@ -248,8 +248,14 @@ pub fn build_close_funding_proposal(
         .state_version
         .checked_add(1)
         .ok_or(CloseFundingError::CounterOverflow("state_version"))?;
-    proposed_state.balance_state.settled_tx_chain =
-        settled_tx_chain_push(head.balance_state.settled_tx_chain, funding_aux_data);
+    // SECURITY (Immunefi #105989, #106841): the terminal child's chain step is the `IMTS` entry
+    // of the funding tx — its hash commits the whole per-token transfer tree and the base nonce —
+    // exactly what `SendTxCircuit` pushes when the block settles. It used to be the bare
+    // `funding_aux_data` word (the `aux_data` of transfer 0 only).
+    proposed_state.balance_state.settled_tx_chain = settled_tx_chain_push(
+        head.balance_state.settled_tx_chain,
+        close_funding_chain_entry(&plan),
+    );
     proposed_state.prev_digest = head.digest;
     proposed_state.h2_tag = tx_tree_root;
     proposed_state.member_signatures.clear();
@@ -259,6 +265,12 @@ pub fn build_close_funding_proposal(
         plan,
         proposed_state,
     })
+}
+
+/// The settled-tx-chain entry the close-funding transaction pushes on the channel head and in the
+/// Balance IVC: the `IMTS` entry of the base tx holding exactly `plan.transfers` at `base_nonce`.
+pub fn close_funding_chain_entry(plan: &CloseFundingPlan) -> Bytes32 {
+    settled_send_entry_for_transfers(&plan.transfers, plan.base_nonce)
 }
 
 /// Rebuild-equality co-signer/producer gate. No caller-supplied field is trusted independently.

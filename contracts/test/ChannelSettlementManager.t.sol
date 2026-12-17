@@ -28,6 +28,12 @@ contract MockChannelRegistry is IChannelRegistry {
         verifier = verifier_;
     }
 
+    /// @dev Immunefi #104962: this double records no posted heads, so a close in posted-head mode
+    ///      is always refused; the real record is exercised in AuditFixHPostedHead.t.sol.
+    function isFinalizedPostedHead(uint64, bytes32) external pure virtual returns (bool) {
+        return false;
+    }
+
     function isFinalizedStateRoot(bytes32) external pure returns (bool) {
         return true;
     }
@@ -503,6 +509,12 @@ contract MockChannelRegistry is IChannelRegistry {
 
         function _submitClose(ChannelSettlementManager.CloseIntent memory intent) internal {
             manager.submitCloseIntent(intent, _closeProof(intent));
+        }
+
+        /// Immunefi #104920: a pending close can be cancelled only once the era's first intent is
+        /// `min(MIN_CLOSE_RESPONSE_SECS, challengePeriod / 2)` old.
+        function _elapseCancelDelay() internal {
+            vm.warp(vm.getBlockTimestamp() + 3_600);
         }
 
         /// Two-step close preamble: a member freezes the channel and the grace window elapses.
@@ -1423,8 +1435,19 @@ contract MockChannelRegistry is IChannelRegistry {
                 revivedStateVersion: 13,
                 revivedChannelStateDigest: keccak256("revived_state")
             });
-            manager.cancelClose(request, _cancelCloseProof(request));
+            bytes memory cancelProof = _cancelCloseProof(request);
+            // Immunefi #104920: the cancel is refused in the block of the first intent.
+            vm.expectRevert(
+                abi.encodeWithSelector(
+                    ChannelSettlementManager.CancelTooEarly.selector, uint64(vm.getBlockTimestamp() + 3_600)
+                )
+            );
+            manager.cancelClose(request, cancelProof);
+            _elapseCancelDelay();
+            manager.cancelClose(request, cancelProof);
             assertEq(manager.closeRequestedAt(), 0);
+            uint64 thawUntil = manager.closeThawUntil();
+            assertEq(thawUntil, vm.getBlockTimestamp() + manager.CLOSE_THAW_SECS(), "every cancel opens a thaw");
 
             // Re-closing straight away is barred: the channel is Active again.
             //
@@ -1439,16 +1462,26 @@ contract MockChannelRegistry is IChannelRegistry {
             vm.expectRevert(ChannelSettlementManager.CloseNotRequested.selector);
             manager.submitCloseIntent(reclose, recloseProof);
 
-            // A fresh requestClose starts a fresh grace window.
+            // Immunefi #105667: no close can be requested while the channel is thawing.
             uint64 freezeNonce = manager.currentCloseFreezeNonce();
             uint64 cancellationFloor = manager.highestCancelledRevivedStateVersion();
+            vm.prank(bob);
+            vm.expectRevert(abi.encodeWithSelector(ChannelSettlementManager.ChannelThawing.selector, thawUntil));
+            manager.requestClose(freezeNonce, cancellationFloor);
+            vm.warp(thawUntil - 1);
+            vm.prank(bob);
+            vm.expectRevert(abi.encodeWithSelector(ChannelSettlementManager.ChannelThawing.selector, thawUntil));
+            manager.requestClose(freezeNonce, cancellationFloor);
+            vm.warp(thawUntil);
+
+            // A fresh requestClose starts a fresh grace window.
             vm.prank(bob);
             manager.requestClose(freezeNonce, cancellationFloor);
             assertEq(manager.currentCloseFreezeNonce(), 1);
             vm.expectRevert(ChannelSettlementManager.GracePeriodNotElapsed.selector);
             manager.submitCloseIntent(reclose, recloseProof);
 
-            vm.warp(block.timestamp + GRACE);
+            vm.warp(vm.getBlockTimestamp() + GRACE);
             manager.submitCloseIntent(reclose, recloseProof);
             assertEq(
                 uint256(manager.channelStatus()), uint256(ChannelSettlementManager.ChannelLifecycleStatus.ClosePending)
@@ -1545,6 +1578,7 @@ contract MockChannelRegistry is IChannelRegistry {
                 revivedStateVersion: 13,
                 revivedChannelStateDigest: keccak256("guarded-revived-state")
             });
+            _elapseCancelDelay();
             m.cancelClose(cancel, _cancelCloseProofFor(m, cancel));
 
             assertEq(m.currentCloseFreezeNonce(), 0, "cancel deliberately restores the freeze nonce");
@@ -1553,6 +1587,12 @@ contract MockChannelRegistry is IChannelRegistry {
             vm.expectRevert(ChannelSettlementManager.InvalidFreezeNonce.selector);
             m.requestCloseAsParticipant(2, USER_D, daveProof, 0, 0);
 
+            // Immunefi #105667: the participant entry point honours the thaw too.
+            uint64 thawUntil = m.closeThawUntil();
+            vm.prank(dave);
+            vm.expectRevert(abi.encodeWithSelector(ChannelSettlementManager.ChannelThawing.selector, thawUntil));
+            m.requestCloseAsParticipant(2, USER_D, daveProof, 0, 13);
+            vm.warp(thawUntil);
             vm.prank(dave);
             m.requestCloseAsParticipant(2, USER_D, daveProof, 0, 13);
             assertEq(
@@ -1726,6 +1766,7 @@ contract MockChannelRegistry is IChannelRegistry {
                 revivedChannelStateDigest: keccak256("revived_state")
             });
 
+            _elapseCancelDelay();
             manager.cancelClose(request, _cancelCloseProof(request));
 
             assertEq(uint256(manager.channelStatus()), uint256(ChannelSettlementManager.ChannelLifecycleStatus.Active));
@@ -1768,6 +1809,7 @@ contract MockChannelRegistry is IChannelRegistry {
                 request.revivedChannelStateDigest
             );
             bytes memory forged = CloseTestLib.proofWithLimbs(forgedLimbs);
+            _elapseCancelDelay();
             vm.expectRevert(bytes("claim limb mismatch"));
             manager.cancelClose(request, forged);
 
@@ -1806,6 +1848,7 @@ contract MockChannelRegistry is IChannelRegistry {
             manager.cancelClose(wrong, validProof);
 
             // Crypto-invalid proof (limbs correct, but MLE verdict=false) → InvalidCancelProof.
+            _elapseCancelDelay();
             cancelCloseMle.setVerdict(false);
             vm.expectRevert(MockPinnedMleVerifierV2.MockMleVerificationRejected.selector);
             manager.cancelClose(request, validProof);

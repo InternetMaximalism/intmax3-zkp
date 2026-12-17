@@ -404,16 +404,46 @@ function liveReceiveInterChannel(channelId, body) {
   return execute({ command: 'liveReceiveInterChannel', channelId, ...body });
 }
 
-// Post-close refund lane of a deposit no signed state imported (claimLateDeposit). `body`:
-// { closeIntentDigest, finalBalanceStateH1, confirmedCommitment, request?, depositSalt? }.
+// Post-close late lanes (Immunefi #104912, #104915). CloseFundingMaterializer has NO late cursor:
+// every late claim proves one receive step from this daemon's own Balance generation of the
+// CLOSED HEAD, never from the state after another claim, so claims are independent and may be
+// prepared and sent in any order or concurrently.
+//
+// The candidate starts: `{ starts: [{ commitment, balanceGeneration, source, namesRetainedDeposit }] }`
+// for the Manager's `finalizedSettledTxChain()`. The caller asks the materializer
+// `isLateClaimStart(channel, commitment)` for each and uses one that L1 admits.
+function liveLateClaimStarts(channelId, finalizedSettledTxChain) {
+  return execute({ command: 'liveLateClaimStarts', channelId, finalizedSettledTxChain });
+}
+
+// When L1 admits none of them: this daemon's own CloseAssetBacking proof of the closed head, as
+// `{ commitment, source, backingPublicInputs, compactProof }`; `compactProof` is the calldata of
+// `materializer.attestSignedHeadBacking(manager, compactProof)`. `body`:
+// { finalizedSettledTxChain, finalizedTokenFundsDigest, startCommitment?, closedHead? }.
+function liveLateClaimStartBacking(channelId, body) {
+  return execute({ command: 'liveLateClaimStartBacking', channelId, ...body });
+}
+
+// Post-close refund lane of a deposit no signed state imported (claimLateDeposit). Read-only on
+// the daemon. `body`: { closeIntentDigest, finalBalanceStateH1, finalizedSettledTxChain,
+// startCommitment, request?, depositSalt? }.
 function livePrepareLateDeposit(channelId, body) {
   return execute({ command: 'livePrepareLateDeposit', channelId, ...body });
 }
 
-/// Adopt a finalized late-deposit claim's next cursor (`{ prepared, confirmedCommitment }`): the
-/// following late claim starts there. Idempotent.
-function liveAdoptLateDeposit(channelId, body) {
-  return execute({ command: 'liveAdoptLateDeposit', channelId, ...body });
+// Post-close lane of an inter-channel payment no signed state of the channel imported
+// (claimLateIncoming). Read-only on the daemon, from the same start as every other late claim.
+// `body`: { closeIntentDigest, finalBalanceStateH1, finalizedSettledTxChain, startCommitment,
+// descriptor, sourceArtifact, recipientBinding, registeredMemberSetCommitment? }.
+// `recipientBinding` is the payee wallet's artifact (`channel_member late-incoming-binding`). It
+// opens the closed head when that head has the payee's slot; otherwise it opens the N-of-N signed
+// head the payee joined on and carries that head's proof (Immunefi #105082), and
+// `registeredMemberSetCommitment` (rollup.channelMemberSetCommitment, read by the caller) is then
+// required: a head signed by any other member set is refused. Answers
+// { recipientHead: 'closedHead' | 'signedHead', prepared: { statement, signedHeadMemberSet?,
+// compactProof, mleJson, mleConfigJson } }.
+function livePrepareLateIncoming(channelId, body) {
+  return execute({ command: 'livePrepareLateIncoming', channelId, ...body });
 }
 
 /// Terminate the resident daemon (server shutdown / test teardown). In-flight waiters are
@@ -464,8 +494,10 @@ module.exports = {
   liveCloseFundingPayoutArtifacts,
   authoritativeBaseNonceEnv,
   liveReceiveInterChannel,
+  liveLateClaimStarts,
+  liveLateClaimStartBacking,
   livePrepareLateDeposit,
-  liveAdoptLateDeposit,
+  livePrepareLateIncoming,
   liveBurnPayoutArtifacts,
   liveSnapshotExists,
   liveSnapshotPath,

@@ -11,6 +11,7 @@
 use plonky2::{
     field::extension::Extendable,
     hash::hash_types::RichField,
+    iop::target::Target,
     plonk::{
         circuit_builder::CircuitBuilder,
         config::{AlgebraicHasher, GenericConfig},
@@ -20,7 +21,13 @@ use plonky2_keccak::builder::BuilderKeccak256 as _;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    common::channel::{ChannelError, ChannelId, hash_words, split_u64},
+    common::{
+        channel::{ChannelError, ChannelId, hash_words, split_u64},
+        deposit::Deposit,
+        transfer::{SettledTransfer, Transfer},
+        trees::transfer_tree::TransferTree,
+        tx::Tx,
+    },
     constants::{
         BALANCE_SLOT_LEAF_DOMAIN_V2, BALANCE_SLOT_TREE_HEIGHT, BALANCE_STATE_DOMAIN_V2,
         MAX_CHANNEL_MEMBERS, MAX_CHANNEL_TOKENS, MAX_SIG_CLUSTER,
@@ -29,9 +36,11 @@ use crate::{
         address::Address,
         bytes32::{Bytes32, Bytes32Target},
         u32limb_trait::{U32LimbTargetTrait as _, U32LimbTrait as _},
+        u256::{U256, U256Target},
     },
     regev::{MAX_HOMO_ADDS_BEFORE_REFRESH, RegevCiphertext},
     utils::{
+        leafable::Leafable as _,
         leafable_hasher::{LeafableHasher as _, PoseidonLeafableHasher},
         poseidon_hash_out::PoseidonHashOut,
         trees::incremental_merkle_tree::IncrementalMerkleProof,
@@ -51,6 +60,13 @@ pub const BALANCE_STATE_HASH_DOMAIN: u32 = 0x494d4248;
 pub const TX_LEAF_DOMAIN: u32 = 0x494d544c;
 /// Domain separator for [`settled_tx_chain_push`] ("IMTC").
 pub const SETTLED_TX_CHAIN_DOMAIN: u32 = 0x494d5443;
+/// Kind domain of a settled-tx-chain entry that consumes an L1 deposit ("IMTD").
+/// See [`settled_tx_chain_entry`].
+pub const SETTLED_DEPOSIT_ENTRY_DOMAIN: u32 = 0x494d5444;
+/// Kind domain of a settled-tx-chain entry that consumes a received base transfer ("IMTR").
+pub const SETTLED_RECEIVE_ENTRY_DOMAIN: u32 = 0x494d5452;
+/// Kind domain of a settled-tx-chain entry for one of the channel's own base sends ("IMTS").
+pub const SETTLED_SEND_ENTRY_DOMAIN: u32 = 0x494d5453;
 
 /// Imported funds not yet reflected in a recipient ciphertext ("IMUI").
 /// An import inserts this tagged leaf; bundle application replaces it with the plain tx hash
@@ -1182,9 +1198,164 @@ pub fn tx_leaf_hash(
     hash_words(&[sender_wing.to_u32_vec(), receiver_wing.to_u32_vec()].concat())
 }
 
+/// What a settled-tx-chain entry stands for. The kind selects the entry's domain word, so an
+/// entry of one kind can never be reproduced by a step of another kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettledEntryKind {
+    /// `ReceiveDeposit`: `id` = [`Deposit::nullifier`], the value the step inserts into the
+    /// Balance nullifier tree and the value `LateDepositCircuit` exposes as its nullifier.
+    DepositImport,
+    /// `ReceiveTransfer`: `id` = [`SettledTransfer::nullifier`], the value the step inserts into
+    /// the Balance nullifier tree and the value `LateIncomingCircuit` exposes as its nullifier.
+    ReceivedTransfer,
+    /// `SendTx` with a valid spend: `id` = [`settled_send_id`], the hash of the settled base
+    /// `Tx` (transfer-tree root and nonce), which fixes every transfer the spend debited.
+    OwnSend,
+}
+
+impl SettledEntryKind {
+    pub const fn domain(self) -> u32 {
+        match self {
+            Self::DepositImport => SETTLED_DEPOSIT_ENTRY_DOMAIN,
+            Self::ReceivedTransfer => SETTLED_RECEIVE_ENTRY_DOMAIN,
+            Self::OwnSend => SETTLED_SEND_ENTRY_DOMAIN,
+        }
+    }
+}
+
+/// One settled-tx-chain entry:
+/// `keccak([kind domain, id(8 limbs), token_index(1 limb), amount(8 limbs)])` (18 u32 words).
+///
+/// SECURITY (Immunefi #105989, #106725, #106841): before this, the three Balance steps folded a
+/// bare 32-byte word with the same untagged push: the deposit nullifier (`ReceiveDeposit`), the
+/// sender-chosen `aux_data` (`ReceiveTransfer`, skipped when it was zero) and the `aux_data` of
+/// transfer 0 (`SendTx`, skipped when it was zero). A word carried no kind, token or amount, so a
+/// zero-amount transfer whose `aux_data` was a deposit nullifier, a tx leaf of a send, or the
+/// leaf of another receipt reproduced that entry, and a Balance history the co-signers never
+/// signed matched the signed chain. `CloseAssetBacking` binds a Balance proof to a signed head by
+/// exactly this chain, so the L1 close and late lanes then paid from the forged history.
+///
+/// Every step that changes the private Balance state now pushes exactly one entry, and the entry
+/// fixes what the step did:
+///
+/// * the kind domain separates deposit import / received transfer / own send;
+/// * `id` is the nullifier the step inserts (receives) or the settled `Tx` hash (send), never a
+///   value the counterparty picks freely;
+/// * `token_index` and `amount` are the asset-tree delta of a receive (for a send: of transfer 0;
+///   the `Tx` hash in `id` already fixes the whole transfer tree).
+///
+/// Hence two Balance histories of one channel with equal `settled_tx_chain` consumed the same
+/// sequence of (kind, id, token, amount): same nullifier set, same asset tree, same sent-tx tree.
+pub fn settled_tx_chain_entry(
+    kind: SettledEntryKind,
+    id: Bytes32,
+    token_index: u32,
+    amount: U256,
+) -> Bytes32 {
+    hash_words(
+        &[
+            vec![kind.domain()],
+            id.to_u32_vec(),
+            vec![token_index],
+            amount.to_u32_vec(),
+        ]
+        .concat(),
+    )
+}
+
+/// The entry `ReceiveDeposit` pushes for `deposit` (and the L1-deposit import of the channel
+/// layer signs): kind `IMTD`, id = the deposit nullifier.
+pub fn settled_deposit_entry(deposit: &Deposit) -> Bytes32 {
+    settled_tx_chain_entry(
+        SettledEntryKind::DepositImport,
+        deposit.nullifier(),
+        deposit.token_index,
+        deposit.amount,
+    )
+}
+
+/// The entry `ReceiveTransfer` pushes for `transfer` (and the fund import of the channel layer
+/// signs): kind `IMTR`, id = the settled-transfer nullifier, which commits the transfer leaf,
+/// the sending channel, the transfer index and the sender's nonce.
+pub fn settled_receive_entry(transfer: &SettledTransfer) -> Bytes32 {
+    settled_tx_chain_entry(
+        SettledEntryKind::ReceivedTransfer,
+        transfer.nullifier(),
+        transfer.inner.token_index,
+        transfer.inner.amount,
+    )
+}
+
+/// Canonical id of one of the channel's own base sends: the Poseidon hash of the settled `Tx`
+/// (`transfer_tree_root`, `nonce`), i.e. the leaf the send occupies in the sent-tx tree. The
+/// transfer-tree root commits all `MAX_NUM_TRANSFERS_PER_TX` transfers the spend debited.
+pub fn settled_send_id(tx: &Tx) -> Bytes32 {
+    Bytes32::from(tx.hash())
+}
+
+/// The entry `SendTx` pushes for a valid spend of `tx` (and the inter-channel send, burn and
+/// close-funding transitions of the channel layer sign): kind `IMTS`, id = [`settled_send_id`],
+/// token and amount of the transfer at index 0 of the tx's transfer tree.
+pub fn settled_send_entry(tx: &Tx, first_transfer: &Transfer) -> Bytes32 {
+    settled_tx_chain_entry(
+        SettledEntryKind::OwnSend,
+        settled_send_id(tx),
+        first_transfer.token_index,
+        first_transfer.amount,
+    )
+}
+
+/// [`settled_send_entry`] for a base send whose transfer tree holds exactly `transfers`, in
+/// order from index 0 (every other leaf empty), at sender nonce `nonce`. This is the shape of
+/// every send the channel layer signs: one transfer for an inter-channel send or a burn, one
+/// transfer per funded token for close funding.
+pub fn settled_send_entry_for_transfers(transfers: &[Transfer], nonce: u32) -> Bytes32 {
+    let mut transfer_tree = TransferTree::init();
+    for transfer in transfers {
+        transfer_tree.push(transfer.clone());
+    }
+    let tx = Tx {
+        transfer_tree_root: transfer_tree.get_root(),
+        nonce,
+    };
+    let first_transfer = transfers.first().cloned().unwrap_or_default();
+    settled_send_entry(&tx, &first_transfer)
+}
+
+/// In-circuit twin of [`settled_tx_chain_entry`].
+///
+/// SECURITY: the preimage layout MUST stay byte-identical to the native function. `id` and
+/// `amount` must already be 32-bit limbs (the keccak gadget does not range-check its inputs);
+/// `token_index` is range-checked here because `TransferTarget::new` leaves it unchecked.
+pub fn settled_tx_chain_entry_circuit<F, C, const D: usize>(
+    builder: &mut CircuitBuilder<F, D>,
+    kind: SettledEntryKind,
+    id: Bytes32Target,
+    token_index: Target,
+    amount: &U256Target,
+) -> Bytes32Target
+where
+    F: RichField + Extendable<D>,
+    C: GenericConfig<D, F = F> + 'static,
+    <C as GenericConfig<D>>::Hasher: AlgebraicHasher<F>,
+{
+    builder.range_check(token_index, 32);
+    let domain = builder.constant(F::from_canonical_u32(kind.domain()));
+    let inputs = [
+        vec![domain],
+        id.to_vec(),
+        vec![token_index],
+        amount.to_vec(),
+    ]
+    .concat();
+    Bytes32Target::from_slice(&builder.keccak256::<C>(&inputs))
+}
+
 /// detail2 §C-6 chain update: `chain' = keccak([SETTLED_TX_CHAIN_DOMAIN, chain, leaf])`.
-/// Used with `leaf = tx_leaf_hash(…)` for inter-channel settles and `leaf = deposit hash` for
-/// deposit/fund imports. In-channel transfers leave the chain unchanged.
+/// For the settled-tx chain, `leaf` is always a [`settled_tx_chain_entry`] (never a bare
+/// nullifier, tx leaf or `aux_data`). In-channel transfers leave the chain unchanged. The same
+/// two-word fold is also used for the inter-channel `tx_hash` and the shared-nullifier advance,
+/// which are not chain entries.
 pub fn settled_tx_chain_push(chain: Bytes32, leaf: Bytes32) -> Bytes32 {
     hash_words(
         &[
@@ -1880,6 +2051,394 @@ mod tests {
             let actual = Bytes32::from_u32_slice(&actual_limbs).unwrap();
             assert_eq!(actual, expected, "circuit chain push must match off-chain");
         }
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Immunefi #105989 / #106725 / #106841 — kind-tagged, value-bound settled-tx-chain entries.
+    // ---------------------------------------------------------------------------------------
+
+    use crate::{
+        circuits::balance::common::recipient::calculate_recipient_from_user_id,
+        common::{
+            salt::Salt,
+            u63::{BlockNumber, U63},
+        },
+    };
+
+    fn chain_of(entries: &[Bytes32]) -> Bytes32 {
+        entries.iter().fold(Bytes32::default(), |chain, entry| {
+            settled_tx_chain_push(chain, *entry)
+        })
+    }
+
+    fn channel(id: u64) -> ChannelId {
+        ChannelId::new(id).unwrap()
+    }
+
+    fn word(seed: u32) -> Bytes32 {
+        Bytes32::from_u32_slice(&[seed; 8]).unwrap()
+    }
+
+    fn deposit_to(channel_id: ChannelId, index: u64, depositor: u32, amount: u32) -> Deposit {
+        Deposit {
+            deposit_index: U63::new(index).unwrap(),
+            block_number: BlockNumber::new(1).unwrap(),
+            depositor: Address::from_u32_slice(&[depositor, 0, 0, 0, depositor]).unwrap(),
+            recipient: calculate_recipient_from_user_id(channel_id, Salt::default()),
+            token_index: 0,
+            amount: U256::from(amount),
+            aux_data: Bytes32::default(),
+        }
+    }
+
+    fn transfer_to(channel_id: ChannelId, token_index: u32, amount: u32, aux: Bytes32) -> Transfer {
+        Transfer {
+            recipient: calculate_recipient_from_user_id(channel_id, Salt::default()),
+            token_index,
+            amount: U256::from(amount),
+            aux_data: aux,
+        }
+    }
+
+    /// What `ReceiveTransferCircuit` pushes when `to` consumes `transfer`, sent by `from` at
+    /// `nonce` (transfer index 0).
+    fn receipt(transfer: &Transfer, from: ChannelId, nonce: u32) -> Bytes32 {
+        settled_receive_entry(&SettledTransfer::new(transfer.clone(), from, 0, nonce))
+    }
+
+    /// Pins the entry preimage `[kind domain, id(8), token_index, amount(8)]` (18 u32 words,
+    /// solidity-packed keccak) and the three kind domains. If this changes, every signed
+    /// settled_tx_chain and every Balance circuit digest changes.
+    #[test]
+    fn settled_tx_chain_entry_preimage_layout_and_kind_domains() {
+        assert_eq!(SETTLED_DEPOSIT_ENTRY_DOMAIN, u32::from_be_bytes(*b"IMTD"));
+        assert_eq!(SETTLED_RECEIVE_ENTRY_DOMAIN, u32::from_be_bytes(*b"IMTR"));
+        assert_eq!(SETTLED_SEND_ENTRY_DOMAIN, u32::from_be_bytes(*b"IMTS"));
+        let id = Bytes32::from_u32_slice(&[1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+        let amount = U256::from_u32_slice(&[0, 0, 0, 0, 0, 0, 0x11, 0x22]).unwrap();
+        for (kind, domain) in [
+            (SettledEntryKind::DepositImport, 0x494d_5444u32),
+            (SettledEntryKind::ReceivedTransfer, 0x494d_5452),
+            (SettledEntryKind::OwnSend, 0x494d_5453),
+        ] {
+            let words = [
+                domain, 1, 2, 3, 4, 5, 6, 7, 8,  // id
+                55, // token_index
+                0, 0, 0, 0, 0, 0, 0x11, 0x22, // amount
+            ];
+            let expected =
+                Bytes32::from_u32_slice(&plonky2_keccak::utils::solidity_keccak256(&words))
+                    .unwrap();
+            assert_eq!(settled_tx_chain_entry(kind, id, 55, amount), expected);
+        }
+        // Same (id, token, amount) under the three kinds: three different entries.
+        let entries = [
+            SettledEntryKind::DepositImport,
+            SettledEntryKind::ReceivedTransfer,
+            SettledEntryKind::OwnSend,
+        ]
+        .map(|kind| settled_tx_chain_entry(kind, id, 55, amount));
+        assert_ne!(entries[0], entries[1]);
+        assert_ne!(entries[0], entries[2]);
+        assert_ne!(entries[1], entries[2]);
+        // ... and an entry is never the bare id word the chain used to fold.
+        assert!(entries.iter().all(|entry| *entry != id));
+        // Token and amount are bound.
+        let base = settled_tx_chain_entry(SettledEntryKind::ReceivedTransfer, id, 55, amount);
+        assert_ne!(
+            base,
+            settled_tx_chain_entry(SettledEntryKind::ReceivedTransfer, id, 56, amount)
+        );
+        assert_ne!(
+            base,
+            settled_tx_chain_entry(
+                SettledEntryKind::ReceivedTransfer,
+                id,
+                55,
+                amount + U256::from(1u32)
+            )
+        );
+    }
+
+    /// The typed helpers use the canonical ids: the deposit nullifier, the settled-transfer
+    /// nullifier (the values `LateDepositCircuit` / `LateIncomingCircuit` expose to L1) and the
+    /// settled `Tx` hash.
+    #[test]
+    fn settled_entry_helpers_use_the_canonical_ids() {
+        let c = channel(7);
+        let deposit = deposit_to(c, 3, 0xaaaa, 100);
+        assert_eq!(
+            settled_deposit_entry(&deposit),
+            settled_tx_chain_entry(
+                SettledEntryKind::DepositImport,
+                deposit.nullifier(),
+                deposit.token_index,
+                deposit.amount
+            )
+        );
+        let transfer = transfer_to(c, 5, 9, word(4));
+        let settled = SettledTransfer::new(transfer.clone(), channel(9), 0, 2);
+        assert_eq!(
+            settled_receive_entry(&settled),
+            settled_tx_chain_entry(
+                SettledEntryKind::ReceivedTransfer,
+                settled.nullifier(),
+                5,
+                U256::from(9u32)
+            )
+        );
+        let mut tree = TransferTree::init();
+        tree.push(transfer.clone());
+        let tx = Tx {
+            transfer_tree_root: tree.get_root(),
+            nonce: 2,
+        };
+        assert_eq!(settled_send_id(&tx), Bytes32::from(tx.hash()));
+        assert_eq!(
+            settled_send_entry(&tx, &transfer),
+            settled_tx_chain_entry(
+                SettledEntryKind::OwnSend,
+                Bytes32::from(tx.hash()),
+                5,
+                U256::from(9u32)
+            )
+        );
+        assert_eq!(
+            settled_send_entry_for_transfers(std::slice::from_ref(&transfer), 2),
+            settled_send_entry(&tx, &transfer)
+        );
+        // The send id commits every transfer of the tx (close funding pays one per token), not
+        // only the one at index 0, and the nonce.
+        let second = transfer_to(c, 6, 1, word(4));
+        assert_ne!(
+            settled_send_entry_for_transfers(&[transfer.clone(), second], 2),
+            settled_send_entry_for_transfers(std::slice::from_ref(&transfer), 2)
+        );
+        assert_ne!(
+            settled_send_entry_for_transfers(std::slice::from_ref(&transfer), 3),
+            settled_send_entry_for_transfers(std::slice::from_ref(&transfer), 2)
+        );
+    }
+
+    /// SECURITY regression (Immunefi #105989), chain level. Channel C imported two deposits
+    /// D_A and D_B and signed a send X_out (state S_3). The forged Balance history imports only
+    /// D_A and receives two ZERO-amount transfers from an attacker channel E whose `aux_data` are
+    /// D_B's nullifier and X_out's chain word. At 8a126b95 all three histories' steps folded the
+    /// bare words, so the forged chain equalled S_3's with D_B's nullifier unconsumed.
+    #[test]
+    fn immunefi_105989_zero_amount_transfers_no_longer_rebuild_the_signed_chain() {
+        let (c, e) = (channel(7), channel(9));
+        let d_a = deposit_to(c, 0, 0xaaaa, 100);
+        let d_b = deposit_to(c, 1, 0xbbbb, 100);
+        // C's own send X_out: one transfer of 100 carrying a tx leaf, base nonce 0.
+        let x_out_leaf = tx_leaf_hash(word(1), word(2), word(3), word(4), word(5));
+        let x_out = transfer_to(channel(11), 0, 100, x_out_leaf);
+
+        // The pre-fix folds, to show the test reproduces the reported collision.
+        let legacy_signed = chain_of(&[d_a.nullifier(), d_b.nullifier(), x_out_leaf]);
+        let f_1 = transfer_to(c, 0, 0, d_b.nullifier());
+        let f_2 = transfer_to(c, 0, 0, x_out_leaf);
+        let legacy_forged = chain_of(&[d_a.nullifier(), f_1.aux_data, f_2.aux_data]);
+        assert_eq!(
+            legacy_forged, legacy_signed,
+            "control: the bare-word fold is forgeable exactly as reported"
+        );
+
+        // The signed head S_3 (what the co-signers fold) and the forged Balance history (what
+        // the circuits fold for the steps the forger can actually prove).
+        let signed = chain_of(&[
+            settled_deposit_entry(&d_a),
+            settled_deposit_entry(&d_b),
+            settled_send_entry_for_transfers(std::slice::from_ref(&x_out), 0),
+        ]);
+        let forged = chain_of(&[
+            settled_deposit_entry(&d_a),
+            receipt(&f_1, e, 0),
+            receipt(&f_2, e, 1),
+        ]);
+        assert_ne!(forged, signed);
+        // No choice of the forger's free fields helps: the id word of a receipt is the Poseidon
+        // nullifier of the transfer, and its kind word is IMTR.
+        assert_ne!(receipt(&f_1, e, 0), settled_deposit_entry(&d_b));
+        assert_ne!(
+            receipt(&f_2, e, 1),
+            settled_send_entry_for_transfers(std::slice::from_ref(&x_out), 0)
+        );
+        // Secondary path of the report: a transfer with `aux_data == 0` used to credit the asset
+        // tree with NO chain step. It is a step now.
+        let silent = transfer_to(c, 0, 100, Bytes32::default());
+        assert_ne!(
+            settled_tx_chain_push(signed, receipt(&silent, e, 2)),
+            signed
+        );
+    }
+
+    /// SECURITY regression (Immunefi #106841), chain level. C imported Alice's deposit and
+    /// Mallory's incoming transfer T_1 (10 units, tx leaf L_1), then signed Alice's send
+    /// (3.7 units, tx leaf L_alice) whose block never reached L1. Mallory's forged history
+    /// receives T_2 (6.3 units, T_1's leaf fields, E's next nonce) and T_3 (0 units, Alice's leaf
+    /// fields) instead: same summed funds, and — with bare tx leaves — the same chain, with T_1's
+    /// nullifier unconsumed so the late lane paid it again.
+    #[test]
+    fn immunefi_106841_a_receipt_no_longer_stands_in_for_a_send_or_another_receipt() {
+        let (c, e, b) = (channel(7), channel(9), channel(11));
+        let deposit = deposit_to(c, 0, 0xaaaa, 50);
+        let l_1 = tx_leaf_hash(word(1), word(2), word(3), word(4), word(5));
+        let l_alice = tx_leaf_hash(word(6), word(7), word(8), word(9), word(10));
+        let t_1 = transfer_to(c, 0, 100, l_1);
+        let alice_send = transfer_to(b, 0, 37, l_alice);
+        let t_2 = transfer_to(c, 0, 63, l_1);
+        let t_3 = transfer_to(c, 0, 0, l_alice);
+        // Same funds either way: 50 + 100 - 37 == 50 + 63 + 0.
+        assert_eq!(50 + 100 - 37, 50 + 63);
+
+        let legacy_signed = chain_of(&[deposit.nullifier(), l_1, l_alice]);
+        let legacy_forged = chain_of(&[deposit.nullifier(), t_2.aux_data, t_3.aux_data]);
+        assert_eq!(
+            legacy_forged, legacy_signed,
+            "control: the bare-leaf fold is forgeable exactly as reported"
+        );
+
+        let signed = chain_of(&[
+            settled_deposit_entry(&deposit),
+            receipt(&t_1, e, 0),
+            settled_send_entry_for_transfers(std::slice::from_ref(&alice_send), 0),
+        ]);
+        let forged = chain_of(&[
+            settled_deposit_entry(&deposit),
+            receipt(&t_2, e, 1),
+            receipt(&t_3, e, 2),
+        ]);
+        assert_ne!(forged, signed);
+        // T_2 is not T_1 (other amount, other nonce), and T_3 is not Alice's send (other kind).
+        assert_ne!(receipt(&t_2, e, 1), receipt(&t_1, e, 0));
+        assert_ne!(
+            receipt(&t_3, e, 2),
+            settled_send_entry_for_transfers(std::slice::from_ref(&alice_send), 0)
+        );
+        // Even a byte-identical copy of Alice's transfer received back by C is not her send.
+        assert_ne!(
+            receipt(&alice_send, c, 0),
+            settled_send_entry_for_transfers(std::slice::from_ref(&alice_send), 0)
+        );
+    }
+
+    /// SECURITY regression (Immunefi #106725), chain level. The signed head received 10 of
+    /// token 1 under tx leaf L_x and 10 of token 2 under tx leaf L_y. The forged history
+    /// receives two transfers that reuse the two leaves with the tokens swapped. The summed fund
+    /// vector is the signed one (10 of each token), and the tx leaf carries no token, so with
+    /// bare leaves the chain could not tell the two histories apart — while the forged one had
+    /// consumed different base transfers (different nullifiers) than the co-signers signed.
+    #[test]
+    fn immunefi_106725_swapping_the_tokens_of_two_receipts_changes_the_chain() {
+        let (c, e) = (channel(7), channel(9));
+        let l_x = tx_leaf_hash(word(1), word(2), word(3), word(4), word(5));
+        let l_y = tx_leaf_hash(word(6), word(7), word(8), word(9), word(10));
+        // Signed: L_x moved 10 of token 1, L_y moved 10 of token 2.
+        let signed_x = transfer_to(c, 1, 10, l_x);
+        let signed_y = transfer_to(c, 2, 10, l_y);
+        // Forged: the same two leaves, tokens swapped. Fund vector is identical: 10 + 10.
+        let forged_x = transfer_to(c, 2, 10, l_x);
+        let forged_y = transfer_to(c, 1, 10, l_y);
+
+        assert_eq!(
+            chain_of(&[forged_x.aux_data, forged_y.aux_data]),
+            chain_of(&[signed_x.aux_data, signed_y.aux_data]),
+            "control: token-free leaves fold to one chain for both histories"
+        );
+        let signed = chain_of(&[receipt(&signed_x, e, 0), receipt(&signed_y, e, 1)]);
+        let forged = chain_of(&[receipt(&forged_x, e, 2), receipt(&forged_y, e, 3)]);
+        assert_ne!(forged, signed);
+        // Not even at the SAME sender nonces: the token is in the nullifier and in the entry.
+        assert_ne!(
+            chain_of(&[receipt(&forged_x, e, 0), receipt(&forged_y, e, 1)]),
+            signed
+        );
+        assert_ne!(receipt(&forged_x, e, 0), receipt(&signed_x, e, 0));
+    }
+
+    /// Proves the in-circuit entry is byte-identical to the native one for every kind, and that
+    /// an out-of-range `token_index` is refused (the keccak gadget does not range-check).
+    #[cfg_attr(debug_assertions, ignore = "run with --release")]
+    #[test]
+    fn settled_tx_chain_entry_circuit_matches_off_chain() {
+        use plonky2::{
+            field::{goldilocks_field::GoldilocksField, types::Field as _},
+            iop::witness::{PartialWitness, WitnessWrite as _},
+            plonk::{
+                circuit_builder::CircuitBuilder, circuit_data::CircuitConfig,
+                config::PoseidonGoldilocksConfig,
+            },
+        };
+
+        use crate::ethereum_types::u32limb_trait::U32LimbTargetTrait as _;
+
+        const D: usize = 2;
+        type F = GoldilocksField;
+        type C = PoseidonGoldilocksConfig;
+
+        let kinds = [
+            SettledEntryKind::DepositImport,
+            SettledEntryKind::ReceivedTransfer,
+            SettledEntryKind::OwnSend,
+        ];
+        let mut builder = CircuitBuilder::<F, D>::new(CircuitConfig::standard_recursion_config());
+        let id_t = Bytes32Target::new(&mut builder, true);
+        let token_t = builder.add_virtual_target();
+        let amount_t = U256Target::new(&mut builder, true);
+        for kind in kinds {
+            let entry_t = settled_tx_chain_entry_circuit::<F, C, D>(
+                &mut builder,
+                kind,
+                id_t,
+                token_t,
+                &amount_t,
+            );
+            builder.register_public_inputs(&entry_t.to_vec());
+        }
+        let data = builder.build::<C>();
+
+        let mut rng = rand::thread_rng();
+        let id = Bytes32::rand(&mut rng);
+        let amount = U256::rand(&mut rng);
+        let token_index = 0xfedc_ba98u32;
+        let mut pw = PartialWitness::<F>::new();
+        id_t.set_witness(&mut pw, id);
+        pw.set_target(token_t, F::from_canonical_u32(token_index))
+            .unwrap();
+        amount_t.set_witness(&mut pw, amount);
+        let proof = data.prove(pw).expect("entry circuit proof");
+        data.verify(proof.clone()).expect("entry verification");
+        let limbs = proof
+            .public_inputs
+            .iter()
+            .map(|x| {
+                u32::try_from(plonky2::field::types::PrimeField64::to_canonical_u64(x))
+                    .expect("PI limb must be u32")
+            })
+            .collect::<Vec<_>>();
+        for (i, kind) in kinds.into_iter().enumerate() {
+            assert_eq!(
+                Bytes32::from_u32_slice(&limbs[8 * i..8 * (i + 1)]).unwrap(),
+                settled_tx_chain_entry(kind, id, token_index, amount),
+                "circuit entry must match off-chain for {kind:?}"
+            );
+        }
+
+        // A token_index that is not a u32 has no native counterpart and must not prove.
+        let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut pw = PartialWitness::<F>::new();
+            id_t.set_witness(&mut pw, id);
+            pw.set_target(token_t, F::from_canonical_u64(1u64 << 32))
+                .unwrap();
+            amount_t.set_witness(&mut pw, amount);
+            data.prove(pw)
+        }));
+        let rejected = match attempt {
+            Err(_) | Ok(Err(_)) => true,
+            Ok(Ok(proof)) => data.verify(proof).is_err(),
+        };
+        assert!(rejected, "a 33-bit token_index produced a chain entry");
     }
 
     #[test]

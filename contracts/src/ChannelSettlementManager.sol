@@ -164,6 +164,10 @@ interface IChannelRegistry {
     ///         the immutable registry prevents a valid proof over another rollup's history from
     ///         becoming backing authority for this manager.
     function isFinalizedStateRoot(bytes32 stateRoot) external view returns (bool);
+    /// @notice True only when `digest` is the head recorded for the FINALIZED block
+    ///         `postedBlockNumber`: the IMCH digest the validity proof showed that block's
+    ///         channel members N-of-N signed (Immunefi #104962).
+    function isFinalizedPostedHead(uint64 postedBlockNumber, bytes32 digest) external view returns (bool);
     /// @notice Pull-payment claim on the rollup. The channel close pays the channel's native ETH
     ///         to THIS manager (recipient == manager) via `IntmaxRollup.withdrawNative`, crediting
     ///         the rollup's `pendingWithdrawals[manager]`; `pullChannelFunds` then calls this to
@@ -281,6 +285,15 @@ contract ChannelSettlementManager {
     error NotChannelMember();
     error CloseNotRequested();
     error GracePeriodNotElapsed();
+    /// Immunefi #105667: a successful `cancelClose` thaws the channel until `thawUntil`; no close
+    /// can be requested before that timestamp. See `CLOSE_THAW_SECS`.
+    error ChannelThawing(uint64 thawUntil);
+    /// Immunefi #104920: a pending close cannot be cancelled before `notBefore`, the era's first
+    /// intent plus the cancel delay. See the timing block in `cancelClose`.
+    error CancelTooEarly(uint64 notBefore);
+    /// Immunefi #104992: this exact close (same `closeIntentDigest`) was already cancelled once.
+    /// It can still be replaced by a strictly newer backed state, but not cancelled again.
+    error CloseAlreadyCancelledOnce();
     /// P6-A / detail2 §H-3: `submitSpecialClose` (C2) is DISABLED — its on-chain verification is a
     /// forgeable `_matches` stub, so a SOUND proof of BP non-inclusion (a cross-layer commitment in
     /// the validity/rollup layer) does not yet exist. Re-enable only once that commitment lands.
@@ -601,10 +614,15 @@ contract ChannelSettlementManager {
     /// deadline, unsubmittable, and the griefer's stale state settled
     /// (`RedTeamRound3.t.sol::test_R3_BREAK_A2_finalHourIsAReplacementBlackout`). The value is now
     /// applied where it was always meant to be — as the floor on the admitted rung's own deadline.
-    /// R3-4 additionally keeps strictly-newer replacement open through the already-budgeted tail:
-    /// relying only on `cancelClose` was unsound when an earlier era had consumed the same revived
-    /// version. Tail replacements are clamped to the SAME `horizon + minResponse` absolute end, so
-    /// they restore that response lane without reviving the unbounded ladder.
+    /// R3-4 additionally keeps strictly-newer replacement open past the horizon: relying only on
+    /// `cancelClose` was unsound when an earlier era had consumed the same revived version.
+    ///
+    /// CORRECTION (Immunefi #104922): R3-4 also clamped every tail replacement to ONE fixed
+    /// `horizon + minResponse` end. That clamp ran AFTER the floor, so a rung landing `k` seconds
+    /// into the tail kept only `minResponse - k` seconds and one landing at the end kept zero — the
+    /// A2 defect again, one hour later. The clamp is removed: the floor is now the LAST step for
+    /// every admitted rung and the pending deadline is the only admission bound. See
+    /// `_storePendingClose` for the termination argument that replaces the fixed end.
     ///
     /// THE VALUE, against this repo's own measured costs. Answering a rung costs (a) generating a
     /// fresh close proof — `a3_close_prover_builds_and_verifies_real_close_proof`, 79.3 s
@@ -616,6 +634,35 @@ contract ChannelSettlementManager {
     /// challenge game, so it must stay negligible against `CHALLENGE_PERIOD_SECS` (86,400 s) — at
     /// 1/24 of one window and 1/48 of the 2x horizon, it costs the ladder ~2% of its span.
     uint64 public constant MIN_CLOSE_RESPONSE_SECS = 3_600;
+
+    /// @notice Immunefi #105667 (and its variants #105794, #106572, #105082): the minimum time the
+    /// channel stays thawed after every successful `cancelClose`. `_requestClose` reverts
+    /// `ChannelThawing` before `closeThawUntil`.
+    ///
+    /// SECURITY — why a thaw must have a length. A freeze stops every post for the channel
+    /// (`CloseFundingMaterializer.recordPost`), so a signed head whose block is not on L1 yet can
+    /// be neither backed nor closed on while the freeze lasts. The remedy is `cancelClose`: it
+    /// thaws, the pending block posts, the stale head stops being closable (its backing predates
+    /// the post) and the newer head becomes backable. Without a minimum thaw, `requestClose` could
+    /// run in the same block (or the same EIP-7702 batch) as the cancel: no block boundary was ever
+    /// thawed, the pending block never posted, the cancel material was spent, and the channel
+    /// settled on the head BEFORE that block — every in-channel payment signed on top of it rolled
+    /// back to the co-signer who made it. The thaw is therefore FUND SAFETY, not liveness: it is
+    /// the one interval in which the block producer can land the block that the freeze withheld.
+    ///
+    /// THE VALUE (OWNER DECISION — one constant, change it here). It must cover the block
+    /// producer's whole path from the `CloseCancelled` event to a mined post: finish proving the
+    /// pending validity candidate, convert it and send the blob transaction. The reference
+    /// publisher stops by hand on a candidate that contains a frozen channel's block (design spec
+    /// §2.8), so an operator's reaction is on that path — hours, not minutes. 21,600 s (6 h) is six
+    /// times `MIN_CLOSE_RESPONSE_SECS` and half the 12 h block-finalization deadline. It is not
+    /// larger because every cancel delays the next close request by exactly this long, and it must
+    /// stay well inside `CHALLENGE_PERIOD_SECS` (1/4 of it) so that one spent cancel costs an
+    /// honest closer a bounded fraction of a window. The number of cancels an exit can meet is
+    /// bounded independently (see the timing block in `cancelClose`).
+    ///
+    /// On the local devnet the thaw degrades to `challengePeriod`, like `MIN_CLOSE_RESPONSE_SECS`.
+    uint64 public constant CLOSE_THAW_SECS = 21_600;
 
     /// @notice Chain id of the local development network (anvil's default).
     ///
@@ -708,6 +755,9 @@ contract ChannelSettlementManager {
     /// minimum-state-version gate on close proofs. See the A1 block in `cancelClose` for the
     /// non-lockout argument.
     uint64 public highestCancelledRevivedStateVersion;
+    /// @notice Immunefi #105667: end of the thaw that follows the latest successful `cancelClose`
+    /// (zero before the first cancel). No close can be requested before it. See `CLOSE_THAW_SECS`.
+    uint64 public closeThawUntil;
     uint256 public bpBondCredits;
 
     PendingClose public pendingClose;
@@ -787,6 +837,10 @@ contract ChannelSettlementManager {
     mapping(bytes32 => bool) public usedWithdrawalNullifiers;
     mapping(bytes32 => bool) public usedSharedNativeNullifiers;
     mapping(bytes32 => bool) public usedLateOutgoingDebitNullifiers;
+    /// @notice Immunefi #104992: close-intent digests that a `cancelClose` has already cancelled.
+    /// MONOTONE for the manager's lifetime. Such a close can be pending again in a later era (the
+    /// freeze nonce is restored, so the digest repeats) but cannot be cancelled a second time.
+    mapping(bytes32 => bool) public cancelledCloseIntent;
 
     /// F7: member identity is the SPHINCS+ pubkey hash (bytes32).
     mapping(bytes32 => address) public registeredRecipientOf;
@@ -1087,6 +1141,11 @@ contract ChannelSettlementManager {
     function _requestClose() private {
         if (channelStatus == ChannelLifecycleStatus.Closed) revert ChannelClosed();
         if (channelStatus != ChannelLifecycleStatus.Active) revert ChannelAlreadyFrozen();
+        // Immunefi #105667: the thaw that follows a cancel is the only interval in which the block
+        // producer can post a block the cancelled freeze withheld. Re-freezing inside it (same
+        // block, same batch, or right behind the victim's cancel) kept that block off L1 for good
+        // and let the channel settle on the head before it. See `CLOSE_THAW_SECS`.
+        if (block.timestamp < closeThawUntil) revert ChannelThawing(closeThawUntil);
 
         closeRequestGeneration += 1;
         currentCloseFreezeNonce += 1;
@@ -1121,47 +1180,26 @@ contract ChannelSettlementManager {
             if (block.timestamp > pendingClose.challengeDeadline) {
                 revert ChallengeWindowClosed();
             }
-            // ── SECURITY (A2, round 2 — the H-3 clamp's zero-length last rung; REWRITTEN by R3-2).
+            // ── SECURITY (A2 / R3-2 / R3-4, corrected by Immunefi #104922): THE PENDING DEADLINE
+            //    ABOVE IS THE ONLY ADMISSION BOUND.
             //
-            //    THE DEFECT A2 FOUND, and which is still real: the deadline check above alone admits
-            //    a rung landing at `now == challengeDeadline == closeChallengeHorizon`, which
-            //    `_storePendingClose` then clamped to `challengeDeadline == now`; before the strict
-            //    finalization boundary this was same-block finalizable, with no reply interval.
+            //    History, because each earlier rule failed in a different way:
+            //      - A2: a rung landing at `now == closeChallengeHorizon` was clamped to
+            //        `challengeDeadline == now` and left no reply interval.
+            //      - Round 2 refused any replacement with `now + minResponse > horizon`. But the
+            //        reply to a rung IS a replacement, so that closed the lane it meant to protect
+            //        for a full `minResponse` (R3-2,
+            //        `RedTeamRound3.t.sol::test_R3_BREAK_A2_finalHourIsAReplacementBlackout`).
+            //      - R3-2 / R3-4 admitted replacements up to a fixed `horizon + minResponse` end and
+            //        clamped every deadline to that same end. The clamp ran after the deadline
+            //        floor, so a rung `k` seconds into the tail kept `minResponse - k` seconds and
+            //        one at the end kept zero (#104922): the stale state finalized one second
+            //        later, unanswerable when the cancel floor was already spent.
             //
-            //    WHY ROUND 2's FIX WAS WRONG (R3-2,
-            //    `RedTeamRound3.t.sol::test_R3_BREAK_A2_finalHourIsAReplacementBlackout`). Round 2
-            //    refused any replacement with `block.timestamp + minResponse > closeChallengeHorizon`.
-            //    But the response to a rung IS a replacement close intent — so that rule CLOSED THE
-            //    VERY LANE it claimed to keep open, and it closed it for a full `minResponse` rather
-            //    than for the zero seconds the original defect cost. Measured: an attacker's rung
-            //    lands one second before the first deadline, an honest strictly-newer state surfaces
-            //    at `horizon - 3599` INSIDE that deadline, is refused, and the attacker's stale state
-            //    settles unopposed. On the devnet branch it was half the ladder.
-            //
-            //    THE R3-2 RULE — admit to the horizon and guarantee a deadline floor instead of
-            //    refusing the rung. R3-4 then opens the already-budgeted tail to strictly-newer
-            //    responses while clamping all of them to one fixed absolute end. The combination
-            //    bounds the ladder at `closeChallengeHorizon + minResponse`, independent of the
-            //    number of rungs, versus the unbounded per-rung extension H-3 was introduced to kill.
-            //
-            //    THE RESPONSE TAIL (R3-4). A rung landing at the horizon cannot rely only on
-            //    `cancelClose`: the same revived version may already have been consumed by an
-            //    earlier era's lifetime replay floor. The already-budgeted `minResponse` tail is
-            //    therefore also open to strictly-newer replacements. `_storePendingClose` clamps
-            //    every replacement in that tail to the SAME absolute end, so this does not extend
-            //    the ladder. It merely makes the advertised response interval usable even after a
-            //    prior cancel consumed the responder's version.
-            //
-            //    The floor degrades to `challengePeriod` on the local devnet, where the constructor
-            //    permits a sub-`CHALLENGE_PERIOD_SECS` window: a fixed 3,600 s would exceed the whole
-            //    2x horizon there and stretch the ladder well past it. On every other chain
-            //    `challengePeriod >= 86,400`, so the effective floor is exactly
-            //    `MIN_CLOSE_RESPONSE_SECS` and the overshoot is 1/48 of the horizon.
-            uint256 minResponse = challengePeriod < MIN_CLOSE_RESPONSE_SECS ? challengePeriod : MIN_CLOSE_RESPONSE_SECS;
-            uint256 absoluteEnd = uint256(closeChallengeHorizon) + minResponse;
-            if (block.timestamp > absoluteEnd) {
-                revert ChallengeWindowClosed();
-            }
+            //    A fixed end and a guaranteed reply interval cannot both hold for a rung admitted
+            //    at that end, so the fixed end is gone. `_storePendingClose` floors every admitted
+            //    rung's deadline at `now + minResponse` as its LAST step; a strictly newer state is
+            //    admitted for as long as the pending one is inside its own deadline.
             if (intent.closeFreezeNonce != currentCloseFreezeNonce) {
                 revert InvalidFreezeNonce();
             }
@@ -1237,9 +1275,23 @@ contract ChannelSettlementManager {
     /// the wrong lever — the response to a rung IS a replacement, so the rule denied the response it
     /// was protecting, for a full `minResponse` (see the R3-2 block in `submitCloseIntent`). The
     /// guarantee is now enforced HERE, on the WINDOW rather than on the ADMISSION: before the
-    /// horizon each admitted rung's deadline is floored at `now + minResponse`. R3-4 admits
-    /// strictly-newer responses during the resulting tail but clamps them to the same
-    /// `closeChallengeHorizon + minResponse` absolute end — the cap H-3 was introduced to obtain.
+    /// horizon each admitted rung's deadline is floored at `now + minResponse`.
+    ///
+    /// CORRECTION (Immunefi #104922): R3-4 then clamped every rung landing after the horizon to one
+    /// fixed `closeChallengeHorizon + minResponse` end. The clamp ran after the floor and undid it:
+    /// a rung at that end got `challengeDeadline == block.timestamp`. The clamp is removed and the
+    /// floor is the last step, so EVERY admitted rung — first intent, pre-horizon replacement or
+    /// tail replacement — leaves at least `minResponse` for a reply.
+    ///
+    /// TERMINATION without the fixed end. The H-3 clamp still holds for a rung landing before
+    /// `horizon - minResponse`: its deadline is at most `horizon`. A later rung gets exactly
+    /// `now + minResponse`, and each rung must be a strictly newer N-of-N-signed AND
+    /// backed state (`_isNewer`, `requireSignedHeadBacking`). An honest member who holds the newest
+    /// such state lands it once and the ladder is over: nothing can replace it. What remains is
+    /// one `minResponse` per state that is newer than everything the honest member holds, i.e. per
+    /// completed signature set a coordinator withheld — the supply the honest members control by
+    /// not signing a successor of a head they have not received in full. That is 1/24 of the
+    /// per-rung cost H-3 removed, and it is paid for a NEWER signed state, never for a stale one.
     function _storePendingClose(CloseIntent calldata intent, bytes32 closeIntentDigest) internal {
         uint256 naturalDeadline = block.timestamp + challengePeriod;
         uint256 horizon = closeChallengeHorizon;
@@ -1251,11 +1303,8 @@ contract ChannelSettlementManager {
         // no-op. It bites only on a late rung, exactly where the zero-length window was.
         uint256 minResponse = challengePeriod < MIN_CLOSE_RESPONSE_SECS ? challengePeriod : MIN_CLOSE_RESPONSE_SECS;
         uint256 floorDeadline = block.timestamp + minResponse;
+        // Immunefi #104922: this floor is the LAST step. No later clamp may shorten it.
         if (deadline < floorDeadline) deadline = floorDeadline;
-        // R3-4: the response tail is an admission window, not another extension rung. A
-        // replacement landing after `horizon` keeps the one fixed `horizon + minResponse` end.
-        uint256 absoluteEnd = horizon + minResponse;
-        if (deadline > absoluteEnd) deadline = absoluteEnd;
         pendingClose = PendingClose({
             active: true,
             closeNonce: intent.closeNonce,
@@ -1358,9 +1407,87 @@ contract ChannelSettlementManager {
         //    is "the channel closes at a state one version older than the head", a bounded
         //    mis-allocation already inside the stale-close challenge game's threat model — not the
         //    unbounded exit censorship this line removes, and not a lockout.
+        //
+        //    CORRECTION (Immunefi #105667): that residual is "one version" ONLY when the honest
+        //    member's newer head can be closed on. A head built on a debit, burn or deposit-import
+        //    block that is not on L1 yet cannot — neither as a replacement nor in a later era —
+        //    until that block posts, and it posts only while the channel is thawed. With no minimum
+        //    thaw the spent cancel cost every payment since the last posted block, not one
+        //    version. The bound is restored by the thaw written at the end of this function.
         if (request.revivedStateVersion <= highestCancelledRevivedStateVersion) {
             revert CancelCloseReplay();
         }
+        // ── SECURITY (Immunefi #105667 / #104920 / #104992 / #104922): THE CLOSE/CANCEL TIMING
+        //    RULE. Four findings, one game, so the four changes are stated together.
+        //
+        //    WHAT A CANCEL IS FOR. A newer BACKED state never needs a cancel: it replaces the
+        //    pending close (`submitCloseIntent`). The cancel exists for the one case replacement
+        //    cannot serve — the newer signed head is not backable yet because its block was
+        //    withheld by this very freeze. The cancel buys a thaw so that block can post. Every
+        //    rule below keeps that use intact and removes the others.
+        //
+        //    (T1) THAW (#105667). A cancel thaws the channel for `CLOSE_THAW_SECS`; `_requestClose`
+        //         reverts until then. Same-block (or same-batch) re-freezing is what turned a spent
+        //         cancel into theft, and what made a "newer, unbackable" revived state stay
+        //         unbackable for #104992.
+        //    (T2) CANCEL DELAY (#104920). A close cannot be cancelled before the era's FIRST intent
+        //         is `min(MIN_CLOSE_RESPONSE_SECS, challengePeriod / 2)` old. Otherwise a holder of
+        //         old signed states submits `v_k` as the first intent and cancels it with `v_k+1`
+        //         in the same block, erasing one era per signed state before anyone can answer.
+        //         With the delay, the honest member replaces the stale intent with its head; a
+        //         pending newest head has no newer state to be cancelled with. The delay is
+        //         anchored at the FIRST intent (`closeChallengeHorizon - 2 * challengePeriod`), not
+        //         at the pending one: a replacement must not be able to push an honest cancel
+        //         back, and the first deadline is at least `challengePeriod` after that anchor, so
+        //         the cancel lane is always open for at least half a challenge period.
+        //    (T3) ONE CANCEL PER CLOSE (#104992). A close that was cancelled once cannot be
+        //         cancelled again when it is pending in a later era. If the thaw let a block post,
+        //         that close can never be pending again (its backing predates the post). If nothing
+        //         posted, the first cancel proved a newer signed head exists and bought the whole
+        //         thaw for its block; a second cancel of the same close buys nothing new and only
+        //         costs the closer another challenge period — once per signed version before this
+        //         rule. The close stays REPLACEABLE by any strictly newer backed state.
+        //    (T4) NO ZERO-LENGTH RUNG (#104922): see `_storePendingClose`.
+        //
+        //    REJECTED: requiring the revived state to have an attested backing (the fix proposed
+        //    with #104992). The cancel proof does not expose the revived settled chain or fund
+        //    digest, and — decisive — a revived state that already has a current backing can
+        //    replace the pending close instead, so the requirement would leave the cancel with no
+        //    use at all and remove the only way to thaw a channel frozen ahead of its pending
+        //    block: exactly the theft of #105667, without even a re-freeze.
+        //
+        //    TERMINATION (an honest member with the newest head against a co-signer holding every
+        //    older signed state; the block producer is live):
+        //      - Newest head backed: the member lands it as the first intent or, inside the (T2)
+        //        delay, as a replacement. Nothing is newer, so it is neither replaced nor
+        //        cancelled, and it finalizes one challenge period later.
+        //      - Newest head not backable (pending block): any close the freeze admits is on an
+        //        older head. Anyone holding the newest head cancels it after the (T2) delay — the
+        //        attacker doing so herself has the same effect — and (T1) gives the producer
+        //        `CLOSE_THAW_SECS` to post. The old head is then unclosable for good and the first
+        //        case applies.
+        //      - Pending block never posts (the accepted fallback: such payments roll back): the
+        //        member closes on its newest backable head; (T3) lets that close be cancelled
+        //        once, so it finalizes in the second era at the latest.
+        //    WHAT THE THAW CANNOT BE USED FOR: a thaw exists only after a cancel, a cancel needs a
+        //    close that is at least (T2) old and was never cancelled (T3), and a strictly newer
+        //    revived version each time (A1). An attacker cannot manufacture those against a member
+        //    who answers a stale first intent with its head.
+        //
+        //    ASSUMPTIONS, stated because they are load-bearing: (i) the block producer posts a
+        //    withheld block within `CLOSE_THAW_SECS` of the cancel — if it does not, the close
+        //    falls back below that block as it would for any block that never reaches L1;
+        //    (ii) members hold the complete signature set of every head they built on (design
+        //    spec C11), so the revived state of an old cancel is a state they can close on.
+        {
+            uint256 cancelDelay = uint256(challengePeriod) / 2;
+            if (cancelDelay > MIN_CLOSE_RESPONSE_SECS) cancelDelay = MIN_CLOSE_RESPONSE_SECS;
+            // `closeChallengeHorizon == firstIntentTime + 2 * challengePeriod` while a close is
+            // pending (set once per era in `submitCloseIntent`), so this cannot underflow.
+            uint256 notBefore = uint256(closeChallengeHorizon) - 2 * uint256(challengePeriod) + cancelDelay;
+            if (block.timestamp < notBefore) revert CancelTooEarly(uint64(notBefore));
+        }
+        if (cancelledCloseIntent[request.closeIntentDigest]) revert CloseAlreadyCancelledOnce();
         // SECURITY (Finding D): the manager injects the channel's REGISTERED member-set commitment
         // (NOT a caller request field), exactly as the close path does via `_runCloseVerify`. The
         // verifier strict-binds the proof's in-circuit member-set commitment to this value, so the
@@ -1378,6 +1505,13 @@ contract ChannelSettlementManager {
         // A1: CONSUME the material. Effect placed after the verify so the floor only ever advances
         // on a cancel that actually happened.
         highestCancelledRevivedStateVersion = request.revivedStateVersion;
+        // (T3) Immunefi #104992: this close has had its one cancel.
+        cancelledCloseIntent[request.closeIntentDigest] = true;
+        // (T1) Immunefi #105667: the thaw has a length. On the local devnet it degrades to the
+        // (short) challenge period, as `MIN_CLOSE_RESPONSE_SECS` does.
+        closeThawUntil = uint64(
+            block.timestamp + (challengePeriod < CLOSE_THAW_SECS ? challengePeriod : CLOSE_THAW_SECS)
+        );
 
         bytes32 closeIntentDigest = pendingClose.closeIntentDigest;
         // Exact-generation thaw occurs while this manager still exposes ClosePending. A delayed
@@ -1419,6 +1553,14 @@ contract ChannelSettlementManager {
         //    a cancel, they could have mounted instead of ever starting the cancelled attempt: the
         //    restore grants no capability the era fence was withholding, so no stale-close replay
         //    becomes possible that was not already in scope for the `_isNewer` challenge game.
+        //
+        //    CORRECTION (Immunefi #105667): "NO-OP on the machine" is true of THIS contract's
+        //    close-lifecycle fields only. The round trip was not a no-op for the channel: it spent
+        //    the canceller's revived version (A1) and, when the re-freeze followed in the same
+        //    block, it denied the block producer the one thawed block boundary it needed. The
+        //    round trip now always leaves a thaw of `CLOSE_THAW_SECS` behind it (`closeThawUntil`)
+        //    and marks the cancelled close (`cancelledCloseIntent`); both are deliberately NOT
+        //    restored.
         //
         //    Two structural facts make that argument tight rather than merely suggestive. (i) The
         //    cancel circuit's own fence `revived.close_freeze_nonce + 1 == close.close_freeze_nonce`
@@ -1855,10 +1997,20 @@ contract ChannelSettlementManager {
     /// @dev M-9 release invariant. Member signatures authenticate the final ChannelState, not
     /// caller-selected close telemetry. The circuit constrains the same values, while this cheap
     /// pre-check runs before verification.
-    function _checkCanonicalCloseMetadata(CloseIntent calldata intent) private pure {
+    function _checkCanonicalCloseMetadata(CloseIntent calldata intent) private view {
+        if (intent.closeNonce != intent.closeFreezeNonce || intent.burnTxHash != bytes32(0)) {
+            revert NonCanonicalCloseMetadata();
+        }
+        // SECURITY (Immunefi #104962): limbs 65..66 of the close statement are the POSTED-HEAD
+        // BLOCK NUMBER. Zero: the proof carries the N member signatures (the only form accepted
+        // until now). Nonzero: the proof carries NO signature binding, so the head must be the
+        // one the Rollup recorded for that block, and the block must be finalized - the validity
+        // proof then showed the registered members N-of-N signed exactly this digest. Without
+        // this branch a co-signer that completes a posted head's signature set and withholds
+        // its own signature leaves the other members no closable head.
         if (
-            intent.closeNonce != intent.closeFreezeNonce || intent.snapshotMediumBlockNumber != 0
-                || intent.burnTxHash != bytes32(0)
+            intent.snapshotMediumBlockNumber != 0
+                && !registry.isFinalizedPostedHead(intent.snapshotMediumBlockNumber, intent.finalChannelStateDigest)
         ) {
             revert NonCanonicalCloseMetadata();
         }

@@ -107,10 +107,10 @@ contract BlobKzgPairingTest is Test {
             )
         );
         bytes memory payload = FixtureLib.parseCompactProofV2(json);
-        assertEq(payload.length, 122_052);
+        assertEq(payload.length, 121_764);
         assertEq(
             keccak256(payload),
-            0xfd9a3c0a74d8445f1dc3ff9442cb1f208fff99d9ffbc6df00890f7104f4cef06
+            0x2c3ba15321ea6e0a32cefcec7a1266001e33b8b0065318dcdd8d768fbbc6a825
         );
         // One blob since PoW 28; one byte past the one-blob capacity takes the second blob.
         assertEq(verifier.count(payload.length), 1);

@@ -14,12 +14,14 @@ use thiserror::Error;
 pub use crate::{common::channel::ChannelProofEnvelope, regev::RegevProofPurpose};
 use crate::{
     common::{
-        balance_state::{BalanceState, settled_tx_chain_push},
+        balance_state::{
+            BalanceState, SettledEntryKind, settled_tx_chain_entry, settled_tx_chain_push,
+        },
         channel::{
             ChannelId, ChannelRecord, ChannelState, ChannelTransitionKind, ChannelTx,
             InterChannelTx, MerkleInclusionProof, ProofBackend, TransitionProofRole,
-            burn_descriptor, l1_deposit_import_digest, token_register_next_state,
-            validate_all_member_signatures, validate_member_signature_slots,
+            l1_deposit_import_digest, token_register_next_state, validate_all_member_signatures,
+            validate_member_signature_slots,
         },
     },
     constants::{MAX_CHANNEL_MEMBERS, MAX_CHANNEL_TOKENS},
@@ -707,28 +709,6 @@ impl InterChannelSendUpdateWitness {
         }
         // One key per member: the receiver pubkey hash is self-describing (no key_id embedding to
         // re-check). Cross-channel membership of the receiver is the receiving channel's concern.
-        // Normal C2C pushes the tx leaf. A burn pushes the channel- and nonce-bound IMD2
-        // descriptor that is also the base Transfer's aux_data; this is the N-of-N-signed half of
-        // F-AUX-1.
-        let tx_leaf = self
-            .inter_channel_tx
-            .tx_leaf_hash()
-            .map_err(|err| ChannelStateUpdateError::InvalidSettledTxChain(err.to_string()))?;
-        let chain_leaf = if self.inter_channel_tx.destination_channel_id.channel_id()
-            == crate::constants::BURN_CHANNEL_ID as u32
-        {
-            burn_descriptor(
-                self.inter_channel_tx.source_channel_id,
-                self.inter_channel_tx.base_nonce,
-                tx_leaf,
-                receiver_delta.receiver_pk_g,
-                self.inter_channel_tx.token_index,
-                u64_to_u256(self.amount),
-            )
-        } else {
-            tx_leaf
-        };
-        require_chain_push(&self.prev_state, &self.next_state, chain_leaf)?;
         // Stage 3: the STRONG tx_hash-binding accumulator insertion check
         // (`require_accumulator_push`) is run by the WALLET co-signer with the persisted tree in
         // hand (`build_inter_channel_send`) — the transition witnesses here carry only the
@@ -757,6 +737,18 @@ impl InterChannelSendUpdateWitness {
             ));
         }
         ensure_funds_unchanged_except(&self.prev_state, &self.next_state, token_slot)?;
+        // SECURITY (Immunefi #105989, #106841): the chain entry is the `IMTS` entry of the ONE
+        // base send this tx settles — the settled `Tx` hash over the canonical single-transfer
+        // tree and `base_nonce`, plus the token and amount — not the bare tx leaf (or, for a
+        // burn, the bare IMD2 descriptor) it used to be. Those words are still bound: they are
+        // the canonical transfer's `aux_data`, inside the transfer-tree root (this is the
+        // N-of-N-signed half of F-AUX-1). The `IMTS` kind word is what stops a receipt that
+        // reuses the leaf from reproducing this step in a Balance history.
+        let chain_leaf = self
+            .inter_channel_tx
+            .settled_send_entry(self.amount)
+            .map_err(|err| ChannelStateUpdateError::InvalidSettledTxChain(err.to_string()))?;
+        require_chain_push(&self.prev_state, &self.next_state, chain_leaf)?;
         ensure_fund_identity_unchanged(&self.prev_state, &self.next_state)?;
         ensure_same_u256(
             "unallocated_confirmed_incoming",
@@ -881,14 +873,6 @@ impl InterChannelFundImportUpdateWitness {
             ));
         }
         require_h2_zero(&self.next_state)?;
-        // One incoming base transfer advances the receiver's live balance IVC exactly once. Its
-        // merkle-bound aux_data is the canonical tx leaf, so the channel import must fold that
-        // same tag; `tx_hash` remains the post-close accumulator identifier.
-        let settle_tag = self
-            .inter_channel_tx
-            .tx_leaf_hash()
-            .map_err(|err| ChannelStateUpdateError::InvalidSettledTxChain(err.to_string()))?;
-        require_chain_push(&self.prev_state, &self.next_state, settle_tag)?;
         // Stage 3: the fund import is a settle advancement on the RECEIVING channel — its
         // accumulator MUST absorb `unapplied_incoming_leaf(tx_hash)` (the entry a post-close claim
         // against THIS closed channel proves inclusion against). The STRONG tx_hash-binding push
@@ -906,7 +890,7 @@ impl InterChannelFundImportUpdateWitness {
         // TM-16 obligation 1 (destination gate leg): the accumulator's `tx_hash` must be the
         // token-bearing recompute from the descriptor's own fields — this is what makes its
         // post-close-claim anchor commit the token this import credits (the chain itself folds
-        // the base transfer's `tx_leaf`, as checked above).
+        // the base transfer's `IMTR` entry, checked below).
         require_token_bearing_tx_hash(&self.inter_channel_tx)?;
         if self.next_state.channel_fund.amounts[token_slot]
             != self.prev_state.channel_fund.amounts[token_slot] + u64_to_u256(self.amount)
@@ -917,6 +901,22 @@ impl InterChannelFundImportUpdateWitness {
             ));
         }
         ensure_funds_unchanged_except(&self.prev_state, &self.next_state, token_slot)?;
+        // One incoming base transfer advances the receiver's live balance IVC exactly once;
+        // `tx_hash` remains the post-close accumulator identifier.
+        //
+        // SECURITY (Immunefi #105989, #106725, #106841): the import folds the `IMTR` entry over
+        // the transfer's base-layer receive nullifier, its base token and its amount — the entry
+        // `ReceiveTransferCircuit` pushes for exactly this transfer — not the bare tx leaf. The
+        // leaf alone named neither the amount, the token, the sender nonce nor the direction, so
+        // another transfer reusing it (at another amount, in another token, or received in place
+        // of an own send carrying it) matched the signed step. The nullifier is the one the L1
+        // late-incoming lane spends, so "imported by a signed head" and "consumed in every
+        // Balance history backing that head" are now the same fact.
+        let settle_tag = self
+            .inter_channel_tx
+            .settled_receive_entry(self.amount)
+            .map_err(|err| ChannelStateUpdateError::InvalidSettledTxChain(err.to_string()))?;
+        require_chain_push(&self.prev_state, &self.next_state, settle_tag)?;
         ensure_fund_identity_unchanged(&self.prev_state, &self.next_state)?;
         if self.next_state.unallocated_confirmed_incoming
             != self.prev_state.unallocated_confirmed_incoming + u64_to_u256(self.amount)
@@ -1028,7 +1028,6 @@ impl L1DepositImportUpdateWitness {
         verify_balance_state_common(&self.channel_record, &self.prev_state, &self.next_state)?;
         verify_next_state_signatures(&self.channel_record, &self.next_state)?;
         require_h2_zero(&self.next_state)?;
-        require_chain_push(&self.prev_state, &self.next_state, self.deposit_nullifier)?;
         // TM-7 (three-way binding, general resolution — §N-5): the deposit's base token_index
         // must resolve via the SIGNED registry (`registry[t] == token_index && t < token_count`)
         // to the local slot whose fund grows; an unregistered token_index is REJECTED
@@ -1048,6 +1047,22 @@ impl L1DepositImportUpdateWitness {
             ));
         }
         ensure_funds_unchanged_except(&self.prev_state, &self.next_state, token_slot)?;
+        // SECURITY (Immunefi #105989): the import folds the `IMTD` entry over the deposit
+        // nullifier, the deposit's base token and its amount — the entry `ReceiveDepositCircuit`
+        // pushes for exactly this deposit — not the bare nullifier, which a transfer's
+        // sender-chosen `aux_data` could reproduce. The token and amount are the SAME values the
+        // fund delta above was checked against, so the signed fund vector and the chain cannot
+        // describe different deposits.
+        require_chain_push(
+            &self.prev_state,
+            &self.next_state,
+            settled_tx_chain_entry(
+                SettledEntryKind::DepositImport,
+                self.deposit_nullifier,
+                self.token_index,
+                u64_to_u256(self.amount),
+            ),
+        )?;
         if self.next_state.unallocated_confirmed_incoming
             != self.prev_state.unallocated_confirmed_incoming + u64_to_u256(self.amount)
         {
@@ -3504,7 +3519,15 @@ mod tests {
         let deposit_nullifier = pubkey_hash(42);
         let prev_chain = Bytes32::default();
         let prev_nullifier_root = pubkey_hash(99);
-        let next_chain = settled_tx_chain_push(prev_chain, deposit_nullifier);
+        let next_chain = settled_tx_chain_push(
+            prev_chain,
+            settled_tx_chain_entry(
+                SettledEntryKind::DepositImport,
+                deposit_nullifier,
+                0,
+                crate::wallet_core::u64_to_u256(amount),
+            ),
+        );
         let next_nullifier_root = settled_tx_chain_push(prev_nullifier_root, deposit_nullifier);
         let prev_fund = U256::from(5000u32);
         let next_fund = prev_fund + crate::wallet_core::u64_to_u256(amount);
@@ -3694,8 +3717,18 @@ mod tests {
         w.next_state.channel_fund.amounts[0] = w.prev_state.channel_fund.amounts[0];
         w.next_state.channel_fund.amounts[1] = w.prev_state.channel_fund.amounts[1] + amount;
         w.next_state.prev_digest = w.prev_state.digest;
-        w.next_state = w.next_state.clone().with_computed_digest();
         w.token_index = TOKEN1_BASE_INDEX;
+        // The chain entry names the deposit's base token (Immunefi #105989).
+        w.next_state.balance_state.settled_tx_chain = settled_tx_chain_push(
+            w.prev_state.balance_state.settled_tx_chain,
+            settled_tx_chain_entry(
+                SettledEntryKind::DepositImport,
+                w.deposit_nullifier,
+                w.token_index,
+                u64_to_u256(w.amount),
+            ),
+        );
+        w.next_state = w.next_state.clone().with_computed_digest();
         w
     }
 

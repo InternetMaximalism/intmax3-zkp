@@ -35,6 +35,12 @@ pub(crate) mod l1_signer_reservation;
 pub mod late_deposit;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod late_incoming;
+#[cfg(all(
+    test,
+    feature = "authenticated-tail-receive",
+    not(target_arch = "wasm32")
+))]
+mod late_incoming_signed_head_wallet_tests;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod live_balance_service;
 #[cfg(not(target_arch = "wasm32"))]

@@ -5,6 +5,7 @@ import {Test} from "forge-std/Test.sol";
 import {IntmaxRollup} from "../src/IntmaxRollup.sol";
 import {BlobKZGVerifierExt} from "../src/BlobKZGVerifier.sol";
 import {MockPinnedMleVerifierV2} from "./helpers/MockPinnedMleVerifierV2.sol";
+import {PostedHeads} from "./helpers/PostedHeads.sol";
 
 contract ProofDaIntegrationHarness is BlobKZGVerifierExt {
     function evaluation(bytes calldata proofBytes, bytes calldata compressedCommitment)
@@ -149,12 +150,15 @@ contract ProofDaRollupTest is Test {
         bytes32[] memory hashes = new bytes32[](1);
         hashes[0] = blobHash;
         vm.blobhashes(hashes);
-        target.postBlockAndSubmit{value: 1 ether}(
+        target.postBlockAndSubmitWithHeads{value: 1 ether}(
             batch,
+            PostedHeads.mock(batch),
             keccak256(encodedProof),
             uint32(encodedProof.length),
             root,
-            target.pendingChainsPin()
+            target.pendingChainsPin(),
+            target.blockNumber(),
+            target.blockHashChain()
         );
     }
 
@@ -174,8 +178,15 @@ contract ProofDaRollupTest is Test {
         bytes32[] memory hashes = new bytes32[](1);
         hashes[0] = bytes32(uint256(1));
         vm.blobhashes(hashes);
-        target.postBlockAndSubmit{value: 1 ether}(
-            batch, bytes32(uint256(1)), 1, root, target.pendingChainsPin()
+        target.postBlockAndSubmitWithHeads{value: 1 ether}(
+            batch,
+            PostedHeads.mock(batch),
+            bytes32(uint256(1)),
+            1,
+            root,
+            target.pendingChainsPin(),
+            target.blockNumber(),
+            target.blockHashChain()
         );
         pis = IntmaxRollup.ValidityPublicInputs({
             initialBlockNumber: 0,

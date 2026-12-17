@@ -2505,7 +2505,6 @@ dependencies = [
 [[package]]
 name = "plonky2_keccak"
 version = "0.1.0"
-source = "git+https://github.com/InternetMaximalism/plonky2_keccak?branch=wasm-main#2507786148ae6323d0ea547bf88e1752f901434e"
 dependencies = [
  "anyhow",
  "env_logger",
@@ -3695,7 +3694,6 @@ dependencies = [
 [[package]]
 name = "whir"
 version = "0.1.0"
-source = "git+https://github.com/leohio/whir?rev=3db5dec4f45d7e9dd5527ea3c30778889f53a405#3db5dec4f45d7e9dd5527ea3c30778889f53a405"
 dependencies = [
  "ark-ff 0.5.0",
  "ark-serialize 0.5.0",

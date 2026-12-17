@@ -9,6 +9,7 @@ import {PinnedMleVerifierV2} from "@mle/PinnedMleVerifierV2.sol";
 import {FixtureLib} from "../script/FixtureLib.sol";
 import {TestProofDaVerifier} from "./helpers/ProofDaTestHelper.sol";
 import {MockPinnedMleVerifierV2} from "./helpers/MockPinnedMleVerifierV2.sol";
+import {PostedHeads} from "./helpers/PostedHeads.sol";
 
 /// @dev Exposes the truncation so the forfeiture arithmetic is tested without a fraud fixture.
 contract BondHarness is IntmaxRollup {
@@ -68,9 +69,19 @@ contract PostingBondUnitTest is Test {
     function _post(address who, uint256 value) internal returns (uint256 id) {
         id = rollup.nextSubmissionId();
         bytes32 pin = rollup.pendingChainsPin();
+        PostedHeads.Head memory postHead1 = PostedHeads.read(rollup);
         IntmaxRollup.SubBlock[] memory batch = _batch();
         vm.prank(who);
-        rollup.postBlockAndSubmit{value: value}(batch, bytes32(0), 0, bytes32(0), pin);
+        rollup.postBlockAndSubmitWithHeads{value: value}(
+            batch,
+            PostedHeads.mock(batch),
+            bytes32(0),
+            0,
+            bytes32(0),
+            pin,
+            postHead1.number,
+            postHead1.chain
+        );
     }
 
     function _bond(address who) internal view returns (uint256 balance, uint256 posted, uint256 released) {
@@ -91,10 +102,20 @@ contract PostingBondUnitTest is Test {
     /// this one included; `msg.value` and `depositBond` both fund it.
     function test_bond_postRequiresBasePlusEveryUnfinalizedPost() public {
         bytes32 pin = rollup.pendingChainsPin();
+        PostedHeads.Head memory postHead2 = PostedHeads.read(rollup);
         IntmaxRollup.SubBlock[] memory batch = _batch();
         vm.prank(producer);
         vm.expectRevert(IntmaxRollup.InsufficientBond.selector);
-        rollup.postBlockAndSubmit{value: BASE}(batch, bytes32(0), 0, bytes32(0), pin);
+        rollup.postBlockAndSubmitWithHeads{value: BASE}(
+            batch,
+            PostedHeads.mock(batch),
+            bytes32(0),
+            0,
+            bytes32(0),
+            pin,
+            postHead2.number,
+            postHead2.chain
+        );
 
         _post(producer, BASE + PER_POST);
         (uint256 balance, uint256 posted, uint256 released) = _bond(producer);
@@ -103,9 +124,19 @@ contract PostingBondUnitTest is Test {
         assertEq(released, 0);
 
         pin = rollup.pendingChainsPin();
+        PostedHeads.Head memory postHead3 = PostedHeads.read(rollup);
         vm.prank(producer);
         vm.expectRevert(IntmaxRollup.InsufficientBond.selector);
-        rollup.postBlockAndSubmit(batch, bytes32(0), 0, bytes32(0), pin);
+        rollup.postBlockAndSubmitWithHeads(
+            batch,
+            PostedHeads.mock(batch),
+            bytes32(0),
+            0,
+            bytes32(0),
+            pin,
+            postHead3.number,
+            postHead3.chain
+        );
 
         vm.prank(producer);
         rollup.depositBond{value: PER_POST}();
@@ -243,10 +274,20 @@ contract PostingBondUnitTest is Test {
         assertEq(rollup.pendingWithdrawals(reporter) + rollup.pendingWithdrawals(treasury), total);
 
         bytes32 pin = rollup.pendingChainsPin();
+        PostedHeads.Head memory postHead4 = PostedHeads.read(rollup);
         IntmaxRollup.SubBlock[] memory batch = _batch();
         vm.prank(producer);
         vm.expectRevert(IntmaxRollup.InsufficientBond.selector);
-        rollup.postBlockAndSubmit{value: BASE}(batch, bytes32(0), 0, bytes32(0), pin);
+        rollup.postBlockAndSubmitWithHeads{value: BASE}(
+            batch,
+            PostedHeads.mock(batch),
+            bytes32(0),
+            0,
+            bytes32(0),
+            pin,
+            postHead4.number,
+            postHead4.chain
+        );
         _post(producer, BASE + PER_POST);
     }
 
@@ -497,12 +538,24 @@ contract PostingBondLifecycleTest is Test {
         });
         subId = rollup.nextSubmissionId();
         bytes32 pin = rollup.pendingChainsPin();
+        PostedHeads.Head memory postHead5 = PostedHeads.read(rollup);
+        // Read before `vm.prank`: the fixture's own head digest for this block (Immunefi #104962).
+        bytes32[] memory postHeads = PostedHeads.fromLifecycle(lc, base);
         // Top up whatever the bond lacks for this post.
         (uint96 balance, uint48 posted, uint48 released) = rollup.bonds(poster);
         uint256 required = BASE + (uint256(posted) + 1 - released) * PER_POST;
         uint256 value = required > balance ? required - balance : 0;
         vm.prank(poster);
-        rollup.postBlockAndSubmit{value: value}(sb, bytes32(0), 0, stateRoot, pin);
+        rollup.postBlockAndSubmitWithHeads{value: value}(
+            sb,
+            postHeads,
+            bytes32(0),
+            0,
+            stateRoot,
+            pin,
+            postHead5.number,
+            postHead5.chain
+        );
     }
 
     function _parseVpis() internal view returns (IntmaxRollup.ValidityPublicInputs memory vpis) {

@@ -9,6 +9,7 @@ import {ChannelSettlementVerifier} from "../src/ChannelSettlementVerifier.sol";
 import {KZGProof, TestProofDaVerifier} from "./helpers/ProofDaTestHelper.sol";
 import {IPinnedMleVerifierV2} from "../src/IPinnedMleVerifierV2.sol";
 import {MockPinnedMleVerifierV2, MockPinnedMleVerifierV2WithCore} from "./helpers/MockPinnedMleVerifierV2.sol";
+import {PostedHeads} from "./helpers/PostedHeads.sol";
 
 /// @dev SECURITY (C-1/B-4): a stand-in that emits the production verifier's authenticated
 ///      proof-dependent negative verdict. Unknown reverts and false returns are never fraud.
@@ -234,9 +235,17 @@ contract IntmaxRollupTest is Test {
         vm.blobhashes(hs);
         target.setBlockProducer(poster, true); // permissioned posting (deployer == this test contract)
         bytes32 pin = target.pendingChainsPin();
+        PostedHeads.Head memory postHead1 = PostedHeads.read(target);
         vm.prank(poster);
-        target.postBlockAndSubmit{value: 1 ether}(
-            batch, keccak256(proofBytes), uint32(proofBytes.length), stateRoot, pin
+        target.postBlockAndSubmitWithHeads{value: 1 ether}(
+            batch,
+            PostedHeads.mock(batch),
+            keccak256(proofBytes),
+            uint32(proofBytes.length),
+            stateRoot,
+            pin,
+            postHead1.number,
+            postHead1.chain
         );
     }
 
@@ -293,7 +302,16 @@ contract IntmaxRollupTest is Test {
         _mockBlob();
         target.setBlockProducer(address(this), true);
         vm.deal(address(this), address(this).balance + 1 ether);
-        target.postBlockAndSubmit{value: 1 ether}(batch, bytes32(uint256(1)), 1, stateRoot, target.pendingChainsPin());
+        target.postBlockAndSubmitWithHeads{value: 1 ether}(
+            batch,
+            PostedHeads.mock(batch),
+            bytes32(uint256(1)),
+            1,
+            stateRoot,
+            target.pendingChainsPin(),
+            target.blockNumber(),
+            target.blockHashChain()
+        );
         pis.finalBlockNumber = target.blockNumber();
         pis.finalBlockChain = target.blockHashChain();
         vm.revertToState(snap);
@@ -367,7 +385,16 @@ contract IntmaxRollupTest is Test {
         bytes32 stateRoot
     ) internal {
         _mockBlob();
-        rollup.postBlockAndSubmit{value: 1 ether}(batch, proofHash, proofLength, stateRoot, rollup.pendingChainsPin());
+        rollup.postBlockAndSubmitWithHeads{value: 1 ether}(
+            batch,
+            PostedHeads.mock(batch),
+            proofHash,
+            proofLength,
+            stateRoot,
+            rollup.pendingChainsPin(),
+            rollup.blockNumber(),
+            rollup.blockHashChain()
+        );
     }
 
     function _postAndSubmitDefault(IntmaxRollup.SubBlock[] memory batch) internal {
@@ -378,8 +405,15 @@ contract IntmaxRollupTest is Test {
     ///      MLE-enabled deployment — see `_newMleEnabledRollup`).
     function _postAndSubmitDefaultOn(IntmaxRollup target, IntmaxRollup.SubBlock[] memory batch) internal {
         _mockBlob();
-        target.postBlockAndSubmit{value: 1 ether}(
-            batch, DEFAULT_PROOF_HASH, DEFAULT_PROOF_LENGTH, DEFAULT_STATE_ROOT, target.pendingChainsPin()
+        target.postBlockAndSubmitWithHeads{value: 1 ether}(
+            batch,
+            PostedHeads.mock(batch),
+            DEFAULT_PROOF_HASH,
+            DEFAULT_PROOF_LENGTH,
+            DEFAULT_STATE_ROOT,
+            target.pendingChainsPin(),
+            target.blockNumber(),
+            target.blockHashChain()
         );
     }
 
@@ -745,9 +779,19 @@ contract IntmaxRollupTest is Test {
 
         _mockBlob();
         bytes32 pin = rollup.pendingChainsPin();
+        PostedHeads.Head memory postHead3 = PostedHeads.read(rollup);
         vm.prank(blockProducer);
         vm.expectRevert(IntmaxRollup.InsufficientBond.selector);
-        rollup.postBlockAndSubmit(batch, DEFAULT_PROOF_HASH, DEFAULT_PROOF_LENGTH, DEFAULT_STATE_ROOT, pin);
+        rollup.postBlockAndSubmitWithHeads(
+            batch,
+            PostedHeads.mock(batch),
+            DEFAULT_PROOF_HASH,
+            DEFAULT_PROOF_LENGTH,
+            DEFAULT_STATE_ROOT,
+            pin,
+            postHead3.number,
+            postHead3.chain
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -882,9 +926,19 @@ contract IntmaxRollupTest is Test {
             _singleBlockBatch(1, ids, uint64(block.timestamp), bytes32(uint256(0xabc)));
         _mockBlob();
         bytes32 pin = rollup.pendingChainsPin();
+        PostedHeads.Head memory postHead4 = PostedHeads.read(rollup);
         vm.prank(rando); // rando is NOT on the block-producer whitelist
         vm.expectRevert(IntmaxRollup.NotAuthorizedBlockProducer.selector);
-        rollup.postBlockAndSubmit{value: 1 ether}(batch, keccak256("p"), 1, keccak256("s"), pin);
+        rollup.postBlockAndSubmitWithHeads{value: 1 ether}(
+            batch,
+            PostedHeads.mock(batch),
+            keccak256("p"),
+            1,
+            keccak256("s"),
+            pin,
+            postHead4.number,
+            postHead4.chain
+        );
     }
 
     function test_postBlockAndSubmit_succeeds_afterAuthorization() public {
@@ -898,25 +952,55 @@ contract IntmaxRollupTest is Test {
         // Before authorization: rejected.
         _mockBlob();
         bytes32 pin = rollup.pendingChainsPin();
+        PostedHeads.Head memory postHead5 = PostedHeads.read(rollup);
         vm.prank(newProducer);
         vm.expectRevert(IntmaxRollup.NotAuthorizedBlockProducer.selector);
-        rollup.postBlockAndSubmit{value: 1 ether}(batch, keccak256("p"), 1, keccak256("s"), pin);
+        rollup.postBlockAndSubmitWithHeads{value: 1 ether}(
+            batch,
+            PostedHeads.mock(batch),
+            keccak256("p"),
+            1,
+            keccak256("s"),
+            pin,
+            postHead5.number,
+            postHead5.chain
+        );
 
         // Deployer authorizes, then the same producer succeeds.
         rollup.setBlockProducer(newProducer, true);
         _mockBlob();
         pin = rollup.pendingChainsPin();
+        PostedHeads.Head memory postHead6 = PostedHeads.read(rollup);
         vm.prank(newProducer);
-        rollup.postBlockAndSubmit{value: 1 ether}(batch, keccak256("p"), 1, keccak256("s"), pin);
+        rollup.postBlockAndSubmitWithHeads{value: 1 ether}(
+            batch,
+            PostedHeads.mock(batch),
+            keccak256("p"),
+            1,
+            keccak256("s"),
+            pin,
+            postHead6.number,
+            postHead6.chain
+        );
         assertEq(rollup.nextSubmissionId(), 1, "authorized post recorded");
 
         // Deployer can revoke; the producer is rejected again.
         rollup.setBlockProducer(newProducer, false);
         _mockBlob();
         pin = rollup.pendingChainsPin();
+        PostedHeads.Head memory postHead7 = PostedHeads.read(rollup);
         vm.prank(newProducer);
         vm.expectRevert(IntmaxRollup.NotAuthorizedBlockProducer.selector);
-        rollup.postBlockAndSubmit{value: 1 ether}(batch, keccak256("p2"), 1, keccak256("s2"), pin);
+        rollup.postBlockAndSubmitWithHeads{value: 1 ether}(
+            batch,
+            PostedHeads.mock(batch),
+            keccak256("p2"),
+            1,
+            keccak256("s2"),
+            pin,
+            postHead7.number,
+            postHead7.chain
+        );
     }
 
     function test_setBlockProducer_revert_notManager() public {
@@ -944,9 +1028,19 @@ contract IntmaxRollupTest is Test {
         // Before being admin: rejected.
         _mockBlob();
         bytes32 pin = rollup.pendingChainsPin();
+        PostedHeads.Head memory postHead8 = PostedHeads.read(rollup);
         vm.prank(admin);
         vm.expectRevert(IntmaxRollup.NotAuthorizedBlockProducer.selector);
-        rollup.postBlockAndSubmit{value: 1 ether}(batch, keccak256("p"), 1, keccak256("s"), pin);
+        rollup.postBlockAndSubmitWithHeads{value: 1 ether}(
+            batch,
+            PostedHeads.mock(batch),
+            keccak256("p"),
+            1,
+            keccak256("s"),
+            pin,
+            postHead8.number,
+            postHead8.chain
+        );
 
         // Deployer sets the admin; the admin can now post WITHOUT being in the whitelist.
         rollup.setBlockProducerAdmin(admin);
@@ -954,8 +1048,18 @@ contract IntmaxRollupTest is Test {
         assertFalse(rollup.isBlockProducer(admin), "admin posts without whitelist entry");
         _mockBlob();
         pin = rollup.pendingChainsPin();
+        PostedHeads.Head memory postHead9 = PostedHeads.read(rollup);
         vm.prank(admin);
-        rollup.postBlockAndSubmit{value: 1 ether}(batch, keccak256("p"), 1, keccak256("s"), pin);
+        rollup.postBlockAndSubmitWithHeads{value: 1 ether}(
+            batch,
+            PostedHeads.mock(batch),
+            keccak256("p"),
+            1,
+            keccak256("s"),
+            pin,
+            postHead9.number,
+            postHead9.chain
+        );
         assertEq(rollup.nextSubmissionId(), 1, "admin post recorded");
     }
 
@@ -977,8 +1081,18 @@ contract IntmaxRollupTest is Test {
         IntmaxRollup.SubBlock[] memory batch = _singleBlockBatchFor(1);
         _mockBlob();
         bytes32 pin = rollup.pendingChainsPin();
+        PostedHeads.Head memory postHead10 = PostedHeads.read(rollup);
         vm.prank(designee);
-        rollup.postBlockAndSubmit{value: 1 ether}(batch, keccak256("p"), 1, keccak256("s"), pin);
+        rollup.postBlockAndSubmitWithHeads{value: 1 ether}(
+            batch,
+            PostedHeads.mock(batch),
+            keccak256("p"),
+            1,
+            keccak256("s"),
+            pin,
+            postHead10.number,
+            postHead10.chain
+        );
         assertEq(rollup.nextSubmissionId(), 1, "designee post recorded");
     }
 
@@ -999,9 +1113,19 @@ contract IntmaxRollupTest is Test {
         IntmaxRollup.SubBlock[] memory batch = _singleBlockBatchFor(1);
         _mockBlob();
         bytes32 pin = rollup.pendingChainsPin();
+        PostedHeads.Head memory postHead11 = PostedHeads.read(rollup);
         vm.prank(admin);
         vm.expectRevert(IntmaxRollup.NotAuthorizedBlockProducer.selector);
-        rollup.postBlockAndSubmit{value: 1 ether}(batch, keccak256("p"), 1, keccak256("s"), pin);
+        rollup.postBlockAndSubmitWithHeads{value: 1 ether}(
+            batch,
+            PostedHeads.mock(batch),
+            keccak256("p"),
+            1,
+            keccak256("s"),
+            pin,
+            postHead11.number,
+            postHead11.chain
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -1446,8 +1570,18 @@ contract IntmaxRollupTest is Test {
         bh2[0] = blobHash;
         vm.blobhashes(bh2);
         bytes32 pin = rollup.pendingChainsPin();
+        PostedHeads.Head memory postHead12 = PostedHeads.read(rollup);
         vm.prank(submitter);
-        rollup.postBlockAndSubmit{value: 1 ether}(batch2, keccak256("wrong"), uint32(999), stateRoot, pin);
+        rollup.postBlockAndSubmitWithHeads{value: 1 ether}(
+            batch2,
+            PostedHeads.mock(batch2),
+            keccak256("wrong"),
+            uint32(999),
+            stateRoot,
+            pin,
+            postHead12.number,
+            postHead12.chain
+        );
 
         // fraudProof returns false: commitment check failed
         // (stored commitment used keccak256("wrong")/999, but proofBytes has different hash/length)
@@ -1684,8 +1818,18 @@ contract IntmaxRollupTest is Test {
 
         _mockBlob();
         bytes32 pin = rollup.pendingChainsPin();
+        PostedHeads.Head memory postHead13 = PostedHeads.read(rollup);
         vm.prank(submitter);
-        rollup.postBlockAndSubmit{value: 1 ether}(batch, keccak256("p"), 1, stateRoot, pin);
+        rollup.postBlockAndSubmitWithHeads{value: 1 ether}(
+            batch,
+            PostedHeads.mock(batch),
+            keccak256("p"),
+            1,
+            stateRoot,
+            pin,
+            postHead13.number,
+            postHead13.chain
+        );
 
         assertEq(rollup.latestFinalizedBlockNumber(), 0, "Should be 0 before finalize");
 
@@ -1717,8 +1861,18 @@ contract IntmaxRollupTest is Test {
         IntmaxRollup.SubBlock[] memory batch1 = _singleBlockBatch(1, ids, 100, bytes32(uint256(0x11)));
         _mockBlob();
         bytes32 pin = rollup.pendingChainsPin();
+        PostedHeads.Head memory postHead14 = PostedHeads.read(rollup);
         vm.prank(submitter);
-        rollup.postBlockAndSubmit{value: 1 ether}(batch1, keccak256("p1"), 1, stateRoot1, pin);
+        rollup.postBlockAndSubmitWithHeads{value: 1 ether}(
+            batch1,
+            PostedHeads.mock(batch1),
+            keccak256("p1"),
+            1,
+            stateRoot1,
+            pin,
+            postHead14.number,
+            postHead14.chain
+        );
 
         rollup.finalize(0, stateRoot1, vpis1, mleProof);
         // latestFinalizedBlockNumber is now 1
@@ -1818,8 +1972,18 @@ contract IntmaxRollupTest is Test {
         vm.roll(42);
         _mockBlob();
         bytes32 pin = rollup.pendingChainsPin();
+        PostedHeads.Head memory postHead15 = PostedHeads.read(rollup);
         vm.prank(submitter);
-        rollup.postBlockAndSubmit{value: 1 ether}(batch, keccak256("p"), 1, bytes32(uint256(1)), pin);
+        rollup.postBlockAndSubmitWithHeads{value: 1 ether}(
+            batch,
+            PostedHeads.mock(batch),
+            keccak256("p"),
+            1,
+            bytes32(uint256(1)),
+            pin,
+            postHead15.number,
+            postHead15.chain
+        );
 
         IntmaxRollup.SubmissionView memory sub = rollup.getSubmission(0);
         assertEq(sub.submittedAtBlock, 42, "submittedAtBlock should match block.number at submission");
@@ -1987,13 +2151,17 @@ contract IntmaxRollupTest is Test {
         hs[0] = blobHash;
         vm.blobhashes(hs);
         bytes32 pin = rollup2.pendingChainsPin();
+        PostedHeads.Head memory postHead16 = PostedHeads.read(rollup2);
         vm.prank(sub2);
-        rollup2.postBlockAndSubmit{value: 1 ether}(
+        rollup2.postBlockAndSubmitWithHeads{value: 1 ether}(
             _singleBlockBatch(5, ids, 500, bytes32(uint256(0x888))),
+            PostedHeads.mock(_singleBlockBatch(5, ids, 500, bytes32(uint256(0x888)))),
             keccak256(proofBytes),
             uint32(proofBytes.length),
             stateRoot,
-            pin
+            pin,
+            postHead16.number,
+            postHead16.chain
         );
 
         address reporter2 = makeAddr("reporter2");

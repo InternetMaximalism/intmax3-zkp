@@ -26,7 +26,8 @@ use intmax3_zkp::{
         ValidityProverServiceError, ValidityProverStatus,
     },
     wallet_core::{
-        ChannelSnapshot, InterChannelDebitPayload, InterChannelTransferDescriptor, MemberInfo,
+        ChannelSnapshot, InterChannelDebitPayload, InterChannelTransferDescriptor,
+        LateRecipientBindingArtifact, MemberInfo,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -275,31 +276,73 @@ enum LiveCommand {
         fund_import_state: serde_json::Value,
         destination_snapshot: serde_json::Value,
     },
+    /// Post-close late lanes (Immunefi #104912, #104915: there is no late cursor). The candidate
+    /// starts of every late claim of one close: the Balance commitment of each generation this
+    /// service holds whose settled-tx chain is the Manager's `finalizedSettledTxChain()`.
+    /// Read-only. The caller asks `materializer.isLateClaimStart(channel, commitment)` for each
+    /// and uses one that L1 admits.
+    LiveLateClaimStarts {
+        channel_id: ChannelId,
+        finalized_settled_tx_chain: Bytes32,
+    },
+    /// The proof that makes one of those generations a late-claim start when L1 admits none yet:
+    /// this service's own CloseAssetBacking proof of the closed head, as the exact compact bytes
+    /// of `materializer.attestSignedHeadBacking(manager, compactProof)`. Read-only on live state.
+    /// `closed_head` is the channel state the close finalized; omit it when the channel closed
+    /// on this service's signed head.
+    LiveLateClaimStartBacking {
+        channel_id: ChannelId,
+        finalized_settled_tx_chain: Bytes32,
+        finalized_token_funds_digest: Bytes32,
+        #[serde(default)]
+        start_commitment: Option<Bytes32>,
+        #[serde(default)]
+        closed_head: Option<serde_json::Value>,
+    },
     /// Post-close refund lane of an L1 deposit no signed state imported (`claimLateDeposit`).
-    /// Read-only on live state. Starts from the Balance generation whose commitment equals the
-    /// materializer's confirmed late cursor (`confirmed_commitment`): the current disk when the
-    /// deposit was never received here, else the pre-receive generation retained by
-    /// `receive_deposit_unbound`. `request`/`deposit_salt` may be omitted when that retained
-    /// generation carries them. Returns the `PreparedLateDeposit` (statement, compact proof,
-    /// MLE JSON) plus which source was used.
+    /// Read-only on live state: it selects, and never advances, the Balance generation of the
+    /// closed head whose commitment is `start_commitment` (a `liveLateClaimStarts` entry for
+    /// which `isLateClaimStart` is true at a finalized L1 block). Every stranded deposit of the
+    /// close is prepared from that same start, in any order or concurrently. `request` /
+    /// `deposit_salt` may be omitted when the start is the pre-receive generation retained by
+    /// `receive_deposit_unbound`, which carries them. Returns the `PreparedLateDeposit`
+    /// (statement, compact proof, MLE JSON) plus which source was used.
     LivePrepareLateDeposit {
         channel_id: ChannelId,
         close_intent_digest: Bytes32,
         final_balance_state_h1: Bytes32,
-        confirmed_commitment: Bytes32,
+        finalized_settled_tx_chain: Bytes32,
+        start_commitment: Bytes32,
         #[serde(default)]
         request: Option<ProductionDepositRequest>,
         #[serde(default)]
         deposit_salt: Option<intmax3_zkp::common::salt::Salt>,
     },
-    /// After `claimLateDeposit` is finalized on L1 and the materializer's confirmed late cursor
-    /// equals the receipt's next commitment, adopt the receipt's next cursor: the following late
-    /// claim starts there (`LiveBalanceService::adopt_late_continuation`). `prepared` is the
-    /// `PreparedLateDeposit` that `livePrepareLateDeposit` returned. Idempotent.
-    LiveAdoptLateDeposit {
+    /// Post-close lane of an inter-channel payment no signed state of this channel imported
+    /// (`claimLateIncoming`). Read-only on live state, from the same start as every other late
+    /// claim of the close (`start_commitment`, see `LivePrepareLateDeposit`). `descriptor` and
+    /// `source_artifact` are the sender's, exactly as for `liveReceiveInterChannel`.
+    ///
+    /// `recipient_binding` is the payee wallet's `LateRecipientBindingArtifact`
+    /// (`channel_member late-incoming-binding`): the recipient-binding proof and, when the payee
+    /// has no slot in the closed head (Immunefi #105082), the proof of the N-of-N signed head it
+    /// joined on. Which of the two the claim uses is read from the binding proof's H1, compared
+    /// with `final_balance_state_h1`. `registered_member_set_commitment` is
+    /// `rollup.channelMemberSetCommitment(channelId)` as the caller read it from L1; it is
+    /// required for a signed-head claim and a signed head of any other member set is refused.
+    /// Returns the `PreparedLateIncoming` (statement, signed-head member set if any, compact
+    /// proof, MLE JSON).
+    LivePrepareLateIncoming {
         channel_id: ChannelId,
-        prepared: serde_json::Value,
-        confirmed_commitment: Bytes32,
+        close_intent_digest: Bytes32,
+        final_balance_state_h1: Bytes32,
+        finalized_settled_tx_chain: Bytes32,
+        start_commitment: Bytes32,
+        descriptor: InterChannelTransferDescriptor,
+        source_artifact: serde_json::Value,
+        recipient_binding: serde_json::Value,
+        #[serde(default)]
+        registered_member_set_commitment: Option<Bytes32>,
     },
 }
 
@@ -848,11 +891,40 @@ fn execute_live_command(
             )?;
             to_value(serde_json::to_value(receipt))
         }
+        LiveCommand::LiveLateClaimStarts { channel_id, finalized_settled_tx_chain } => {
+            let starts = live
+                .service(channel_id, producer)?
+                .late_claim_start_candidates(finalized_settled_tx_chain)
+                .map_err(|e| LiveBalanceServiceError::InvalidRequest(format!("late claim starts: {e:#}")))?;
+            to_value(Ok(serde_json::json!({ "starts": starts })))
+        }
+        LiveCommand::LiveLateClaimStartBacking {
+            channel_id,
+            finalized_settled_tx_chain,
+            finalized_token_funds_digest,
+            start_commitment,
+            closed_head,
+        } => {
+            let closed_head: Option<ChannelState> =
+                closed_head.map(|head| live_payload("closed head", head)).transpose()?;
+            let backing = live
+                .service(channel_id, producer)?
+                .late_claim_start_backing(
+                    producer,
+                    finalized_settled_tx_chain,
+                    finalized_token_funds_digest,
+                    start_commitment,
+                    closed_head.as_ref(),
+                )
+                .map_err(|e| LiveBalanceServiceError::InvalidRequest(format!("late claim start backing: {e:#}")))?;
+            to_value(serde_json::to_value(backing))
+        }
         LiveCommand::LivePrepareLateDeposit {
             channel_id,
             close_intent_digest,
             final_balance_state_h1,
-            confirmed_commitment,
+            finalized_settled_tx_chain,
+            start_commitment,
             request,
             deposit_salt,
         } => {
@@ -860,14 +932,20 @@ fn execute_live_command(
             let service = live.service(channel_id, producer)?;
             let circuit = service.late_deposit_circuit();
             let checkpoint = service
-                .late_deposit_checkpoint(circuit, close_intent_digest, final_balance_state_h1, confirmed_commitment)
+                .late_deposit_checkpoint(
+                    circuit,
+                    close_intent_digest,
+                    final_balance_state_h1,
+                    finalized_settled_tx_chain,
+                    start_commitment,
+                )
                 .map_err(invalid)?;
             let retained = checkpoint.retained_deposit.is_some();
             let (request, deposit_salt) = match (request, deposit_salt, checkpoint.retained_deposit) {
                 (Some(request), Some(salt), _) => (request, salt),
                 (None, None, Some(kept)) => (kept.request, kept.deposit_salt),
                 // A deposit received here keeps its salt in its retained pre-receive generation, so
-                // it can be claimed from any cursor (a continuation, or a generation it does not own).
+                // it needs no salt from the caller whichever generation the close ended on.
                 (Some(request), None, _) => match service.retained_deposit_salt(&request) {
                     Some(salt) => (request, salt),
                     None => {
@@ -879,7 +957,7 @@ fn execute_live_command(
                 _ => {
                     return Err(LiveBalanceServiceError::InvalidRequest(
                         "late deposit: pass `request` (and `depositSalt` when the deposit was never received \
-                         here), or neither when the cursor is the deposit's own retained pre-receive generation"
+                         here), or neither when the start is the deposit's own retained pre-receive generation"
                             .into(),
                     ))
                 }
@@ -889,19 +967,52 @@ fn execute_live_command(
                 .map_err(invalid)?;
             to_value(serde_json::to_value(serde_json::json!({
                 "fromRetainedPreReceiveGeneration": retained,
+                "startSource": checkpoint.source,
                 "request": request,
                 "prepared": prepared,
             })))
         }
-        LiveCommand::LiveAdoptLateDeposit { channel_id, prepared, confirmed_commitment } => {
-            let invalid = |e: anyhow::Error| {
-                LiveBalanceServiceError::InvalidRequest(format!("late deposit continuation: {e:#}"))
-            };
-            let prepared: intmax3_zkp::late_deposit::PreparedLateDeposit =
-                serde_json::from_value(prepared).map_err(|e| invalid(e.into()))?;
-            let next = prepared.confirmed_checkpoint(confirmed_commitment).map_err(invalid)?;
-            live.service(channel_id, producer)?.adopt_late_continuation(next)?;
-            to_value(Ok(serde_json::json!({ "adopted": confirmed_commitment })))
+        LiveCommand::LivePrepareLateIncoming {
+            channel_id,
+            close_intent_digest,
+            final_balance_state_h1,
+            finalized_settled_tx_chain,
+            start_commitment,
+            descriptor,
+            source_artifact,
+            recipient_binding,
+            registered_member_set_commitment,
+        } => {
+            let invalid = |e: anyhow::Error| LiveBalanceServiceError::InvalidRequest(format!("late incoming: {e:#}"));
+            let source_artifact: Box<LiveInterChannelSendArtifact> =
+                live_payload("late incoming source artifact", source_artifact)?;
+            let recipient_binding: Box<LateRecipientBindingArtifact> =
+                live_payload("late incoming recipient binding", recipient_binding)?;
+            let service = live.service(channel_id, producer)?;
+            let circuit = service.late_incoming_circuit().map_err(invalid)?;
+            let checkpoint = service
+                .late_incoming_checkpoint(
+                    circuit,
+                    close_intent_digest,
+                    final_balance_state_h1,
+                    finalized_settled_tx_chain,
+                    start_commitment,
+                )
+                .map_err(invalid)?;
+            let prepared = service
+                .prepare_late_inter_channel_with_binding(
+                    &checkpoint,
+                    producer,
+                    &descriptor,
+                    &source_artifact,
+                    &recipient_binding,
+                    registered_member_set_commitment,
+                )
+                .map_err(invalid)?;
+            to_value(serde_json::to_value(serde_json::json!({
+                "recipientHead": if prepared.signed_head_member_set.is_some() { "signedHead" } else { "closedHead" },
+                "prepared": prepared,
+            })))
         }
     }
 }

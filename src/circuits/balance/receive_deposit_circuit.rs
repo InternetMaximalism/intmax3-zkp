@@ -24,7 +24,10 @@ use crate::{
         },
     },
     common::{
-        balance_state::{settled_tx_chain_push, settled_tx_chain_push_circuit},
+        balance_state::{
+            SettledEntryKind, settled_deposit_entry, settled_tx_chain_entry_circuit,
+            settled_tx_chain_push, settled_tx_chain_push_circuit,
+        },
         u63::{BlockNumber, BlockNumberTarget},
     },
     ethereum_types::u32limb_trait::U32LimbTargetTrait as _,
@@ -233,12 +236,13 @@ where
 
         let new_private_commitment = self.update_private_state.new_private_state.commitment();
 
-        // detail2 §C-6/§F-1: every consumed deposit is folded into the settled-tx chain. The
-        // concrete "deposit hash" of the spec is `Deposit::nullifier()` — the same value that is
-        // inserted into the nullifier tree, so the chain leaf and the double-spend guard bind the
-        // identical deposit instance.
-        let new_settled_tx_chain =
-            settled_tx_chain_push(prev_balance_pis.settled_tx_chain, deposit_nullifier);
+        // detail2 §C-6/§F-1: every consumed deposit is folded into the settled-tx chain as one
+        // `IMTD` entry over `Deposit::nullifier()` — the same value that is inserted into the
+        // nullifier tree — plus the credited token and amount (Immunefi #105989).
+        let new_settled_tx_chain = settled_tx_chain_push(
+            prev_balance_pis.settled_tx_chain,
+            settled_deposit_entry(deposit),
+        );
 
         let new_balance_pis = BalanceFullPublicInputs {
             pis: BalancePublicInputs {
@@ -347,13 +351,27 @@ impl<const D: usize> ReceiveDepositTarget<D> {
         let new_private_commitment = update_private_state.new_private_state.commitment(builder);
 
         // detail2 §C-6/§F-1: unconditionally fold the consumed deposit into the settled-tx chain.
-        // The chain leaf is the in-circuit deposit nullifier — the very value whose merkle-bound
-        // preimage (the deposit leaf) was just verified against public_state.deposit_tree_root,
-        // so the chain PI is a faithful fold of the deposits this proof actually consumed.
+        //
+        // SECURITY (Immunefi #105989): the entry is
+        // `keccak([IMTD, deposit_nullifier, token_index, amount])`, no longer the bare nullifier.
+        // Only this step produces an `IMTD` entry, and it inserts the same nullifier into the
+        // nullifier tree, so a Balance history whose chain contains the entry has consumed that
+        // deposit: a transfer whose `aux_data` equals the nullifier (the forged-backing step
+        // that left the deposit claimable a second time through `claimLateDeposit`) now yields
+        // an `IMTR` entry over its own nullifier instead. The nullifier's merkle-bound preimage
+        // (the deposit leaf) was just verified against public_state.deposit_tree_root, and
+        // `token_index` / `amount` are the wires that drive the asset-tree update above.
+        let deposit_entry = settled_tx_chain_entry_circuit::<F, C, D>(
+            builder,
+            SettledEntryKind::DepositImport,
+            deposit_nullifier_target,
+            deposit_witness.deposit.token_index,
+            &deposit_witness.deposit.amount,
+        );
         let new_settled_tx_chain = settled_tx_chain_push_circuit::<F, C, D>(
             builder,
             prev_balance_pis.settled_tx_chain,
-            deposit_nullifier_target,
+            deposit_entry,
         );
 
         let new_pis = BalancePublicInputsTarget {
@@ -780,13 +798,34 @@ mod tests {
             assert!(forged.to_public_inputs(&balance_cd).is_err());
         }
 
-        // detail2 §C-6: every consumed deposit chains its nullifier (the "deposit hash").
+        // detail2 §C-6 (Immunefi #105989): every consumed deposit chains one `IMTD` entry over
+        // its nullifier, token and amount — not the bare nullifier a transfer's `aux_data` could
+        // reproduce, and not the entry a received transfer or a send would push for that word.
+        use crate::common::balance_state::{
+            SettledEntryKind, settled_deposit_entry, settled_tx_chain_entry, settled_tx_chain_push,
+        };
+        let entry = settled_deposit_entry(&deposit);
         assert_eq!(
             expected.pis.settled_tx_chain,
-            crate::common::balance_state::settled_tx_chain_push(
-                prev_settled_tx_chain,
-                deposit.nullifier()
-            ),
+            settled_tx_chain_push(prev_settled_tx_chain, entry),
         );
+        assert_ne!(
+            expected.pis.settled_tx_chain,
+            settled_tx_chain_push(prev_settled_tx_chain, deposit.nullifier()),
+        );
+        for kind in [
+            SettledEntryKind::ReceivedTransfer,
+            SettledEntryKind::OwnSend,
+        ] {
+            assert_ne!(
+                entry,
+                settled_tx_chain_entry(
+                    kind,
+                    deposit.nullifier(),
+                    deposit.token_index,
+                    deposit.amount
+                ),
+            );
+        }
     }
 }

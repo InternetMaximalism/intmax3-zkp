@@ -291,6 +291,21 @@ starky = { path = "contracts/lib/polygon-plonky2/starky" }
 [patch."https://github.com/leohio/regv-plonky3.git"]
 regev_plonky3 = { path = "vendor/regev-plonky3-5495eda" }
 
+# Vendored copy of the locked rev 2507786 (branch `wasm-main`) with the audit repairs for
+# Immunefi #104927 (the CTL challenges now absorb every Plonky2-side looking value) and
+# Immunefi #104934 (booleanity constraints on the Keccak STARK bit columns). Both change the
+# keccak STARK verifier embedded in every circuit that calls `builder.keccak256`.
+[patch."https://github.com/InternetMaximalism/plonky2_keccak"]
+plonky2_keccak = { path = "vendor/plonky2_keccak-2507786" }
+
+# Vendored copy of the rev plonky2_mle pins (leohio/whir 3db5dec) with the repair for
+# Immunefi #104917: the constraints a WHIR round adds to the running sumcheck claim are weighted
+# `[x, x^2, ..]` instead of `[1, x, ..]`, so the round's first out-of-domain answer no longer
+# shares the claim's weight. This changes the WHIR proof format: the Solidity verifier
+# (`SpongefishWhirVerify`) must carry the same change and every MLE/WHIR fixture is regenerated.
+[patch."https://github.com/leohio/whir"]
+whir = { path = "vendor/whir-3db5dec" }
+
 [patch.crates-io]
 p3-merkle-tree = { path = "vendor/plonky3/p3-merkle-tree" }
 p3-fri = { path = "vendor/plonky3/p3-fri" }

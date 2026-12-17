@@ -199,18 +199,58 @@ contract CloseFundingMaterializer {
     IPinnedMleVerifierV2 public immutable lateIncomingMleVerifier;
     /// @notice The constructor-pinned adapter of the post-close late-deposit lane: one
     ///         ReceiveDeposit step over an L1 deposit that was never imported into a signed
-    ///         channel state before the close. Shares the late cursor below with late-incoming
-    ///         (a deposit nullifier and a transfer nullifier live in one Balance nullifier tree).
+    ///         channel state before the close. Shares the start set and the nullifier set below
+    ///         with late-incoming (a deposit nullifier and a transfer nullifier live in one
+    ///         Balance nullifier tree).
     IPinnedMleVerifierV2 public immutable lateDepositMleVerifier;
-    mapping(uint32 => bytes32) public lateBalanceStateCommitment;
-    mapping(uint32 => uint64) public lateBalanceAnchorBlock;
+    /// @notice `statementKey => Balance commitment => attested`: every full Balance-PI commitment
+    ///         that a verified CloseAssetBacking proof exposed for one exact
+    ///         `(manager, channel, settledTxChain, tokenFundsDigest)` composition.
+    /// @dev SECURITY (Immunefi #104912, #104915): the late lanes used to keep ONE linear cursor
+    ///      per channel (`lateBalanceStateCommitment`): `materializeSignedHead` latched the
+    ///      commitment of whichever attested backing its caller supplied, and every late claim
+    ///      had to prove a step from the cursor and moved it to that proof's `next`. A Balance
+    ///      commitment hides a private state (salts, a deposit's recipient preimage), so whoever
+    ///      wrote the cursor chose a state that possibly only they could extend: one 1-wei
+    ///      secret-salt deposit claim, or one materialization from a backing built with a free
+    ///      `initial_salt` / a zero-amount receive, froze every later late claim of the channel.
+    ///
+    ///      There is no cursor any more. A late claim proves ONE receive step from `prev` = any
+    ///      member of this set for the composition the channel was materialized with
+    ///      (`materializedBackingStatementKey`); the proof's `next` commitment is ignored and
+    ///      nothing a claimer writes constrains another claimer. Whoever holds (or can build) a
+    ///      Balance proof of the closed head under salts of their own attests it once and claims
+    ///      from it. This is sound because
+    ///      (a) the nullifier each late proof exposes is canonical for the receipt: the Poseidon
+    ///          hash of the Merkle-bound deposit leaf, or of the settled transfer (leaf, sending
+    ///          channel, transfer index, sender nonce). It does not depend on the prover's
+    ///          salts or on which Balance history `prev` is. `lateReceiveNullifierUsed` is
+    ///          therefore the complete cross-claim uniqueness check;
+    ///      (b) every settled-tx-chain entry binds (kind, the nullifier the receive step inserts
+    ///          into the Balance nullifier tree, token, amount) (Immunefi #105989,
+    ///          `settled_tx_chain_entry`), so every Balance state whose chain equals the closed
+    ///          head's chain has consumed exactly the receipts that head accounted for. The
+    ///          receive step's own non-membership check against `prev` then rejects every
+    ///          receipt the close already paid, whichever attested `prev` is used.
+    mapping(bytes32 => mapping(bytes32 => bool)) public attestedBackingBalanceCommitment;
+    /// @notice The backing statement key (`_backingStatementKey` of the finalized settled-tx
+    ///         chain and token-funds digest) the channel's exit was materialized with; zero until
+    ///         then. Latched from the VERIFIED statement so the late lanes do not re-read the
+    ///         composition from the Manager's ABI answers after the exit (pass-3 H2).
+    mapping(uint32 => bytes32) public materializedBackingStatementKey;
+    /// @notice Receipt nullifiers already paid through a late lane, per channel. With no cursor
+    ///         this set alone prevents a second claim of one deposit / one transfer.
     mapping(uint32 => mapping(bytes32 => bool)) public lateReceiveNullifierUsed;
+    /// @notice Rollup block below which this channel-post journal may be incomplete: zero when
+    ///         the journal started on a Rollup that had never taken a deposit (see `bindManager`).
+    uint64 public unjournaledHistoryFloor;
+    bool private _journalStarted;
     error InvalidLateIncoming();
     error InvalidLateDeposit();
     event LateIncomingClaimed(uint32 indexed channelId, bytes32 indexed receiveNullifier,
-        address indexed recipient, uint32 tokenIndex, uint64 amount, bytes32 nextBalanceCommitment);
+        address indexed recipient, uint32 tokenIndex, uint64 amount);
     event LateDepositClaimed(uint32 indexed channelId, bytes32 indexed nullifier, address depositor,
-        uint32 tokenIndex, uint64 amount, bytes32 nextCommitment, uint64 anchorBlock);
+        uint32 tokenIndex, uint64 amount);
 
     mapping(uint32 => address) public managerOfChannel;
     mapping(uint32 => uint64) public frozenGeneration;
@@ -311,15 +351,38 @@ contract CloseFundingMaterializer {
         if (m.closeFundingMaterializer() != address(this)) revert ManagerMaterializerMismatch();
         address incumbent = managerOfChannel[channelId];
         if (incumbent != address(0) && incumbent != manager) revert ManagerAlreadyBound(channelId);
-        // A manager can be introduced only at a canonical global head. This prevents a pre-binding
-        // pending block for its channel from being absent from the per-channel journal.
+        // A manager can be introduced only at a canonical global head: no block is pending, so
+        // nothing recorded at or below this head (including the floor written below) can be
+        // undone by a later rollback.
         if (rollup.blockNumber() != rollup.latestFinalizedBlockNumber()) revert BindWithUnfinalizedHead();
         if (incumbent == address(0)) {
+            // SECURITY (Immunefi #104937): binding used to overwrite the channel's journal with
+            // `lastPostedBlock = rollup.blockNumber()`, "a safe global floor" for posts made
+            // before binding. But the close ordering rule compares `lastPostedBlock` with the
+            // backing's processed-send block (the Balance `block_r`), which for a channel that
+            // has never sent is 0: a channel bound at head N >= 1 could never close from its
+            // genesis head, and one `requestClose` froze it and every deposit sent to it for
+            // good. The journal is now exact instead of floored: `recordPost` journals every
+            // channel from the moment the Rollup installs this satellite (the first binding),
+            // bound or not, so a later binding finds the channel's true last post - pending
+            // blocks included - and leaves it untouched.
+            //
+            // What the journal cannot see is a post made BEFORE the first binding. It needs no
+            // floor when the Rollup had never taken a deposit by then: no base balance existed,
+            // every earlier send moved zero value, and a Balance state can only receive a later
+            // deposit after processing every earlier own send (receive-window rule), so no
+            // backing that holds value predates such a send. Only if deposits already existed
+            // (the Rollup lets this satellite in only with zero escrow, i.e. after they were
+            // all paid out again) the old conservative floor is kept, and only for a channel
+            // with no journaled post.
+            if (!_journalStarted) {
+                _journalStarted = true;
+                if (rollup.depositCount() != 0) unjournaledHistoryFloor = rollup.blockNumber();
+            }
             managerOfChannel[channelId] = manager;
-            // Pre-binding channel history is not journaled here. Conservatively require every
-            // future backing proof to anchor at or after the canonical finalized head at binding;
-            // this turns unknown historical channel posts into a safe global floor.
-            lastPostedBlock[channelId] = rollup.blockNumber();
+            if (lastPostedBlock[channelId] < unjournaledHistoryFloor) {
+                lastPostedBlock[channelId] = unjournaledHistoryFloor;
+            }
             emit ChannelExitManagerBound(channelId, manager);
         }
     }
@@ -350,8 +413,10 @@ contract CloseFundingMaterializer {
         emit ChannelExitUnfrozen(channelId, generation);
     }
 
-    /// @dev Unbound channels need no journal. Binding is allowed only at a globally finalized
-    ///      head, so no earlier pending block for a newly bound channel can be missed.
+    /// @dev Every channel is journaled, bound or not (Immunefi #104937): a Manager bound later
+    ///      then finds its channel's exact last post instead of a global floor, and a block that
+    ///      was still pending at binding is in the journal and rolls back exactly. A frozen or
+    ///      exited channel is necessarily bound, so the two refusals below are unchanged.
     ///      SECURITY (close-vs-burn ordering): refusing a post to a frozen or exited channel is what
     ///      orders a partial withdrawal against a close. A burn is paid by the Rollup on its base
     ///      withdrawal proof alone, so once the Manager freezes the channel a burn block that was
@@ -361,7 +426,9 @@ contract CloseFundingMaterializer {
     ///      `processedSendBlockNumber`: the backing's Balance proof must have processed that
     ///      send, so its settled chain and fund vector exclude the burned amount.
     function recordPost(uint32 channelId, uint64 blockNumber) external onlyRollup {
-        if (managerOfChannel[channelId] == address(0)) return;
+        // Channel id 0 is reserved (never registered, never bound) and is the journal's "no
+        // entry" marker in `rollbackPost`.
+        if (channelId == 0) return;
         if (materializedChannelExit[channelId] != bytes32(0)) revert ChannelAlreadyExited();
         if (frozenGeneration[channelId] != 0) revert ChannelExitAlreadyFrozen();
         _postedChannel[blockNumber] = channelId;
@@ -399,6 +466,9 @@ contract CloseFundingMaterializer {
         }
         if (!attestedBackingProof[proofId]) {
             attestedBackingProof[proofId] = true;
+            // Every attested Balance state of a composition is a valid start of a late claim
+            // once the channel exits on that composition (Immunefi #104912, #104915).
+            attestedBackingBalanceCommitment[statementKey][statement.balanceStateCommitment] = true;
             emit SignedHeadBackingAttested(
                 channelId, address(manager), statementKey, statement.backingRoot, statement.anchorBlockNumber, proofId
             );
@@ -471,14 +541,36 @@ contract CloseFundingMaterializer {
         _materialize(
             manager, statement.anchorBlockNumber, statement.processedSendBlockNumber, statement.tokenFundsDigest
         );
+        // SECURITY (Immunefi #104915): nothing of THIS proof's private Balance state is latched.
+        // The late lanes start from any attested backing of the composition recorded here, which
+        // is the N-of-N signed (settled chain, fund vector) the Manager finalized, not a value
+        // the permissionless caller picked.
         uint32 channelId = uint32(manager.channelId());
-        lateBalanceStateCommitment[channelId] = statement.balanceStateCommitment;
-        lateBalanceAnchorBlock[channelId] = statement.anchorBlockNumber;
+        materializedBackingStatementKey[channelId] =
+            _backingStatementKey(address(manager), channelId, statement.settledTxChain, statement.tokenFundsDigest);
     }
 
-    /// @notice Receive one previously unreceived C2C transfer after closure. The same base
-    /// ReceiveTransfer relation consumes its nullifier. L1 accepts only the current continuation
-    /// checkpoint; stale branches cannot credit twice. All writes and escrow credits are atomic.
+    /// @notice True when a late claim of this channel may start from `balanceStateCommitment`:
+    ///         the channel has exited and a verified CloseAssetBacking proof attested that
+    ///         Balance state for the exact composition the exit was materialized with.
+    function isLateClaimStart(uint32 channelId, bytes32 balanceStateCommitment) public view returns (bool) {
+        bytes32 statementKey = materializedBackingStatementKey[channelId];
+        return statementKey != bytes32(0) && attestedBackingBalanceCommitment[statementKey][balanceStateCommitment];
+    }
+
+    /// @notice Receive one previously unreceived C2C transfer after closure. The proof is one base
+    /// ReceiveTransfer step from `prev` = any attested Balance state of the closed head
+    /// (`isLateClaimStart`); the step's own nullifier non-membership check proves the closed head
+    /// never consumed the transfer, and `lateReceiveNullifierUsed` makes the L1 payout unique.
+    /// The proof's `next` commitment (limbs 25..33) is not used. All writes and escrow credits
+    /// are atomic.
+    /// @dev Statement layouts accepted from the pinned adapter:
+    ///      v1 (59 limbs): [0] channel | [1..9] close intent digest | [9..17] recipient-binding
+    ///      H1 | [17..25] prev | [25..33] next | [33..41] ext state | [41] anchor |
+    ///      [42..50] nullifier | [50..55] recipient | [55] token | [56..58] amount | [58] v=1.
+    ///      v2 (67 limbs): limbs 0..57 as v1 | [58..66] member-set commitment of the signed head
+    ///      the recipient binding opens (all zero = the closed head) | [66] v=2. See
+    ///      `_requireLateRecipientHead`.
     function claimLateIncoming(ChannelSettlementManager manager, bytes calldata proof) external {
         uint32 channelId = uint32(manager.channelId());
         if (managerOfChannel[channelId] != address(manager)) revert NotBoundManager();
@@ -487,47 +579,80 @@ contract CloseFundingMaterializer {
             revert ChannelExitManagerNotClosed();
         }
         uint256[] memory pi = lateIncomingMleVerifier.verifyCompactPublicInputs(proof);
-        if (pi.length != 59 || pi[58] != 1) revert InvalidLateIncoming();
+        if (!((pi.length == 59 && pi[58] == 1) || (pi.length == 67 && pi[66] == 2))) revert InvalidLateIncoming();
         for (uint256 i; i < pi.length; ++i) {
             if (i != 41 && pi[i] > type(uint32).max) revert InvalidLateIncoming();
         }
         if (pi[41] >= uint256(1) << 63) revert InvalidLateIncoming();
+        // The anchor is the finalized public state the receive step proved the transfer in. It
+        // needs no floor: the step itself proves that state extends `prev`'s own public state,
+        // which was a finalized root when `prev` was attested.
         if (pi[0] != channelId || _limbsToBytes32(pi, 1) != closeId
-            || _limbsToBytes32(pi, 9) != manager.finalizedBalanceStateH1()
-            || _limbsToBytes32(pi, 17) != lateBalanceStateCommitment[channelId]
+            || !isLateClaimStart(channelId, _limbsToBytes32(pi, 17))
             || !rollup.isFinalizedStateRoot(_limbsToBytes32(pi, 33))
-            || pi[41] < lateBalanceAnchorBlock[channelId]
             || pi[41] > rollup.latestFinalizedBlockNumber()) revert InvalidLateIncoming();
+        _requireLateRecipientHead(manager, channelId, pi);
         bytes32 nullifier = _limbsToBytes32(pi, 42);
         if (lateReceiveNullifierUsed[channelId][nullifier]) revert InvalidLateIncoming();
         uint160 recipientWord;
         for (uint256 i = 50; i < 55; ++i) recipientWord = (recipientWord << 32) | uint160(pi[i]);
         address recipient = address(recipientWord);
+        // SECURITY (Immunefi #104914, #104921): the base token is NOT required to be in the
+        // closed head's `finalizedTokenRegistry`. A late receipt is by definition value the
+        // closed head does not contain; its token may never have been registered by the channel
+        // (the sender resolves the token against its own registry only), or have been registered
+        // by a head newer than the fallback close head. Refusing it froze a finalized transfer
+        // in Rollup escrow for good. Nothing downstream needs the registry: the Rollup debits
+        // that token's own escrow (checked arithmetic; an index the Rollup never registered has
+        // none), and the Manager's late cap, pull and payout are all keyed by base token.
         uint32 tokenIndex = uint32(pi[55]);
-        bool registered;
-        for (uint256 i; i < manager.finalizedTokenCount(); ++i) {
-            if (manager.finalizedTokenRegistry(i) == tokenIndex) registered = true;
-        }
-        if (!registered) revert InvalidLateIncoming();
         uint64 amount = uint64((pi[56] << 32) | pi[57]);
         if (recipient == address(0) || amount == 0) revert InvalidLateIncoming();
-        bytes32 next = _limbsToBytes32(pi, 25);
-        if (next == lateBalanceStateCommitment[channelId]) revert InvalidLateIncoming();
         lateReceiveNullifierUsed[channelId][nullifier] = true;
-        lateBalanceStateCommitment[channelId] = next;
-        lateBalanceAnchorBlock[channelId] = uint64(pi[41]);
         // Only actual finalized base receipts debit Rollup escrow. A failure below rolls back
-        // the checkpoint, nullifier, credit and cap together; callers cannot donate fake backing.
+        // the nullifier, credit and cap together; callers cannot donate fake backing.
         rollup.creditChannelExit(address(manager), tokenIndex, amount);
         bytes32 claimKey = keccak256(abi.encodePacked(bytes4(0x494d4c43), channelId, closeId, nullifier));
         manager.creditLateIncoming(tokenIndex, amount, recipient, claimKey);
-        emit LateIncomingClaimed(channelId, nullifier, recipient, tokenIndex, amount, next);
+        emit LateIncomingClaimed(channelId, nullifier, recipient, tokenIndex, amount);
+    }
+
+    /// @dev Which signed head the proof's recipient binding (limbs 9..17, the H1 whose slot leaf
+    ///      fixes the Regev key and the L1 exit address of the payee) may open.
+    ///
+    ///      Closed head: the H1 must be the Manager's `finalizedBalanceStateH1`. This is the only
+    ///      form a v1 statement has, and the form of a v2 statement whose limbs 58..66 are zero.
+    ///
+    ///      SECURITY (Immunefi #105082): the closed head alone is not enough. Co-signatures never
+    ///      wait for L1, so a delegate can join on a signed head that is never backed (it sits
+    ///      on an unposted own send), a sender pays that delegate's slot, the payment finalizes
+    ///      on L1, and the channel then closes on an older head in which the payee has no slot:
+    ///      no proof can open the payee under the closed H1 and the transfer was frozen. The
+    ///      payee's Regev key and L1 exit address are fixed by the N-of-N signed head it joined
+    ///      on, and `recipients` never change between signed states, so a v2 statement may name
+    ///      ANY head of this channel that all registered members signed: limbs 58..66 then carry
+    ///      the IMCM member-set commitment of the signers, which must be the channel's
+    ///      registered set. The circuit behind a v2 statement must have verified those
+    ///      signatures over the channel state that commits the H1 in limbs 9..17 (the statement
+    ///      of `cancel_close_circuit` without its version/era comparison). The v1 circuit has no
+    ///      such branch; until the v2 circuit is pinned only closed-head bindings are provable.
+    function _requireLateRecipientHead(ChannelSettlementManager manager, uint32 channelId, uint256[] memory pi)
+        private
+        view
+    {
+        bytes32 signedHeadMemberSet = pi.length == 67 ? _limbsToBytes32(pi, 58) : bytes32(0);
+        if (signedHeadMemberSet == bytes32(0)) {
+            if (_limbsToBytes32(pi, 9) != manager.finalizedBalanceStateH1()) revert InvalidLateIncoming();
+        } else if (signedHeadMemberSet != rollup.channelMemberSetCommitment(channelId)) {
+            revert InvalidLateIncoming();
+        }
     }
 
     /// @notice Refund one L1 deposit that reached this channel's rollup but was never imported
-    /// into a signed channel state before the close. The proof is one ReceiveDeposit step over the
-    /// finalized close state; it consumes the deposit nullifier in the same Balance nullifier tree
-    /// the late-incoming lane uses, so both lanes advance one shared cursor. The refund is credited
+    /// into a signed channel state before the close. The proof is one ReceiveDeposit step from
+    /// `prev` = any attested Balance state of the closed head (`isLateClaimStart`); it shares the
+    /// start set and the L1 nullifier set with the late-incoming lane, and its `next` commitment
+    /// (limbs 9..17) is not used. The refund is credited
     /// directly on the Rollup to the depositor: the deposit only ever raised the Rollup escrow, so
     /// no Manager cap or channel token registry is involved. Amounts above uint64 are refused.
     /// Public inputs (49 limbs): [0] channel | [1..9] prev | [9..17] next | [17..25] ext state |
@@ -545,10 +670,8 @@ contract CloseFundingMaterializer {
             if (i != 25 && pi[i] > type(uint32).max) revert InvalidLateDeposit();
         }
         if (pi[25] >= uint256(1) << 63) revert InvalidLateDeposit();
-        bytes32 previous = lateBalanceStateCommitment[channelId];
-        if (pi[0] != channelId || _limbsToBytes32(pi, 1) != previous
+        if (pi[0] != channelId || !isLateClaimStart(channelId, _limbsToBytes32(pi, 1))
             || !rollup.isFinalizedStateRoot(_limbsToBytes32(pi, 17))
-            || pi[25] < lateBalanceAnchorBlock[channelId]
             || pi[25] > rollup.latestFinalizedBlockNumber()) revert InvalidLateDeposit();
         bytes32 nullifier = _limbsToBytes32(pi, 26);
         if (lateReceiveNullifierUsed[channelId][nullifier]) revert InvalidLateDeposit();
@@ -561,15 +684,11 @@ contract CloseFundingMaterializer {
         }
         uint64 amount = uint64((pi[46] << 32) | pi[47]);
         if (depositor == address(0) || amount == 0) revert InvalidLateDeposit();
-        bytes32 next = _limbsToBytes32(pi, 9);
-        if (next == previous) revert InvalidLateDeposit();
         lateReceiveNullifierUsed[channelId][nullifier] = true;
-        lateBalanceStateCommitment[channelId] = next;
-        lateBalanceAnchorBlock[channelId] = uint64(pi[25]);
         // The deposit raised only the Rollup escrow; this debits exactly that and credits the
-        // depositor's own pull-payment balance. A failure here rolls back the cursor and nullifier.
+        // depositor's own pull-payment balance. A failure here rolls back the nullifier.
         rollup.creditChannelExit(depositor, tokenIndex, amount);
-        emit LateDepositClaimed(channelId, nullifier, depositor, tokenIndex, amount, next, uint64(pi[25]));
+        emit LateDepositClaimed(channelId, nullifier, depositor, tokenIndex, amount);
     }
 
     /// @dev The pinned adapter verifies the compact proof against its immutable configuration and

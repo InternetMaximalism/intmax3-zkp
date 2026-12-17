@@ -466,6 +466,28 @@ fn inter_channel_transfer_real_deposit_backed() {
     // builds it with the canonical helper — a synthetic constant is not a legal descriptor.
     let inter_tx_hash = inter_channel_tx_hash(a_id, b_id, 0, tx_tree_root, tx_leaf);
 
+    // The settled-tx-chain entries of this transfer (Immunefi #105989 / #106841): the gates
+    // derive them from the CANONICAL base transfer of the descriptor (UID recipient of the
+    // destination channel, zero salt, base nonce 1 — see the `InterChannelTx` below), as the
+    // source's IMTS entry and the destination's IMTR entry. Never the bare tx leaf.
+    let canonical_transfer = intmax3_zkp::common::transfer::Transfer {
+        recipient:
+            intmax3_zkp::circuits::balance::common::recipient::calculate_recipient_from_user_id(
+                b_id,
+                intmax3_zkp::common::salt::Salt::default(),
+            ),
+        token_index: 0,
+        amount: u256(AMT),
+        aux_data: tx_leaf,
+    };
+    let send_entry = intmax3_zkp::common::balance_state::settled_send_entry_for_transfers(
+        std::slice::from_ref(&canonical_transfer),
+        1,
+    );
+    let receive_entry = intmax3_zkp::common::balance_state::settled_receive_entry(
+        &intmax3_zkp::common::transfer::SettledTransfer::new(canonical_transfer, a_id, 0, 1),
+    );
+
     // Source channel A state after the send (alice debited; settled_tx_chain absorbs the leaf).
     let mut a_send = ChannelState {
         epoch: a_genesis.epoch + 1,
@@ -484,7 +506,7 @@ fn inter_channel_transfer_real_deposit_backed() {
             ]),
             settled_tx_chain: settled_tx_chain_push(
                 a_genesis.balance_state.settled_tx_chain,
-                tx_leaf,
+                send_entry,
             ),
             state_version: 1,
             ..a_genesis.balance_state.clone()
@@ -598,7 +620,7 @@ fn inter_channel_transfer_real_deposit_backed() {
         balance_state: BalanceState {
             settled_tx_chain: settled_tx_chain_push(
                 b_genesis.balance_state.settled_tx_chain,
-                tx_leaf,
+                receive_entry,
             ),
             state_version: 1,
             settled_tx_accumulator_root: pending_root,

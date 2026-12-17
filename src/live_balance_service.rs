@@ -54,10 +54,10 @@ use crate::{
     },
     close_funding::{
         CloseFundingPlan, CloseFundingProposal, build_close_funding_proposal,
-        verify_close_funding_proposal,
+        close_funding_chain_entry, verify_close_funding_proposal,
     },
     common::{
-        balance_state::settled_tx_chain_push,
+        balance_state::{settled_send_entry_for_transfers, settled_tx_chain_push},
         channel::{ChannelRecord, ChannelState, token_funds_digest},
         channel_id::ChannelId,
         private_state::FullPrivateState,
@@ -98,12 +98,15 @@ const SNAPSHOT_MAGIC: &[u8; 16] = b"IMLIVEBALANCE001";
 // signer-independent exact-vector backing proof required to exit from the last N-of-N head H.
 // v5: `retained_pre_receive` durably keeps the pre-deposit Balance generation (proof, private
 // state, deposit salt and the exact L1 request) that `receive_deposit_unbound` overwrites. When a
-// channel closes on a head that never imported that deposit, the materializer's late cursor is the
-// pre-deposit commitment and the late-deposit lane must start from exactly that generation.
+// channel closes on a head that never imported that deposit, the closed head's Balance generation
+// is the pre-deposit one and every late claim must start from exactly that generation.
 // v6: `retained_prior` keeps the generation each send (debit, burn) and each inter-channel receive
-// replaces, because a close may fall back across such a transition whose block never reached L1;
-// `late_continuations` keeps the next cursor of every post-close receipt L1 finalized, so the next
-// late claim (deposit or incoming) starts where the materializer's cursor moved.
+// replaces, because a close may fall back across such a transition whose block never reached L1.
+// v6 also added `late_continuations` (the state after each finalized post-close receipt). That
+// field is RETIRED (Immunefi #104912, #104915): L1 has no late cursor any more, a late claim
+// always starts from a Balance generation of the closed head, and a continuation is never a
+// valid start. The field stays in the layout so v6 files still decode; it is never read as a
+// start and never written.
 pub const LIVE_BALANCE_SNAPSHOT_VERSION: u32 = 6;
 /// Version stamped on the base-head artifact the live service exports (`LiveBaseHeadArtifact`,
 /// archived inside every exit-kit envelope and checked by `public_close_prover`). It is the wire
@@ -117,8 +120,6 @@ const LAST_KITLESS_SNAPSHOT_VERSION: u32 = 3;
 const MAX_RETAINED_PRE_RECEIVE_GENERATIONS: usize = 64;
 /// Bound on generations retained from sends and inter-channel receives (`retained_prior`).
 const MAX_RETAINED_PRIOR_GENERATIONS: usize = 64;
-/// Bound on confirmed post-close continuations; only the newest one is the materializer's cursor.
-const MAX_LATE_CONTINUATIONS: usize = 8;
 pub const SIGNED_HEAD_EXIT_KIT_SCHEMA_VERSION: u32 = 1;
 const MAX_SIGNED_HEAD_EXIT_KIT_PROOF_BYTES: usize = 16 * 1024 * 1024;
 const SNAPSHOT_HEADER_BYTES: usize = 16 + 4 + 8 + 32;
@@ -409,10 +410,11 @@ struct AppliedTransition {
 struct StoredInterChannelSendMaterial {
     balance_proof: Vec<u8>,
     spend_proof: Vec<u8>,
-    /// The leaf this send pushed onto the settled chain: the canonical base Transfer's
-    /// `aux_data` — the tx leaf for a normal inter-channel send, the burn descriptor for a burn
-    /// (`send_tx_circuit.rs:178-183` pushes exactly `transfer.aux_data`, and the wallet builder
-    /// pushes the same value onto the channel head, wallet_core.rs:2567). Stored so every
+    /// The entry this send pushed onto the settled chain: the kind-tagged `IMTS` entry of the
+    /// settled base tx (`settled_send_entry`: tx hash, token and amount of transfer 0 —
+    /// Immunefi #105989/#106841; before that fix this was the bare `aux_data` of transfer 0).
+    /// `SendTxCircuit` pushes exactly this value, and the wallet builder / close-funding
+    /// builder push the same value onto the channel head. Stored so every
     /// validation site can bind the PRE-send balance proof to the POST-send signed head with
     /// `settled_tx_chain_push(pre.settled_tx_chain, settled_leaf) == signed_head...chain` —
     /// the pre-send-correct form of the retired post-send chain comparison, and strictly
@@ -462,10 +464,12 @@ struct LiveBalanceSnapshot {
     retained_pre_receive: Vec<RetainedPreReceiveGeneration>,
     /// Generations replaced by a send (debit, burn) or an inter-channel receive, oldest first,
     /// bounded by `MAX_RETAINED_PRIOR_GENERATIONS`. A close that falls back across such a
-    /// transition (its block never reached L1) leaves the materializer's cursor at one of them.
+    /// transition (its block never reached L1) closes on one of them.
     retained_prior: Vec<RetainedPriorGeneration>,
-    /// The next cursor of each post-close receipt whose claim L1 finalized, oldest first, bounded
-    /// by `MAX_LATE_CONTINUATIONS`. The next late claim starts at the newest one.
+    /// RETIRED (Immunefi #104912, #104915), kept only so the v6 layout still decodes. It held the
+    /// Balance state after each finalized post-close receipt, which the old L1 late cursor made
+    /// the start of the next claim. There is no cursor: such a state is not an attested backing
+    /// of the closed head and L1 refuses it as a start. Nothing reads or writes this field.
     late_continuations: Vec<crate::late_incoming::LateIncomingCheckpoint>,
 }
 
@@ -479,7 +483,7 @@ struct RetainedPriorGeneration {
 }
 
 /// The exact Balance generation that an L1 deposit import replaced, plus everything needed to
-/// re-prove that import as a post-close late deposit from the materializer's cursor.
+/// re-prove that import as a post-close late deposit when the channel closed on this generation.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RetainedPreReceiveGeneration {
@@ -490,6 +494,15 @@ struct RetainedPreReceiveGeneration {
     request: ProductionDepositRequest,
 }
 
+/// A borrowed view of one stored Balance generation (`LiveBalanceService::stored_generations`).
+struct StoredGeneration<'a> {
+    source: LateClaimStartSource,
+    balance_generation: u64,
+    balance_proof: &'a [u8],
+    full_private_state: &'a FullPrivateState,
+    retained_deposit: Option<&'a RetainedPreReceiveGeneration>,
+}
+
 /// The stranded deposit a retained pre-receive generation was about to import.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -498,15 +511,58 @@ pub struct RetainedDepositImport {
     pub deposit_salt: Salt,
 }
 
-/// A late cursor selected by `late_deposit_checkpoint`.
+/// Which stored Balance generation a late-claim start is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LateClaimStartSource {
+    /// The current disk generation: the channel closed on the newest state this service holds.
+    Current,
+    /// A generation a local deposit import replaced (the import never reached a signed state).
+    RetainedPreReceive,
+    /// A generation a send or an inter-channel receive replaced (the close fell back across it).
+    RetainedPrior,
+}
+
+/// One Balance generation of the CLOSED HEAD held by this service: a candidate start of every
+/// late claim of that close. Public data only (the commitment is what a CloseAssetBacking proof
+/// exposes on L1); the caller asks `CloseFundingMaterializer.isLateClaimStart(channel,
+/// commitment)` and, when no candidate is admitted yet, attests this service's own backing
+/// (`LiveBalanceService::late_claim_start_backing`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LateClaimStartCandidate {
+    pub commitment: Bytes32,
+    pub balance_generation: u64,
+    pub source: LateClaimStartSource,
+    /// True when this generation is the pre-receive generation of a deposit this service
+    /// imported after the closed head (`LateClaimStart::retained_deposit` names it).
+    pub names_retained_deposit: bool,
+}
+
+/// A late-claim start selected by `late_deposit_checkpoint`: the private opening of one Balance
+/// generation of the closed head. It is shared, read-only, by every late claim of the close.
 #[derive(Clone, Debug)]
-pub struct LateDepositCheckpoint {
+pub struct LateClaimStart {
     pub checkpoint: crate::late_incoming::LateIncomingCheckpoint,
-    /// Present when the cursor is a retained pre-receive generation: the deposit that was imported
-    /// locally after the close head but never reached a signed state. `None` when the cursor is
-    /// the current disk generation (the deposit was never received), a confirmed continuation or
-    /// a generation a send or an inter-channel receive replaced.
+    pub source: LateClaimStartSource,
+    /// Present when the start is a retained pre-receive generation: the deposit that was imported
+    /// locally after the close head but never reached a signed state. `None` when the start is
+    /// the current disk generation (the deposit was never received) or a generation a send or an
+    /// inter-channel receive replaced.
     pub retained_deposit: Option<RetainedDepositImport>,
+}
+
+/// Calldata for `CloseFundingMaterializer.attestSignedHeadBacking(manager, compactProof)` that
+/// makes `commitment` a late-claim start, built by `LiveBalanceService::late_claim_start_backing`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LateClaimStartBacking {
+    /// `backing_public_inputs.balance_state_commitment`: the start this proof attests.
+    pub commitment: Bytes32,
+    pub source: LateClaimStartSource,
+    pub backing_public_inputs: CloseAssetBackingPublicInputs,
+    /// Exact compact proof bytes for `attestSignedHeadBacking(manager, compactProof)`.
+    pub compact_proof: Vec<u8>,
 }
 
 /// Exact v5 payload layout, retained only for a one-way migration to v6 (field add only).
@@ -699,6 +755,15 @@ struct LiveCircuits {
     /// Built on first use: only a post-close late-deposit refund needs it.
     late_deposit:
         OnceLock<crate::circuits::channel::late_deposit_circuit::LateDepositCircuit<F, C, D>>,
+    /// Built on first use: only a post-close late-incoming claim needs it.
+    late_incoming: OnceLock<LateIncomingCircuits>,
+}
+
+/// The late-incoming circuit with the verifier data of the two proofs a wallet hands it (the
+/// recipient binding and, for a payee without a slot in the closed head, the signed head).
+struct LateIncomingCircuits {
+    circuit: crate::circuits::channel::late_incoming_circuit::LateIncomingCircuit<F, C, D>,
+    binding_vd: plonky2::plonk::circuit_data::VerifierCircuitData<F, C, D>,
 }
 
 impl LiveCircuits {
@@ -709,6 +774,7 @@ impl LiveCircuits {
             balance,
             close_asset_backing: OnceLock::new(),
             late_deposit: OnceLock::new(),
+            late_incoming: OnceLock::new(),
         }
     }
 
@@ -725,6 +791,33 @@ impl LiveCircuits {
                 &self.balance.balance_vd(),
             )
         })
+    }
+
+    /// The ONE late-incoming circuit of this build: over this build's Balance and spend keys,
+    /// the late recipient-binding key and the production `SignedHeadCircuit` key (Immunefi
+    /// #105082), i.e. the circuit `export_late_incoming_config` exports and L1 pins. The two
+    /// inner circuits are built only for their verifier data.
+    fn late_incoming(&self) -> anyhow::Result<&LateIncomingCircuits> {
+        // The constructor asserts this; a build without the feature must refuse, not panic.
+        anyhow::ensure!(
+            cfg!(feature = "authenticated-tail-receive"),
+            "late-incoming claims need a build with authenticated-tail-receive (all deployed \
+             Balance / backing / late verifier keys come from that build)"
+        );
+        Ok(self.late_incoming.get_or_init(|| {
+            let binding_vd = crate::wallet_core::PostCloseClaimProver::new_late_binding().vd();
+            let signed_head_vd = crate::wallet_core::SignedHeadProver::new().vd();
+            LateIncomingCircuits {
+                circuit:
+                    crate::circuits::channel::late_incoming_circuit::LateIncomingCircuit::new_with_signed_head(
+                        &self.balance.balance_vd(),
+                        &self.spend.data.verifier_data(),
+                        &binding_vd,
+                        &signed_head_vd,
+                    ),
+                binding_vd,
+            }
+        }))
     }
 }
 
@@ -745,158 +838,317 @@ impl LiveBalanceService {
         self.circuits.late_deposit()
     }
 
-    /// Export the private cursor for a post-close receipt, bound to the materializer's confirmed
-    /// Balance commitment (see `late_cursor`). The ordinary live signed-head snapshot remains
-    /// unchanged.
+    /// The process-wide late-incoming circuit over this build's verifier keys (built on first
+    /// use; see `LiveCircuits::late_incoming`).
+    pub fn late_incoming_circuit(
+        &self,
+    ) -> anyhow::Result<
+        &crate::circuits::channel::late_incoming_circuit::LateIncomingCircuit<F, C, D>,
+    > {
+        Ok(&self.circuits.late_incoming()?.circuit)
+    }
+
+    /// Export the private late-claim start for a post-close receipt (see `late_claim_start`).
+    /// The ordinary live signed-head snapshot remains unchanged.
     pub fn late_incoming_checkpoint(
         &self,
         circuit: &crate::circuits::channel::late_incoming_circuit::LateIncomingCircuit<F, C, D>,
         close_intent_digest: Bytes32,
         final_balance_state_h1: Bytes32,
-        confirmed_commitment: Bytes32,
+        finalized_settled_tx_chain: Bytes32,
+        start_commitment: Bytes32,
     ) -> anyhow::Result<crate::late_incoming::LateIncomingCheckpoint> {
-        let cursor = self.late_cursor(
+        let start = self.late_claim_start(
             |proof| circuit.balance_commitment(proof),
             close_intent_digest,
             final_balance_state_h1,
-            confirmed_commitment,
+            finalized_settled_tx_chain,
+            start_commitment,
         )?;
-        Ok(cursor.checkpoint)
+        Ok(start.checkpoint)
     }
 
-    /// The private late cursor whose Balance commitment equals the materializer's confirmed one.
-    /// It is the current generation, the newest confirmed post-close continuation (a late claim
-    /// moved the cursor), or a generation an earlier transition replaced because the close fell
-    /// back across it: a deposit import (`retained_pre_receive`, which also names the deposit it
-    /// was about to import), a send or an inter-channel receive (`retained_prior`).
-    fn late_cursor(
+    /// Every Balance generation this service stores, the current one first, then the retained
+    /// ones newest first. A post-close continuation is never among them (Immunefi #104912,
+    /// #104915): the state after a late claim is not an attested backing of the closed head.
+    fn stored_generations(&self) -> impl Iterator<Item = StoredGeneration<'_>> + '_ {
+        std::iter::once(StoredGeneration {
+            source: LateClaimStartSource::Current,
+            balance_generation: self.disk.balance_generation,
+            balance_proof: &self.disk.balance_proof,
+            full_private_state: &self.disk.full_private_state,
+            retained_deposit: None,
+        })
+        .chain(
+            self.disk
+                .retained_pre_receive
+                .iter()
+                .rev()
+                .map(|retained| StoredGeneration {
+                    source: LateClaimStartSource::RetainedPreReceive,
+                    balance_generation: retained.balance_generation,
+                    balance_proof: &retained.balance_proof,
+                    full_private_state: &retained.full_private_state,
+                    retained_deposit: Some(retained),
+                }),
+        )
+        .chain(
+            self.disk
+                .retained_prior
+                .iter()
+                .rev()
+                .map(|prior| StoredGeneration {
+                    source: LateClaimStartSource::RetainedPrior,
+                    balance_generation: prior.balance_generation,
+                    balance_proof: &prior.balance_proof,
+                    full_private_state: &prior.full_private_state,
+                    retained_deposit: None,
+                }),
+        )
+    }
+
+    /// Decode one stored generation's Balance proof when it is a generation of the closed head,
+    /// i.e. its settled-tx chain is the chain the Manager finalized. Every Balance step that
+    /// changes the private state pushes one chain entry, so this singles out the generation(s)
+    /// that consumed exactly the receipts the closed head accounted for.
+    fn closed_head_balance_proof(
+        &self,
+        generation: &StoredGeneration<'_>,
+        finalized_settled_tx_chain: Bytes32,
+    ) -> anyhow::Result<
+        Option<(
+            ProofWithPublicInputs<F, C, D>,
+            crate::circuits::balance::balance_pis::BalancePublicInputs,
+        )>,
+    > {
+        let balance_vd = self.circuits.balance.balance_vd();
+        let proof = ProofWithPublicInputs::from_bytes(
+            generation.balance_proof.to_vec(),
+            &balance_vd.common,
+        )?;
+        let pis = BalanceFullPublicInputs::<F, C, D>::from_u64_slice(
+            &proof.public_inputs.to_u64_vec(),
+            &balance_vd.common.config,
+        )?
+        .pis;
+        Ok((pis.channel_id == self.disk.channel_id
+            && pis.settled_tx_chain == finalized_settled_tx_chain)
+            .then_some((proof, pis)))
+    }
+
+    /// The candidate starts of every late claim of one close: the Balance commitment of each
+    /// generation this service holds whose settled-tx chain is `finalized_settled_tx_chain`
+    /// (`ChannelSettlementManager.finalizedSettledTxChain()` at a finalized L1 block). Read-only
+    /// and public: the caller asks L1 `isLateClaimStart(channel, commitment)` for each, uses one
+    /// that is admitted, and otherwise attests `late_claim_start_backing` first.
+    ///
+    /// SECURITY (Immunefi #104912, #104915): there is no "current late state". The answer depends
+    /// only on the closed head, never on which late claims were prepared, submitted or finalized,
+    /// so any number of claims start from the same generation in any order or concurrently.
+    pub fn late_claim_start_candidates(
+        &self,
+        finalized_settled_tx_chain: Bytes32,
+    ) -> anyhow::Result<Vec<LateClaimStartCandidate>> {
+        let balance_vd = self.circuits.balance.balance_vd();
+        let mut candidates = Vec::new();
+        for generation in self.stored_generations() {
+            let Some((proof, _)) =
+                self.closed_head_balance_proof(&generation, finalized_settled_tx_chain)?
+            else {
+                continue;
+            };
+            candidates.push(LateClaimStartCandidate {
+                commitment: crate::late_incoming::balance_commitment_with_vd(&balance_vd, &proof)?,
+                balance_generation: generation.balance_generation,
+                source: generation.source,
+                names_retained_deposit: generation.retained_deposit.is_some(),
+            });
+        }
+        Ok(candidates)
+    }
+
+    /// The private late-claim start whose Balance commitment is `start_commitment`: a generation
+    /// of the closed head (its settled-tx chain is `finalized_settled_tx_chain`) that L1 admits
+    /// (`isLateClaimStart(channel, start_commitment)` at a finalized block, checked by the
+    /// caller). It is the current generation, or a generation an earlier transition replaced
+    /// because the close fell back across it: a deposit import (`retained_pre_receive`, which
+    /// also names the deposit it was about to import), a send or an inter-channel receive
+    /// (`retained_prior`). It is never the state after an earlier late claim, and selecting it
+    /// changes nothing: every late claim of the close reads the same start.
+    fn late_claim_start(
         &self,
         commitment_of: impl Fn(&ProofWithPublicInputs<F, C, D>) -> anyhow::Result<Bytes32>,
         close_intent_digest: Bytes32,
         final_balance_state_h1: Bytes32,
-        confirmed_commitment: Bytes32,
-    ) -> anyhow::Result<LateDepositCheckpoint> {
+        finalized_settled_tx_chain: Bytes32,
+        start_commitment: Bytes32,
+    ) -> anyhow::Result<LateClaimStart> {
         let balance_vd = self.circuits.balance.balance_vd();
-        let at = |proof_bytes: &[u8],
-                  private_state: &FullPrivateState|
-         -> anyhow::Result<Option<crate::late_incoming::LateIncomingCheckpoint>> {
-            let proof =
-                ProofWithPublicInputs::from_bytes(proof_bytes.to_vec(), &balance_vd.common)?;
-            if commitment_of(&proof)? != confirmed_commitment {
-                return Ok(None);
-            }
-            Ok(Some(
-                crate::late_incoming::LateIncomingCheckpoint::with_balance_vd(
-                    &balance_vd,
-                    &proof,
-                    private_state.clone(),
-                    close_intent_digest,
-                    final_balance_state_h1,
-                    confirmed_commitment,
-                )?,
-            ))
-        };
-        if let Some(checkpoint) = at(&self.disk.balance_proof, &self.disk.full_private_state)? {
-            return Ok(LateDepositCheckpoint {
-                checkpoint,
-                retained_deposit: None,
-            });
-        }
-        for next in self.disk.late_continuations.iter().rev() {
-            if next.commitment() != confirmed_commitment {
+        let mut closed_head_generations = 0usize;
+        for generation in self.stored_generations() {
+            let Some((proof, _)) =
+                self.closed_head_balance_proof(&generation, finalized_settled_tx_chain)?
+            else {
+                continue;
+            };
+            closed_head_generations += 1;
+            if commitment_of(&proof)? != start_commitment {
                 continue;
             }
-            anyhow::ensure!(
-                next.close_intent_digest() == close_intent_digest
-                    && next.final_balance_state_h1() == final_balance_state_h1,
-                "the confirmed continuation {confirmed_commitment} belongs to another close"
-            );
-            return Ok(LateDepositCheckpoint {
-                checkpoint: next.clone(),
-                retained_deposit: None,
-            });
-        }
-        for retained in self.disk.retained_pre_receive.iter().rev() {
-            if let Some(checkpoint) = at(&retained.balance_proof, &retained.full_private_state)? {
-                return Ok(LateDepositCheckpoint {
-                    checkpoint,
-                    retained_deposit: Some(RetainedDepositImport {
+            return Ok(LateClaimStart {
+                checkpoint: crate::late_incoming::LateIncomingCheckpoint::with_balance_vd(
+                    &balance_vd,
+                    &proof,
+                    generation.full_private_state.clone(),
+                    close_intent_digest,
+                    final_balance_state_h1,
+                    start_commitment,
+                )?,
+                source: generation.source,
+                retained_deposit: generation.retained_deposit.map(|retained| {
+                    RetainedDepositImport {
                         request: retained.request.clone(),
                         deposit_salt: retained.deposit_salt,
-                    }),
-                });
-            }
-        }
-        for prior in self.disk.retained_prior.iter().rev() {
-            if let Some(checkpoint) = at(&prior.balance_proof, &prior.full_private_state)? {
-                return Ok(LateDepositCheckpoint {
-                    checkpoint,
-                    retained_deposit: None,
-                });
-            }
+                    }
+                }),
+            });
         }
         anyhow::bail!(
-            "confirmed late cursor {confirmed_commitment} matches neither the current balance generation {} \
-             nor any of the {} confirmed continuations, {} retained pre-receive and {} retained prior generations",
+            "late-claim start {start_commitment} is none of the {closed_head_generations} Balance \
+             generation(s) of the closed head (settled-tx chain {finalized_settled_tx_chain}) this \
+             service holds (current generation {}, {} retained pre-receive, {} retained prior); \
+             the state after an earlier late claim is never a start",
             self.disk.balance_generation,
-            self.disk.late_continuations.len(),
             self.disk.retained_pre_receive.len(),
             self.disk.retained_prior.len()
         )
     }
 
-    /// Adopt a post-close receipt's next cursor once its claim is finalized on L1 and the
-    /// materializer's confirmed commitment equals it (`Prepared*::confirmed_checkpoint` checks
-    /// that). The next late claim, deposit or incoming, starts there. Idempotent.
-    pub fn adopt_late_continuation(
-        &mut self,
-        next: crate::late_incoming::LateIncomingCheckpoint,
-    ) -> Result<(), LiveBalanceServiceError> {
-        self.ensure_healthy()?;
-        if next.channel_id() != self.disk.channel_id {
-            return Err(LiveBalanceServiceError::InvalidRequest(
-                "late continuation belongs to another channel".into(),
-            ));
-        }
+    /// Build the proof that makes one of this service's closed-head generations a late-claim
+    /// start: a CloseAssetBacking proof of that generation for the finalized composition, wrapped
+    /// to the exact `attestSignedHeadBacking(manager, compactProof)` calldata bytes. Needed only
+    /// when `isLateClaimStart` is false for every `late_claim_start_candidates` entry, i.e. the
+    /// close was materialized with someone else's backing of the same composition and this
+    /// holder's own was never attested (Immunefi #104915: exactly the case that used to freeze
+    /// every late claim). Attesting is permissionless and idempotent.
+    ///
+    /// `finalized_settled_tx_chain` / `finalized_token_funds_digest` are the Manager's
+    /// `finalizedSettledTxChain()` / `finalizedTokenFundsDigest()`. `closed_head` is the channel
+    /// state the close finalized; `None` uses this service's signed head, which is that state
+    /// unless the close fell back to an older head. Only its public token registry and fund
+    /// vector enter the proof, and both are bound: the circuit ties them to the private Balance
+    /// state and L1 ties their digest to the finalized composition, so no signature check is
+    /// needed here. The archived exit kit is reused when it is exactly this statement.
+    ///
+    /// L1 additionally requires the proof's anchor (the public state the generation's Balance
+    /// proof ends at) to be a finalized rollup root; a generation anchored at a state that never
+    /// finalized cannot be attested as is.
+    pub fn late_claim_start_backing(
+        &self,
+        producer: &BlockProducerService,
+        finalized_settled_tx_chain: Bytes32,
+        finalized_token_funds_digest: Bytes32,
+        start_commitment: Option<Bytes32>,
+        closed_head: Option<&ChannelState>,
+    ) -> anyhow::Result<LateClaimStartBacking> {
+        let head = match closed_head {
+            Some(head) => head,
+            None => self.disk.signed_head.as_ref().ok_or_else(|| {
+                anyhow::anyhow!("this service holds no signed head; pass the closed head")
+            })?,
+        };
+        anyhow::ensure!(
+            head.channel_id == self.disk.channel_id,
+            "closed head belongs to another channel"
+        );
+        anyhow::ensure!(
+            head.balance_state.settled_tx_chain == finalized_settled_tx_chain
+                && token_funds_digest(
+                    &head.balance_state.token_registry,
+                    head.balance_state.token_count,
+                    &head.channel_fund.amounts,
+                ) == finalized_token_funds_digest,
+            "channel state v{} is not the finalized close composition (settled-tx chain \
+             {finalized_settled_tx_chain}, token-funds digest {finalized_token_funds_digest}): \
+             the close fell back to an older head, pass that head's channel state",
+            head.balance_state.state_version
+        );
         let balance_vd = self.circuits.balance.balance_vd();
-        let proof = ProofWithPublicInputs::from_bytes(
-            next.balance_proof_bytes().to_vec(),
-            &balance_vd.common,
-        )
-        .map_err(|e| {
-            LiveBalanceServiceError::InvalidRequest(format!("late continuation proof: {e}"))
-        })?;
-        // Re-derive the cursor from its own proof: the commitment and the private state must open.
-        crate::late_incoming::LateIncomingCheckpoint::with_balance_vd(
-            &balance_vd,
-            &proof,
-            next.private_state().clone(),
-            next.close_intent_digest(),
-            next.final_balance_state_h1(),
-            next.commitment(),
-        )
-        .map_err(|e| {
-            LiveBalanceServiceError::InvalidRequest(format!("late continuation: {e:#}"))
-        })?;
-        if self
-            .disk
-            .late_continuations
-            .iter()
-            .any(|kept| kept.commitment() == next.commitment())
-        {
-            return Ok(());
+        let mut selected = None;
+        for generation in self.stored_generations() {
+            let Some((proof, pis)) =
+                self.closed_head_balance_proof(&generation, finalized_settled_tx_chain)?
+            else {
+                continue;
+            };
+            let commitment = crate::late_incoming::balance_commitment_with_vd(&balance_vd, &proof)?;
+            if start_commitment.is_none_or(|wanted| wanted == commitment) {
+                selected = Some((generation, proof, pis, commitment));
+                break;
+            }
         }
-        let mut candidate = self.disk.clone();
-        candidate.late_continuations.push(next);
-        if candidate.late_continuations.len() > MAX_LATE_CONTINUATIONS {
-            let excess = candidate.late_continuations.len() - MAX_LATE_CONTINUATIONS;
-            candidate.late_continuations.drain(..excess);
-        }
-        self.commit(candidate)
+        let (generation, balance_proof, balance_pis, commitment) = selected.ok_or_else(|| {
+            anyhow::anyhow!(
+                "this service holds no Balance generation of the closed head (settled-tx chain \
+                 {finalized_settled_tx_chain}){}",
+                start_commitment
+                    .map(|wanted| format!(" with commitment {wanted}"))
+                    .unwrap_or_default()
+            )
+        })?;
+        let circuit = self.close_asset_backing_circuit();
+        let composes = |inputs: &CloseAssetBackingPublicInputs| {
+            inputs.channel_id == self.disk.channel_id
+                && inputs.settled_tx_chain == finalized_settled_tx_chain
+                && inputs.token_funds_digest == finalized_token_funds_digest
+                && inputs.balance_state_commitment == commitment
+        };
+        let backing_proof = match &self.disk.signed_head_exit_kit {
+            Some(kit)
+                if kit.schema_version == SIGNED_HEAD_EXIT_KIT_SCHEMA_VERSION
+                    && composes(&kit.backing_public_inputs) =>
+            {
+                ProofWithPublicInputs::from_bytes(kit.backing_proof.clone(), &circuit.data.common)?
+            }
+            _ => {
+                let extended_public_state =
+                    producer.extended_public_state_matching(&balance_pis.public_state)?;
+                let witness = CloseAssetBackingWitness::from_full_private_state_and_channel_state(
+                    generation.full_private_state,
+                    head,
+                    balance_proof,
+                    extended_public_state,
+                    &balance_vd,
+                )
+                .map_err(|error| anyhow::anyhow!("closed-head backing witness: {error}"))?;
+                circuit
+                    .prove(&witness)
+                    .map_err(|error| anyhow::anyhow!("prove closed-head backing: {error}"))?
+            }
+        };
+        circuit
+            .data
+            .verify(backing_proof.clone())
+            .map_err(|error| anyhow::anyhow!("self-verify closed-head backing: {error:?}"))?;
+        let backing_public_inputs =
+            CloseAssetBackingPublicInputs::from_pis(&backing_proof.public_inputs)
+                .map_err(|error| anyhow::anyhow!("decode closed-head backing: {error}"))?;
+        anyhow::ensure!(
+            composes(&backing_public_inputs),
+            "self-verified backing does not attest the selected closed-head generation"
+        );
+        let exported =
+            crate::public_close_prover::wrap_and_export_circuit_mle(&circuit.data, &backing_proof)?;
+        Ok(LateClaimStartBacking {
+            commitment,
+            source: generation.source,
+            backing_public_inputs,
+            compact_proof: exported.compact_proof,
+        })
     }
 
     /// The salt of a deposit this service received (its pre-receive generation is retained), so a
-    /// late claim for it can start from any cursor, not only from its own pre-receive generation.
+    /// late claim for it needs no salt from the caller whichever generation the close ended on.
     pub fn retained_deposit_salt(&self, request: &ProductionDepositRequest) -> Option<Salt> {
         self.disk
             .retained_pre_receive
@@ -906,9 +1158,63 @@ impl LiveBalanceService {
             .map(|retained| retained.deposit_salt)
     }
 
+    /// Prepare a post-close C2C receipt from the wallet's recipient-binding artifact
+    /// (`wallet_core::LateRecipientBindingProver`), with the process-wide late-incoming circuit.
+    ///
+    /// SECURITY (Immunefi #105082): which head the claim uses is read from the binding proof
+    /// itself, never from a flag (`LateSignedHead::for_binding`): the closed head when the
+    /// binding opens `checkpoint.final_balance_state_h1()`, otherwise the signed head whose
+    /// proof the artifact carries, whose member set must be `registered_member_set`
+    /// (`rollup.channelMemberSetCommitment(channelId)`, read from L1 by the caller).
+    pub fn prepare_late_inter_channel_with_binding(
+        &self,
+        checkpoint: &crate::late_incoming::LateIncomingCheckpoint,
+        producer: &BlockProducerService,
+        descriptor: &InterChannelTransferDescriptor,
+        source: &LiveInterChannelSendArtifact,
+        binding: &crate::wallet_core::LateRecipientBindingArtifact,
+        registered_member_set: Option<Bytes32>,
+    ) -> anyhow::Result<crate::late_incoming::PreparedLateIncoming> {
+        let circuits = self.circuits.late_incoming()?;
+        anyhow::ensure!(
+            binding.channel_id == self.disk.channel_id
+                && binding.close_intent_digest == checkpoint.close_intent_digest()
+                && binding.incoming_tx_hash == descriptor.inter_channel_tx.tx_hash,
+            "recipient binding is for another channel, close or transfer (channel {}, close {}, \
+             tx {})",
+            binding.channel_id.as_u64(),
+            binding.close_intent_digest,
+            binding.incoming_tx_hash
+        );
+        let opened = binding
+            .open(&circuits.binding_vd, circuits.circuit.signed_head_vd())
+            .map_err(|error| anyhow::anyhow!("recipient binding: {error}"))?;
+        let signed_head = crate::late_incoming::LateSignedHead::for_binding(
+            binding,
+            &opened,
+            checkpoint.final_balance_state_h1(),
+            registered_member_set,
+        )?;
+        self.prepare_late_inter_channel(
+            checkpoint,
+            &circuits.circuit,
+            producer,
+            descriptor,
+            source,
+            &opened.recipient_binding,
+            signed_head,
+        )
+    }
+
     /// Prepare a post-close C2C receipt using the same source descriptor/artifact as normal
     /// receives. Persist the result in a private pending artifact before broadcasting. This
-    /// deliberately does not update or re-sign the final channel snapshot.
+    /// deliberately does not update or re-sign the final channel snapshot, and it takes `&self`:
+    /// no late claim changes the state another late claim starts from.
+    ///
+    /// `signed_head` is `None` when `recipient_binding` opens the closed head, and the proof of
+    /// the N-of-N signed head it opens otherwise (Immunefi #105082; see
+    /// `LateIncomingCheckpoint::prepare_from_witness`).
+    #[allow(clippy::too_many_arguments)]
     pub fn prepare_late_inter_channel(
         &self,
         checkpoint: &crate::late_incoming::LateIncomingCheckpoint,
@@ -917,6 +1223,7 @@ impl LiveBalanceService {
         descriptor: &InterChannelTransferDescriptor,
         source: &LiveInterChannelSendArtifact,
         recipient_binding: &ProofWithPublicInputs<F, C, D>,
+        signed_head: Option<crate::late_incoming::LateSignedHead<'_>>,
     ) -> anyhow::Result<crate::late_incoming::PreparedLateIncoming> {
         let transfer =
             canonical_inter_channel_base_transfer(&descriptor.inter_channel_tx, descriptor.amount)?;
@@ -985,25 +1292,29 @@ impl LiveBalanceService {
             blocks,
             &incoming,
             recipient_binding,
+            signed_head,
             &extended,
         )
     }
 
-    /// Select the private late cursor for a post-close deposit claim, bound to the materializer's
-    /// confirmed Balance commitment (see `late_cursor`). `retained_deposit` names the deposit when
-    /// the cursor is the pre-receive generation that this deposit's import replaced.
+    /// Select the private late-claim start for a post-close deposit claim (see
+    /// `late_claim_start`). `retained_deposit` names the deposit when the start is the
+    /// pre-receive generation that this deposit's import replaced. The same start serves every
+    /// other stranded deposit and every late incoming transfer of the close.
     pub fn late_deposit_checkpoint(
         &self,
         circuit: &crate::circuits::channel::late_deposit_circuit::LateDepositCircuit<F, C, D>,
         close_intent_digest: Bytes32,
         final_balance_state_h1: Bytes32,
-        confirmed_commitment: Bytes32,
-    ) -> anyhow::Result<LateDepositCheckpoint> {
-        self.late_cursor(
+        finalized_settled_tx_chain: Bytes32,
+        start_commitment: Bytes32,
+    ) -> anyhow::Result<LateClaimStart> {
+        self.late_claim_start(
             |proof| circuit.balance_commitment(proof),
             close_intent_digest,
             final_balance_state_h1,
-            confirmed_commitment,
+            finalized_settled_tx_chain,
+            start_commitment,
         )
     }
 
@@ -2234,7 +2545,10 @@ impl LiveBalanceService {
                 // snapshot here; `candidate.balance_proof` has already been advanced.
                 balance_proof: self.disk.balance_proof.clone(),
                 spend_proof: spend_proof.to_bytes(),
-                settled_leaf: transfer.aux_data,
+                settled_leaf: settled_send_entry_for_transfers(
+                    std::slice::from_ref(&transfer),
+                    descriptor.inter_channel_tx.base_nonce,
+                ),
                 channel_record: record.clone(),
                 signed_head: signed_state.clone(),
             }),
@@ -2389,7 +2703,7 @@ impl LiveBalanceService {
             send_material: Some(StoredInterChannelSendMaterial {
                 balance_proof: self.disk.balance_proof.clone(),
                 spend_proof: spend_proof.to_bytes(),
-                settled_leaf: plan.funding_aux_data,
+                settled_leaf: close_funding_chain_entry(plan),
                 channel_record: record,
                 signed_head: signed_state.clone(),
             }),
@@ -2489,14 +2803,19 @@ impl LiveBalanceService {
         // can connect to the spend), so its `settled_tx_chain` is the chain BEFORE this send. It
         // is bound to the post-send `signed_head` in the pre-send-correct form: advancing it by
         // THIS send's tx leaf must land exactly on the N-of-N-signed head's chain.
-        // The settled-chain leaf is the canonical base Transfer's aux_data (tx leaf for a
-        // normal send, burn descriptor for a burn) — the value send_tx_circuit actually pushed.
-        let source_settled_leaf =
-            canonical_inter_channel_base_transfer(&descriptor.inter_channel_tx, descriptor.amount)
-                .map_err(|e| {
-                    LiveBalanceServiceError::InvalidRequest(format!("source settled leaf: {e}"))
-                })?
-                .aux_data;
+        // The settled-chain entry is the `IMTS` entry of the canonical base send (tx hash over
+        // the one-transfer tree and the base nonce, token, amount) — the value send_tx_circuit
+        // actually pushed (Immunefi #105989/#106841).
+        let source_settled_leaf = settled_send_entry_for_transfers(
+            &[canonical_inter_channel_base_transfer(
+                &descriptor.inter_channel_tx,
+                descriptor.amount,
+            )
+            .map_err(|e| {
+                LiveBalanceServiceError::InvalidRequest(format!("source settled leaf: {e}"))
+            })?],
+            descriptor.inter_channel_tx.base_nonce,
+        );
         if source_pis.channel_id != descriptor.source_channel_id
             || source_pis.private_commitment != source.base_head.private_commitment
             || source_proof_size != source.base_head.proof_size
@@ -2683,7 +3002,8 @@ impl LiveBalanceService {
     /// descriptor. Nothing in the descriptor is trusted: the canonical base `Transfer` is
     /// recomputed from it and then BOUND to the journaled transition three ways before any
     /// proving —
-    ///   1. `transfer.aux_data == material.settled_leaf` (the leaf the settle actually pushed);
+    ///   1. the `IMTS` entry of the one-transfer tx at the descriptor's base nonce equals
+    ///      `material.settled_leaf` (the entry the settle actually pushed);
     ///   2. the reconstructed 1-transfer tree root equals the journaled spend proof's
     ///      `tx.transfer_tree_root` (the spend that debited the burn committed THIS transfer set);
     ///   3. the canonical `TxV2`/H2 match the producer-admitted block the settle was keyed on.
@@ -2734,9 +3054,13 @@ impl LiveBalanceService {
                         "canonical burn base transfer: {e}"
                     ))
                 })?;
-        if transfer.aux_data != material.settled_leaf {
+        if settled_send_entry_for_transfers(
+            std::slice::from_ref(&transfer),
+            descriptor.inter_channel_tx.base_nonce,
+        ) != material.settled_leaf
+        {
             return Err(LiveBalanceServiceError::InvalidRequest(
-                "descriptor does not describe the journaled transition: aux_data != settled leaf"
+                "descriptor does not describe the journaled transition: send entry != settled leaf"
                     .into(),
             ));
         }
@@ -4120,7 +4444,7 @@ fn verify_snapshot_semantics(
             )
         })?;
         if last.request_id != terminal.request_id
-            || send.settled_leaf != terminal.plan.funding_aux_data
+            || send.settled_leaf != close_funding_chain_entry(&terminal.plan)
             || send.signed_head.digest != head.digest
         {
             return Err(LiveBalanceServiceError::Snapshot(
@@ -4362,7 +4686,8 @@ fn read_snapshot(path: &Path) -> Result<(LiveBalanceSnapshot, u32), LiveBalanceS
 
 /// Archive `prior`'s Balance generation in `candidate` before a send or an inter-channel receive
 /// replaces it. A close that falls back across that transition (its block never reached L1)
-/// leaves the materializer's late cursor at this generation; see `late_cursor`.
+/// closes on this generation, which is then the start of every late claim; see
+/// `LiveBalanceService::late_claim_start`.
 fn retain_prior_generation(candidate: &mut LiveBalanceSnapshot, prior: &LiveBalanceSnapshot) {
     candidate.retained_prior.push(RetainedPriorGeneration {
         balance_generation: prior.balance_generation,
@@ -4782,8 +5107,11 @@ mod retained_pre_receive_tests {
     }
 
     /// v5 snapshots (deposit archive only) migrate to v6 with empty send/receive archives and no
-    /// continuation; v6 round-trips both new archives; the send/receive archive keeps the newest
-    /// `MAX_RETAINED_PRIOR_GENERATIONS` generations.
+    /// continuation; v6 round-trips the send/receive archive, which keeps the newest
+    /// `MAX_RETAINED_PRIOR_GENERATIONS` generations. A v6 file written before the late cursor was
+    /// removed (Immunefi #104912, #104915) may still carry `late_continuations`: the layout
+    /// decodes it, and nothing reads it (`stored_generations` is the only source of late-claim
+    /// starts and does not include it).
     #[cfg_attr(
         debug_assertions,
         ignore = "FullPrivateState indexed-tree sentinel requires --release"
@@ -4856,6 +5184,7 @@ mod retained_pre_receive_tests {
             1,
             "the deposit archive is bounded separately"
         );
+        // A continuation left by a pre-fix build: layout compatibility only.
         disk.late_continuations.push(checkpoint_json(11));
         let v6_path = dir.join("v6.bin");
         persist_snapshot(&v6_path, &disk).unwrap();

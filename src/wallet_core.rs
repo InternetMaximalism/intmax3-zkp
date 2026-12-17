@@ -38,7 +38,10 @@ use crate::{
         },
     },
     common::{
-        balance_state::{BalanceState, settled_tx_chain_push, tx_leaf_hash},
+        balance_state::{
+            BalanceState, SettledEntryKind, settled_send_entry_for_transfers,
+            settled_tx_chain_entry, settled_tx_chain_push, tx_leaf_hash,
+        },
         channel::{
             ChannelFund, ChannelProofEnvelope, ChannelRecord, ChannelState, ChannelStatus,
             ChannelTx, InterChannelTx, MemberSignature, MerkleInclusionProof, ProofBackend,
@@ -2701,7 +2704,8 @@ pub fn verify_small_block_state_binding(
 /// see `verify_decrypted_transfer_proof`): no encryption witness, no prior refresh.
 /// `new_nullifier_root` advances the shared native nullifier (detail2 §C-3: a send MUST change
 /// it). Produces the post-debit `a_send` (state_version+1, `channel_fund.amounts[resolved slot]`
-/// -= amount, settled_tx_chain pushes the tx leaf, `h2_tag = tx_tree_root`; delegate_count + the
+/// -= amount, settled_tx_chain pushes the base send's IMTS entry, `h2_tag = tx_tree_root`;
+/// delegate_count + the
 /// untouched positions' enc_balances/pending_adds preserved via the `..prev.balance_state.clone()`
 /// spread), the REAL E-2 (whose IMDU PVs bind `token_index`), the 1-tx `TxV2Tree` (root +
 /// inclusion proof computed INTERNALLY), and CALLS `InterChannelSendUpdateWitness::verify` to
@@ -2841,10 +2845,10 @@ fn build_inter_channel_send_with(
     // The inter-channel tx's small block carries the channel's own 1-tx TxV2 tree (detail2 §A-2).
     // Computed INTERNALLY (root = H2; inclusion proof) so the browser need not.
     let mut transfer_tree = TransferTree::init();
-    // SECURITY: every real inter-channel settle carries the exact tag both channel accounts fold.
-    // Normal sends carry `tx_leaf`; burns carry the channel- and nonce-bound IMD2 descriptor. A
-    // zero aux value would make the base send/receive circuits leave `settled_tx_chain` unchanged
-    // while the N-of-N channel head advances it, making the live IVC irreconcilable.
+    // SECURITY: every real inter-channel settle carries a canonical `aux_data`. Normal sends
+    // carry `tx_leaf`; burns carry the channel- and nonce-bound IMD2 descriptor. The base
+    // send/receive circuits bind it through the transfer leaf (the settled-tx-chain entries
+    // commit the tx hash / the transfer nullifier), and the post-close claim circuits open it.
     let burn_aux =
         if destination_channel_id.channel_id() == crate::constants::BURN_CHANNEL_ID as u32 {
             burn_descriptor(
@@ -2895,6 +2899,12 @@ fn build_inter_channel_send_with(
     let tx_nonce = base_nonce;
     let (tx_v2, tx_v2_tree) = inter_channel_tx_v2(record.channel_id, &base_transfer, tx_nonce);
     debug_assert_eq!(tx_v2.transfer_tree_root, transfer_tree.get_root());
+    // SECURITY (Immunefi #105989, #106841): the settled-tx-chain entry of this send is the
+    // kind-tagged `IMTS` entry of the base tx just built (its hash commits the one-transfer tree
+    // and the nonce), exactly what `SendTxCircuit` pushes when the block settles — not the bare
+    // `aux_data` word, which a received transfer could reproduce.
+    let send_chain_entry =
+        settled_send_entry_for_transfers(std::slice::from_ref(&base_transfer), tx_nonce);
     let tx_v2_root_h = tx_v2_tree.get_root();
     let tx_tree_root: Bytes32 = tx_v2_root_h.into(); // = H2
     let tx_v2_merkle_proof = tx_v2_tree.prove(src_id);
@@ -2951,10 +2961,12 @@ fn build_inter_channel_send_with(
         balance_state: BalanceState {
             enc_balances,
             pending_adds,
-            // Normal C2C pushes the tx leaf; a burn pushes its amount-committing descriptor. In
-            // both cases this is exactly the value stored in the base
-            // Transfer.aux_data.
-            settled_tx_chain: settled_tx_chain_push(prev.balance_state.settled_tx_chain, burn_aux),
+            // Normal C2C and burn alike push the `IMTS` entry of the base send; the tx leaf /
+            // IMD2 burn descriptor rides inside it as the base Transfer's aux_data.
+            settled_tx_chain: settled_tx_chain_push(
+                prev.balance_state.settled_tx_chain,
+                send_chain_entry,
+            ),
             // Stage 3: the accumulator advances by inserting `tx_hash` at the prev tree length.
             settled_tx_accumulator_root: next_accumulator_root,
             state_version: prev.balance_state.state_version + 1,
@@ -4090,9 +4102,6 @@ pub fn canonical_inter_channel_base_transfer(
             inter_channel_tx.receiver_deltas.len()
         ));
     }
-    let tx_leaf = inter_channel_tx
-        .tx_leaf_hash()
-        .map_err(|e| WalletError(format!("F-AUX-1: tx leaf: {e}")))?;
     let receiver_pk_g = inter_channel_tx.receiver_deltas[0].receiver_pk_g;
     let is_burn = inter_channel_tx.destination_channel_id.channel_id()
         == crate::constants::BURN_CHANNEL_ID as u32;
@@ -4106,32 +4115,13 @@ pub fn canonical_inter_channel_base_transfer(
             ))
         })?;
     }
-    let aux_data = if is_burn {
-        burn_descriptor(
-            inter_channel_tx.source_channel_id,
-            inter_channel_tx.base_nonce,
-            tx_leaf,
-            receiver_pk_g,
-            inter_channel_tx.token_index,
-            u64_to_u256(amount),
-        )
-    } else {
-        tx_leaf
-    };
-    let base_recipient = if is_burn {
-        receiver_pk_g
-    } else {
-        calculate_recipient_from_user_id(
-            inter_channel_tx.destination_channel_id,
-            inter_channel_tx.destination_base_transfer_salt,
-        )
-    };
-    Ok(inter_channel_base_transfer(
-        base_recipient,
-        inter_channel_tx.token_index,
-        amount,
-        aux_data,
-    ))
+    // Single source of the construction: the same method the channel-layer gates use to derive
+    // the settled-tx-chain entries (`InterChannelTx::settled_send_entry` /
+    // `settled_receive_entry`, Immunefi #105989), so the base Transfer a co-signer binds to H2
+    // and the one its signed chain entry commits cannot drift apart.
+    inter_channel_tx
+        .canonical_base_transfer(amount)
+        .map_err(|e| WalletError(format!("F-AUX-1: canonical base transfer: {e}")))
 }
 
 fn canonical_inter_channel_binding(
@@ -4479,7 +4469,8 @@ pub fn verify_inter_channel_send_transition_with_lookup(
 /// LEG B — build the inter-channel credit on the DESTINATION channel.
 ///
 /// Applies `InterChannelFundImportUpdateWitness` (ChannelFund += amount; unallocated += amount;
-/// settled_tx_chain pushes the same tx leaf as A) then `ReceiverBundleApplyUpdateWitness`
+/// settled_tx_chain pushes the IMTR entry of the transfer A sent) then
+/// `ReceiverBundleApplyUpdateWitness`
 /// (recipient slot += delta; unallocated -= amount; settle chain unchanged). One logical base
 /// transfer is folded exactly once, matching `BalanceProcessor::prove_receive_transfer`. The
 /// builder signs neither state; both witnesses are CALLED as self-checks. `b_snapshot` is channel
@@ -4527,7 +4518,7 @@ pub fn build_inter_channel_credit(
         proof: inter_channel_tx.transport_proof.clone(),
     };
 
-    // ---- Fund import: ChannelFund += amount; unallocated += amount; chain pushes tx_leaf. ----
+    // ---- Fund import: ChannelFund += amount; unallocated += amount; chain pushes IMTR entry. ----
     let import_nullifier =
         advance_nullifier(b_prev.shared_native_nullifier_root, descriptor.tx_hash);
     // Stage 3: the fund import is a settle advancement on the RECEIVING channel — the accumulator
@@ -4547,9 +4538,12 @@ pub fn build_inter_channel_credit(
         import_accumulator_root,
     )
     .map_err(|e| WalletError(format!("fund import accumulator push: {e:?}")))?;
+    // SECURITY (Immunefi #105989, #106725, #106841): the import pushes the `IMTR` entry over the
+    // transfer's base-layer receive nullifier, base token and amount — what
+    // `ReceiveTransferCircuit` pushes for exactly this transfer — not the bare tx leaf.
     let incoming_settle_tag = inter_channel_tx
-        .tx_leaf_hash()
-        .map_err(|e| WalletError(format!("fund import tx_leaf_hash: {e}")))?;
+        .settled_receive_entry(amount)
+        .map_err(|e| WalletError(format!("fund import settled-tx-chain entry: {e}")))?;
     let fund_import_state = ChannelState {
         epoch: b_prev.epoch + 1,
         small_block_number: b_prev.small_block_number + 1,
@@ -5050,7 +5044,8 @@ pub struct BuiltL1DepositImport {
 /// ONE signed head, verified in two legs (the shape `build_inter_channel_credit` signs as two
 /// heads is NOT used here — see `BuiltL1DepositImport::fund_import_leg`):
 ///   Leg 1 (fund import, unsigned): `channel_fund += amount`, `unallocated += amount`,
-///          `settled_tx_chain` pushes `deposit.nullifier()` — `L1DepositImportUpdateWitness`.
+///          `settled_tx_chain` pushes the deposit's `IMTD` entry (nullifier, token, amount) —
+///          `L1DepositImportUpdateWitness`.
 ///   Leg 2 (credit, the signed head): `enc_balances[recipient_slot] += delta`,
 ///          `unallocated -= amount`, linked to the PRE-deposit head — rebuild-equality.
 ///
@@ -5133,8 +5128,8 @@ pub fn build_l1_deposit_import(
 }
 
 /// The deterministic fund-import leg of an L1 deposit import (unsigned; never a head):
-/// `channel_fund[token_slot] += amount`, `unallocated += amount`, chain pushes the deposit
-/// nullifier, the shared nullifier root advances, every leaf bit-identical. Both the proposer
+/// `channel_fund[token_slot] += amount`, `unallocated += amount`, chain pushes the deposit's
+/// `IMTD` entry, the shared nullifier root advances, every leaf bit-identical. Both the proposer
 /// (`build_l1_deposit_import`) and the co-signer gate (`verify_l1_deposit_import_transition`)
 /// derive it from the SAME predecessor, so no proposer-supplied intermediate state exists.
 ///
@@ -5163,9 +5158,17 @@ fn l1_deposit_fund_import_leg(
             ..prev.channel_fund.clone()
         },
         balance_state: BalanceState {
+            // SECURITY (Immunefi #105989): the `IMTD` entry over the deposit nullifier, the base
+            // token the resolved slot is registered for, and the credited amount — what
+            // `ReceiveDepositCircuit` pushes for this deposit — not the bare nullifier.
             settled_tx_chain: settled_tx_chain_push(
                 prev.balance_state.settled_tx_chain,
-                deposit_nullifier,
+                settled_tx_chain_entry(
+                    SettledEntryKind::DepositImport,
+                    deposit_nullifier,
+                    prev.balance_state.token_registry[token_slot],
+                    u64_to_u256(amount_u64),
+                ),
             ),
             settled_tx_accumulator_root: accumulator_root,
             state_version: prev.balance_state.state_version + 1,
@@ -5780,6 +5783,45 @@ impl FalconProverContext {
         })
     }
 
+    /// A valid aggregate proof that authenticates NOTHING about any channel: one signature over
+    /// `message` by a throwaway key derived from `message` itself.
+    ///
+    /// Immunefi #104962: the close circuit recursively verifies one `FalconBatchAggCircuit`
+    /// proof in both of its modes, but in posted-head mode it does not connect that proof's
+    /// message, signer count or pk list to the close statement (L1's record of the finalized
+    /// posted head authenticates the head instead). The prover of a posted-head close therefore
+    /// needs SOME valid aggregate and, by construction, cannot have the registered set's: this
+    /// is it. It lets a party that holds no member signature at all (the member whose co-signer
+    /// withheld, or a keyless delegate holding only the exit kit) build the proof.
+    ///
+    /// SECURITY: this cannot be turned into a signature-mode close. Signature mode connects the
+    /// aggregate's pk list and signer count to the registered member set, and the throwaway
+    /// key's `pk_g` is not a registered member (and one signer is below `member_count >= 2`).
+    /// The key needs no secrecy for the same reason, so it is derived from public data and no
+    /// randomness or key material is involved.
+    fn prove_unbound_filler(&self, message: Bytes32) -> WResult<ProofWithPublicInputs<F, C, D>> {
+        use sha2::{Digest as _, Sha256};
+
+        let mut hasher = Sha256::new();
+        hasher.update(b"intmax3/posted-head-close/unbound-filler-aggregate/v1");
+        hasher.update(message.to_bytes_be());
+        let seed: [u8; 32] = hasher.finalize().into();
+        let key = crate::falcon_sig::FalconKeys::from_seed(seed);
+        let h = key.pk_coefficients();
+        let signature = key.sign(message);
+        let witness = FalconAggWitness::for_signatures(message, &[(&h, &signature)]);
+        let proof = self
+            .agg
+            .prove(&witness)
+            .map_err(|e| WalletError(format!("filler Falcon aggregate failed: {e:?}")))?;
+        self.agg.data.verify(proof.clone()).map_err(|e| {
+            WalletError(format!(
+                "filler Falcon aggregate self-verification failed: {e:?}"
+            ))
+        })?;
+        Ok(proof)
+    }
+
     /// Generate the cache artifact at the N-of-N state-finalization boundary.
     pub fn prove_finalized_state(
         &self,
@@ -6003,8 +6045,91 @@ impl CloseProver {
         })
     }
 
+    /// Build the close witness of a POSTED head for which the caller does not hold all N member
+    /// signatures (Immunefi #104962). Prove it with [`Self::prove_posted_head`].
+    ///
+    /// THE CASE. A signed sub-block of the channel was posted, so no earlier head can close any
+    /// more, and a co-signer kept its own signature over the posted head from the other members.
+    /// They hold the head itself (the proposal their pre-sign exit kit was built for), its
+    /// Balance proof and its backing proof, but not the N signatures signature mode needs. L1
+    /// recorded the digest the block's signatures authorized (`IntmaxRollup.postedHeadDigest`),
+    /// and once the block is finalized the close circuit's posted-head mode accepts "the head
+    /// whose digest is recorded for that block" in place of the signatures.
+    ///
+    /// `state` is that head: `state.digest` MUST be the recorded digest, which the caller checks
+    /// against L1 (`isFinalizedPostedHead`) before spending a proof on it, and which the
+    /// Manager checks again at admission. `state.member_signatures` is ignored. `record` is the
+    /// AUTHENTICATED channel record: the witness lists ITS registered `pk_g`s, because the
+    /// exposed `member_set_commitment` is still strict-bound to the registered set on L1.
+    ///
+    /// SECURITY: nothing here is an authorization. The proof this witness yields carries a
+    /// nonzero posted-head block number in limbs 65..66 and is worthless unless L1 holds a
+    /// finalized record of exactly this digest for exactly that block. Every other close
+    /// constraint (H1, IMCH, IMCL, IMCS, token-funds digest, freeze nonce, the recursive
+    /// Balance proof and its bindings, key distinctness) is unchanged and unconditional.
+    pub fn build_full_witness_for_posted_head(
+        &self,
+        record: &ChannelRecord,
+        state: &ChannelState,
+        balance_proof: ProofWithPublicInputs<F, C, D>,
+    ) -> WResult<ChannelCloseFullWitness<F, C, D>> {
+        let member_count = state.balance_state.member_count as usize;
+        if !(2..=MAX_CHANNEL_MEMBERS).contains(&member_count) {
+            return bail(format!(
+                "posted-head close: member_count {member_count} out of [2, {MAX_CHANNEL_MEMBERS}]"
+            ));
+        }
+        record.validate().map_err(|e| {
+            WalletError(format!("posted-head close: invalid channel record: {e:?}"))
+        })?;
+        assert_record_state_member_count_agree("posted-head close", record, state)?;
+        if record.channel_id != state.channel_id {
+            return bail("posted-head close: channel record and head are of different channels");
+        }
+        // The digest is what L1 has on record and what the close intent binds: it must be the
+        // digest of THIS state, not a cached value that could name another one.
+        if state.digest != state.signing_digest() {
+            return bail(
+                "posted-head close: state.digest does not match the recomputed signing_digest()",
+            );
+        }
+        let close_tx = CloseWithdrawal {
+            channel_id: state.channel_id,
+            final_channel_state_digest: state.digest,
+            final_balance_state_h1: state.balance_state.h1(),
+            intmax_state_root: state.channel_fund.intmax_state_root,
+            burn_tx_hash: Bytes32::default(),
+            burn_amount: state.channel_fund.amounts[0],
+            zkp: Vec::new(),
+        };
+        let close_intent = CloseIntent::new(state, &close_tx)
+            .map_err(|e| WalletError(format!("close intent binding failed: {e:?}")))?;
+        let close = ChannelCloseWitness {
+            final_channel_state: state.clone(),
+            close_tx,
+            close_intent,
+        };
+        let agg_proof = self
+            .falcon
+            .prove_unbound_filler(state.digest)
+            .map_err(|e| WalletError(format!("posted-head close: {}", e.0)))?;
+        let member_auth: Vec<MemberCloseAuth> = record.member_pk_gs[..member_count]
+            .iter()
+            .map(|&pk_g| MemberCloseAuth { pk_g })
+            .collect();
+        Ok(ChannelCloseFullWitness {
+            close,
+            final_balance_proof: balance_proof,
+            member_auth,
+            agg_proof,
+        })
+    }
+
     /// Prove the close circuit. All soundness gates run in-circuit; `prove` overrides the
     /// member-set commitment with the correct keccak so a tampered commitment cannot pass.
+    ///
+    /// This is SIGNATURE mode: the proof shows the N registered members signed the head, and
+    /// its posted-head block number (limbs 65..66) is zero.
     pub fn prove(
         &self,
         witness: &ChannelCloseFullWitness<F, C, D>,
@@ -6012,6 +6137,26 @@ impl CloseProver {
         self.close_circuit
             .prove(witness)
             .map_err(|e| WalletError(format!("close proof failed: {e:?}")))
+    }
+
+    /// Prove the close circuit in POSTED-HEAD mode (Immunefi #104962): the proof exposes
+    /// `posted_head_block_number` in limbs 65..66 and shows NO member signature. It is admitted
+    /// on L1 only while `IntmaxRollup.isFinalizedPostedHead(posted_head_block_number,
+    /// final_channel_state_digest)` holds. Takes a witness from
+    /// [`Self::build_full_witness_for_posted_head`]; block number 0 is refused (it selects
+    /// signature mode).
+    ///
+    /// SECURITY (consumer rule): a verifier that reads "a valid close proof" as "the N members
+    /// signed this head" MUST require limbs 65..66 to be zero
+    /// (`ChannelClosePublicInputs::snapshot_medium_block_number == 0`).
+    pub fn prove_posted_head(
+        &self,
+        witness: &ChannelCloseFullWitness<F, C, D>,
+        posted_head_block_number: u64,
+    ) -> WResult<ProofWithPublicInputs<F, C, D>> {
+        self.close_circuit
+            .prove_posted_head(witness, posted_head_block_number)
+            .map_err(|e| WalletError(format!("posted-head close proof failed: {e:?}")))
     }
 
     /// Wrap the close proof and produce its MLE/WHIR proof JSON for the on-chain
@@ -6485,6 +6630,148 @@ impl CancelCloseProver {
     }
 }
 
+// ─────────────────────────────────────────────────────────────────────────────────────────────
+// Signed-head proving (Immunefi #105082): "the registered sig-cluster N-of-N signed a state of
+// this channel whose Balance-state H1 is X". The late-incoming circuit verifies this proof when
+// the payee's slot exists only under a signed head the channel did not close on.
+// ─────────────────────────────────────────────────────────────────────────────────────────────
+
+use crate::circuits::channel::signed_head_circuit::{
+    SignedHeadCircuit, SignedHeadPublicInputs, SignedHeadWitness,
+};
+
+/// The IMCM commitment of `record`'s sig-cluster: what `registerChannel` stored as
+/// `IntmaxRollup.channelMemberSetCommitment(channel_id)` and what a `SignedHeadCircuit` proof of
+/// a head signed by exactly these co-signers exposes. Delegates are not part of it.
+pub fn registered_member_set_commitment(record: &ChannelRecord) -> WResult<Bytes32> {
+    let count = record.member_count as usize;
+    if !(2..=MAX_SIG_CLUSTER).contains(&count) || record.member_pk_gs.len() < count {
+        return bail(format!(
+            "member-set commitment: record names {count} co-signers and {} identities (need \
+             2..={MAX_SIG_CLUSTER} co-signers)",
+            record.member_pk_gs.len()
+        ));
+    }
+    let hashes: [Bytes32; MAX_SIG_CLUSTER] = std::array::from_fn(|slot| {
+        if slot < count {
+            record.member_pk_gs[slot]
+        } else {
+            Bytes32::default()
+        }
+    });
+    Ok(crate::common::channel::close_member_set_commitment(
+        &hashes,
+        record.member_count,
+    ))
+}
+
+/// Process-built signed-head proving context (the `FalconBatchAggCircuit` + the
+/// `SignedHeadCircuit`). **THIS PROVER HOLDS NO KEY**: like `CancelCloseProver` it consumes the
+/// detached cosignatures the head already carries, through the same per-head aggregate artifact.
+///
+/// The proof is NOT zero-knowledge (it is a private witness of the ZK late-incoming circuit): it
+/// stays with the party that proves the late claim.
+pub struct SignedHeadProver {
+    falcon: FalconProverContext,
+    circuit: SignedHeadCircuit<F, C, D>,
+}
+
+impl Default for SignedHeadProver {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SignedHeadProver {
+    pub fn new() -> Self {
+        Self::with_falcon_context(FalconProverContext::new())
+    }
+
+    pub fn with_falcon_context(falcon: FalconProverContext) -> Self {
+        let circuit = SignedHeadCircuit::<F, C, D>::new(&falcon.verifier_data());
+        Self { falcon, circuit }
+    }
+
+    /// Prove that `head` is N-of-N signed by `record`'s sig-cluster, aggregating the signatures
+    /// `head` carries. Use [`Self::prove_from_aggregate`] when the head's aggregate is cached.
+    pub fn prove(
+        &self,
+        record: &ChannelRecord,
+        head: &ChannelState,
+    ) -> WResult<ProofWithPublicInputs<F, C, D>> {
+        let artifact = self
+            .falcon
+            .prove_finalized_state(record, head)
+            .map_err(|e| WalletError(format!("signed head: {}", e.0)))?;
+        self.prove_from_aggregate(record, head, &artifact)
+    }
+
+    /// [`Self::prove`] with the aggregate proof cached for this N-of-N state (the artifact
+    /// close / cancel-close / partial withdrawal already share). The artifact is re-verified
+    /// against (`head.digest`, `record`'s co-signers) before it is used.
+    ///
+    /// The returned proof is self-verified and its statement is checked to be exactly
+    /// `(record.channel_id, head.balance_state.h1(), registered_member_set_commitment(record))`.
+    pub fn prove_from_aggregate(
+        &self,
+        record: &ChannelRecord,
+        head: &ChannelState,
+        artifact: &FalconAggregateProofArtifact,
+    ) -> WResult<ProofWithPublicInputs<F, C, D>> {
+        use crate::utils::conversion::ToU64 as _;
+
+        if head.channel_id != record.channel_id {
+            return bail(format!(
+                "signed head: state of channel {} under the record of channel {}",
+                head.channel_id.as_u64(),
+                record.channel_id.as_u64()
+            ));
+        }
+        assert_record_state_member_count_agree("signed head", record, head)?;
+        if head.digest != head.signing_digest() {
+            return bail(
+                "signed head: state digest does not match the recomputed IMCH signing digest",
+            );
+        }
+        let agg_proof = self
+            .falcon
+            .proof_from_artifact(record, head.digest, artifact)
+            .map_err(|e| WalletError(format!("signed head: {}", e.0)))?;
+        let proof = self
+            .circuit
+            .prove(&SignedHeadWitness {
+                head: head.header(),
+                member_pk_gs: artifact.member_pk_gs.clone(),
+                agg_proof,
+            })
+            .map_err(|e| WalletError(format!("signed-head proof failed: {e}")))?;
+        self.circuit.data.verify(proof.clone()).map_err(|e| {
+            WalletError(format!("signed-head proof self-verification failed: {e:?}"))
+        })?;
+        let statement = SignedHeadPublicInputs::from_u64_slice(&proof.public_inputs.to_u64_vec())
+            .map_err(|e| WalletError(format!("signed-head statement: {e}")))?;
+        let expected = SignedHeadPublicInputs {
+            channel_id: record.channel_id,
+            balance_state_h1: head.balance_state.h1(),
+            member_set_commitment: registered_member_set_commitment(record)?,
+        };
+        if statement != expected {
+            return bail("signed-head proof does not state this head under this record");
+        }
+        Ok(proof)
+    }
+
+    /// Verifier data of the `SignedHeadCircuit`: the key the late-incoming circuit pins
+    /// (`LateIncomingCircuit::new_with_signed_head`).
+    pub fn vd(&self) -> VerifierCircuitData<F, C, D> {
+        self.circuit.verifier_data()
+    }
+
+    pub fn falcon_context(&self) -> &FalconProverContext {
+        &self.falcon
+    }
+}
+
 /// Persistent owner for the settlement circuits used by close/PW, withdrawal claim and cancel.
 ///
 /// The old CLI constructors remain for compatibility, but a production prover service should own
@@ -6540,8 +6827,14 @@ impl SettlementProverContext {
 // in-circuit and proves its Merkle inclusion against the CLOSED channel's finalized
 // settled-tx-accumulator root (so the tx is member-signed, not fabricated), binds the receiver's
 // Regev pk to the H1-committed slot digest, and binds the claimed amount to the in-circuit
-// decryption of the receiver's delta ciphertext (no over-claim). The amount is DERIVED here by
-// decryption; the inclusion proof is taken from the closed channel's accumulator the wallet holds.
+// decryption of the receiver's delta ciphertext (no over-claim). The inclusion proof is taken from
+// the closed channel's accumulator the wallet holds.
+//
+// SECURITY (Immunefi #104981; review C02 "verify before ALL recipient secret-key operations"):
+// the amount is NOT derived by decrypting. It is the public amount of the source descriptor, and
+// the receiver's secret key meets the delta only after the sender's E-2 proof has been verified
+// for exactly (this delta, this amount, this receiver key) — see `PostCloseClaimProver::
+// build_witness`. The late-binding variant never uses the delta at all.
 // ─────────────────────────────────────────────────────────────────────────────────────────────
 
 use crate::{
@@ -6551,6 +6844,60 @@ use crate::{
     },
     common::channel::PostCloseIncomingClaim,
 };
+
+/// The one error of [`verify_receiver_delta_e2`]. A single fixed text on purpose: which check
+/// failed must not be observable (it is a function of public data only, but a caller that relays
+/// errors should have nothing to relay).
+const RECEIVER_DELTA_E2_REFUSED: &str = "post-close claim: the receiver delta has no valid E-2 \
+     proof for this receiver key and the public amount; it is not decrypted and cannot be claimed \
+     on the decrypting lane";
+
+/// Verify the sender's decrypted E-2 proof for EXACTLY the ciphertext the receiver is about to
+/// decrypt, the public `source.amount`, and the receiver's own Regev key — with no secret-key
+/// material.
+///
+/// SECURITY (Immunefi #104981; review C02): this is the gate in front of every recipient
+/// secret-key operation on a post-close delta. The statement is rebuilt here from the values that
+/// will actually be used — `receiver_delta.amount` (the bytes handed to the E-3 prover and the
+/// circuit), `receiver_pk` (the caller's key, not the descriptor's copy) and `source.amount` — so
+/// a proof made for another ciphertext, key or amount does not verify. The E-2 AIR proves the
+/// receiver delta is a well-formed encryption of the public amount under the recipient key
+/// (bounded `r`, `e1`, `e2`); such a ciphertext decrypts to that amount under the matching
+/// secret key whatever the key's coefficients are, so nothing the wallet does afterwards (E-3
+/// proof, claim, no claim) is a predicate on the key. The sender-side ciphertexts (`before`,
+/// `after`, `sender_delta`) are the sender's own claim and are not authenticated here; they only
+/// have to make the transcript verify.
+fn verify_receiver_delta_e2(
+    source: &InterChannelTransferDescriptor,
+    receiver_delta: &crate::common::channel::ReceiverBalanceDelta,
+    receiver_pk: &RegevPk,
+    level: RegevSecurityLevel,
+) -> WResult<()> {
+    let source_tx = &source.inter_channel_tx;
+    let statement = crate::regev::RegevStatement::ChannelUpdate {
+        sender_pk: source.source_pk.clone(),
+        recipient_pk: receiver_pk.clone(),
+        before: source.sender_before_ct.clone(),
+        after: source.sender_after_ct.clone(),
+        sender_delta: source_tx.sender_delta_ct.clone(),
+        receiver_delta: receiver_delta.amount.clone(),
+        amount: source.amount,
+        token_index: source_tx.token_index,
+    };
+    let key_named =
+        receiver_delta.receiver_regev_pk_digest == Bytes32::from(receiver_pk.poseidon_digest());
+    let proven = verify_decrypted_transfer_proof(
+        &RealRegevProofVerifier { level },
+        &source_tx.channel_update_zkp,
+        &statement,
+    )
+    .is_ok();
+    if key_named && proven {
+        Ok(())
+    } else {
+        bail(RECEIVER_DELTA_E2_REFUSED)
+    }
+}
 
 /// Process-built post-close-claim proving context. Self-contained circuit (no balance VD).
 pub struct PostCloseClaimProver {
@@ -6580,10 +6927,11 @@ impl PostCloseClaimProver {
         }
     }
 
-    /// Build the post-close-claim full witness. `source_tx` is the inter-channel transfer that
-    /// delivered the receiver's delta; `accumulator` is the CLOSED channel's settled-tx accumulator
-    /// (so the inclusion proof of the tx hash at `incoming_tx_index` binds it to the finalized
-    /// accumulator root). The amount is derived by decrypting the receiver's delta ciphertext.
+    /// Build the post-close-claim full witness. `source` is the descriptor of the inter-channel
+    /// transfer that delivered the receiver's delta; `accumulator` is the CLOSED channel's
+    /// settled-tx accumulator (so the inclusion proof of the tx hash at `incoming_tx_index` binds
+    /// it to the finalized accumulator root). See [`Self::build_witness`] for what is checked
+    /// before the receiver's secret key is used.
     #[allow(clippy::too_many_arguments)]
     pub fn build_full_witness(
         &self,
@@ -6594,7 +6942,61 @@ impl PostCloseClaimProver {
         receiver_pk_g: Bytes32,
         recipient: Address,
         close_intent_digest: Bytes32,
-        source_tx: &InterChannelTx,
+        source: &InterChannelTransferDescriptor,
+        accumulator: &IncrementalMerkleTree<Bytes32>,
+        incoming_tx_index: u64,
+        level: RegevSecurityLevel,
+    ) -> WResult<PostCloseClaimFullWitness> {
+        Self::build_witness(
+            self.late_binding,
+            final_balance_state,
+            receiver_member_index,
+            receiver_pk,
+            receiver_sk,
+            receiver_pk_g,
+            recipient,
+            close_intent_digest,
+            source,
+            accumulator,
+            incoming_tx_index,
+            level,
+        )
+    }
+
+    /// The witness builder behind [`Self::build_full_witness`] (no circuit needed).
+    ///
+    /// SECURITY (Immunefi #104981). The receiver delta is a ciphertext this wallet did not
+    /// create, and after a close no co-signer stands between its sender and this function. A
+    /// sender that controls every co-signer of its own channel can sign a transfer whose delta is
+    /// a probe (`c1 = 2·x^m`, `c2[0] = Δ/2 ± 1`) instead of an encryption; if the wallet decrypted
+    /// it and claimed only when the plaintext equals the base amount, each claim / non-claim,
+    /// which L1 publishes, would be one predicate on one coefficient of the secret key. So:
+    ///
+    /// * The claim amount is `source.amount`, the PUBLIC amount of the base transfer. It is never
+    ///   obtained from `decrypt_amount`.
+    /// * LATE BINDING (`late_binding = true`, a payment first received after the close): the delta
+    ///   is not decrypted, no E-3 proof is made, and the witness carries only its digest.
+    ///   `receiver_sk` is used for the key binding `b = a·s + e` over the wallet's OWN public key
+    ///   and for nothing else, so a late payment is claimable or not on public data alone, whatever
+    ///   the sender put in the delta and whether or not it sent an E-2 proof.
+    /// * RESIDUAL CLAIM (`late_binding = false`, imported but unapplied at close): the circuit
+    ///   binds the amount by decrypting the delta, so the secret key must meet it. Before it does,
+    ///   the sender's decrypted E-2 proof is verified against exactly the ciphertext that will be
+    ///   decrypted, the public amount, and `receiver_pk` ([`verify_receiver_delta_e2`]). A delta
+    ///   without such a proof is refused with one fixed error, before any secret-key operation;
+    ///   with it, the delta is a well-formed encryption of `amount` under `receiver_pk`, and the
+    ///   E-3 proof and the in-circuit decryption succeed for every key.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_witness(
+        late_binding: bool,
+        final_balance_state: &BalanceState,
+        receiver_member_index: usize,
+        receiver_pk: &RegevPk,
+        receiver_sk: &RegevSk,
+        receiver_pk_g: Bytes32,
+        recipient: Address,
+        close_intent_digest: Bytes32,
+        source: &InterChannelTransferDescriptor,
         accumulator: &IncrementalMerkleTree<Bytes32>,
         incoming_tx_index: u64,
         level: RegevSecurityLevel,
@@ -6606,6 +7008,7 @@ impl PostCloseClaimProver {
                 "post-close claim: receiver_member_index {receiver_member_index} >= active {active}"
             ));
         }
+        let source_tx = &source.inter_channel_tx;
         // The receiver's delta ciphertext from the source tx (matched by pk_g).
         let receiver_delta = source_tx
             .receiver_deltas
@@ -6614,12 +7017,25 @@ impl PostCloseClaimProver {
             .ok_or_else(|| {
                 WalletError("post-close claim: receiver_pk_g not present in source tx".into())
             })?;
+        // Ingestion boundary, public data only: both deltas are sender-supplied bytes and
+        // `RegevCiphertext::digest` asserts the canonical shape it is about to hash.
+        receiver_delta
+            .amount
+            .validate()
+            .and_then(|()| source_tx.sender_delta_ct.validate())
+            .map_err(|e| WalletError(format!("post-close claim: malformed delta: {e}")))?;
         let delta_ct = receiver_delta.amount.clone();
-        let amount = decrypt_amount(receiver_sk, &delta_ct).map_err(|e| {
-            WalletError(format!("post-close claim: delta decryption failed: {e:?}"))
-        })?;
-        let claim_proof = prove_withdraw_claim(level, receiver_pk, receiver_sk, &delta_ct, amount)
-            .map_err(|e| WalletError(format!("post-close claim: E-3 proof failed: {e:?}")))?;
+        // PUBLIC amount of the base transfer; never a decryption result (see above).
+        let amount = source.amount;
+        let claim_proof = if late_binding {
+            // No decryption statement exists on the late lane.
+            Vec::new()
+        } else {
+            // Public verification FIRST; `receiver_sk` is not touched before it succeeds.
+            verify_receiver_delta_e2(source, receiver_delta, receiver_pk, level)?;
+            prove_withdraw_claim(level, receiver_pk, receiver_sk, &delta_ct, amount)
+                .map_err(|e| WalletError(format!("post-close claim: E-3 proof failed: {e:?}")))?
+        };
         let tx_hash = source_tx.tx_hash;
         let shared_native_nullifier = PostCloseIncomingClaim::derive_shared_native_nullifier(
             close_intent_digest,
@@ -6646,12 +7062,17 @@ impl PostCloseClaimProver {
             final_balance_state: final_balance_state.clone(),
             receiver_member_index,
         };
-        let public_inputs = native.to_public_inputs(level).map_err(|e| {
+        let public_inputs = if late_binding {
+            native.to_late_binding_public_inputs()
+        } else {
+            native.to_public_inputs(level)
+        }
+        .map_err(|e| {
             WalletError(format!(
                 "post-close claim: public-input build failed: {e:?}"
             ))
         })?;
-        if !self.late_binding
+        if !late_binding
             && (accumulator.height() != SETTLED_TX_ACCUMULATOR_HEIGHT
                 || incoming_tx_index >= accumulator.len() as u64
                 || accumulator.get_leaf(incoming_tx_index)
@@ -6663,7 +7084,7 @@ impl PostCloseClaimProver {
                 "post-close claim requires an unapplied incoming leaf in the final signed state",
             );
         }
-        let (incoming_tx_inclusion, incoming_tx_index) = if self.late_binding {
+        let (incoming_tx_inclusion, incoming_tx_index) = if late_binding {
             (
                 crate::utils::trees::incremental_merkle_tree::IncrementalMerkleProof::dummy(
                     SETTLED_TX_ACCUMULATOR_HEIGHT,
@@ -6675,6 +7096,12 @@ impl PostCloseClaimProver {
         };
         // H1 Poseidon-root form: the slot tree + the receiver's inclusion proof.
         let slot_tree = final_balance_state.slot_tree();
+        // The late-binding circuit has no ciphertext targets; its witness carries the digest only.
+        let (delta_c1, delta_c2) = if late_binding {
+            (Vec::new(), Vec::new())
+        } else {
+            (delta_ct.c1.clone(), delta_ct.c2.clone())
+        };
 
         Ok(PostCloseClaimFullWitness {
             public_inputs,
@@ -6702,8 +7129,8 @@ impl PostCloseClaimProver {
             receiver_member_index,
             regev_a: receiver_pk.a.clone(),
             regev_b: receiver_pk.b.clone(),
-            delta_c1: delta_ct.c1.clone(),
-            delta_c2: delta_ct.c2.clone(),
+            delta_c1,
+            delta_c2,
             regev_s: receiver_sk.s.clone(),
         })
     }
@@ -6726,6 +7153,474 @@ impl PostCloseClaimProver {
     /// Verifier data for the post-close-claim circuit (local verification).
     pub fn vd(&self) -> VerifierCircuitData<F, C, D> {
         self.circuit.data.verifier_data()
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────────────────────
+// Late-incoming recipient binding (Immunefi #105082): WHICH HEAD THE BINDING OPENS.
+//
+// The recipient binding of a late-incoming claim opens the payee's slot leaf (Regev key digest,
+// L1 exit address) under an H1. L1 accepts two authorities for that H1: the head the channel
+// closed on, or any head of the channel that its registered sig-cluster N-of-N signed (a
+// `SignedHeadCircuit` proof, whose member-set commitment L1 compares with
+// `rollup.channelMemberSetCommitment`). A payee that joined on a signed head which never became
+// the close head has a leaf only under such a head.
+//
+// ONE RULE, for every caller ([`select_late_recipient_head`]):
+//   * the closed head has an active slot with the payee's Regev key digest: open the closed head
+//     (the statement is the closed-head one, no signed-head proof, no Falcon work);
+//   * otherwise: open an archived N-of-N signed head that has it, and prove that head.
+// Nothing is guessed. A head that is not completely signed, two heads that disagree on the
+// payee's slot or exit address, and an archive that holds no such head are errors.
+// ─────────────────────────────────────────────────────────────────────────────────────────────
+
+/// An N-of-N signed channel state with the record it was signed under: one entry of a wallet's
+/// signed-head archive (`channel_member` keeps `.signed-heads/<digest>.json` per head; a
+/// delegate holds the same pair as the snapshot it imported when it joined).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SignedChannelHead {
+    pub record: ChannelRecord,
+    pub state: ChannelState,
+}
+
+/// The head a late recipient binding opens for one payee.
+#[derive(Clone, Copy, Debug)]
+pub enum LateRecipientHead<'a> {
+    /// The head the channel closed on holds the payee's slot.
+    Closed {
+        balance_state: &'a BalanceState,
+        slot: usize,
+    },
+    /// The closed head does not; this N-of-N signed head does.
+    Signed {
+        head: &'a SignedChannelHead,
+        slot: usize,
+    },
+}
+
+impl<'a> LateRecipientHead<'a> {
+    pub fn balance_state(&self) -> &'a BalanceState {
+        match *self {
+            Self::Closed { balance_state, .. } => balance_state,
+            Self::Signed { head, .. } => &head.state.balance_state,
+        }
+    }
+
+    pub fn slot(&self) -> usize {
+        match *self {
+            Self::Closed { slot, .. } | Self::Signed { slot, .. } => slot,
+        }
+    }
+
+    /// The payee's signed L1 exit address under this head.
+    pub fn recipient(&self) -> Address {
+        self.balance_state().recipients[self.slot()]
+    }
+}
+
+/// The ACTIVE slot of `balance_state` whose leaf commits `regev_pk_digest`, if any. Two active
+/// slots with one key digest are refused: the late binding names the payee by key digest alone,
+/// so such a state would leave the exit address to the claimant's choice.
+pub fn active_slot_of_regev_key(
+    balance_state: &BalanceState,
+    regev_pk_digest: Bytes32,
+) -> WResult<Option<usize>> {
+    if regev_pk_digest == Bytes32::default() {
+        return bail("the zero Regev key digest is the padding value and names no slot");
+    }
+    let active = balance_state.active_slots();
+    if balance_state.regev_pk_digests.len() < active || balance_state.recipients.len() < active {
+        return bail(format!(
+            "balance state v{} stores fewer than its {active} active slots",
+            balance_state.state_version
+        ));
+    }
+    let mut slots =
+        (0..active).filter(|&slot| balance_state.regev_pk_digests[slot] == regev_pk_digest);
+    match (slots.next(), slots.next()) {
+        (None, _) => Ok(None),
+        (Some(slot), None) => Ok(Some(slot)),
+        (Some(first), Some(second)) => bail(format!(
+            "active slots {first} and {second} of balance state v{} commit the same Regev key \
+             digest {regev_pk_digest}; which exit address that key is paid at is ambiguous",
+            balance_state.state_version
+        )),
+    }
+}
+
+/// The payee's slot in one archived head, after checking that the head is a head of `channel_id`
+/// carrying the complete, valid N-of-N signature set of its record's sig-cluster.
+fn signed_head_slot_of_regev_key(
+    head: &SignedChannelHead,
+    channel_id: ChannelId,
+    regev_pk_digest: Bytes32,
+) -> WResult<Option<usize>> {
+    if head.state.channel_id != channel_id || head.record.channel_id != channel_id {
+        return bail(format!(
+            "archived head {} belongs to channel {}, not {}",
+            head.state.digest,
+            head.state.channel_id.as_u64(),
+            channel_id.as_u64()
+        ));
+    }
+    let Some(slot) = active_slot_of_regev_key(&head.state.balance_state, regev_pk_digest)? else {
+        return Ok(None);
+    };
+    assert_record_state_member_count_agree("archived signed head", &head.record, &head.state)?;
+    verify_all_signatures(&head.record, &[], &head.state).map_err(|e| {
+        WalletError(format!(
+            "archived head {} (v{}) is not N-of-N signed: {}",
+            head.state.digest, head.state.balance_state.state_version, e.0
+        ))
+    })?;
+    Ok(Some(slot))
+}
+
+/// Choose the head the recipient binding of a late-incoming claim opens (the rule above).
+///
+/// `closed_head` is the Balance state the channel closed on (its `h1()` is the Manager's
+/// `finalizedBalanceStateH1`; the caller establishes that). `signed_heads` is the wallet's
+/// signed-head archive for the channel. `named_head` pins the choice to one archived head by its
+/// state digest; `None` applies the rule.
+///
+/// Automatic choice among several archived heads that hold the payee: they must all be signed
+/// by the same sig-cluster and agree on the payee's slot and exit address (slots are appended
+/// only and never rewritten, so honest heads do); the newest one is used. Disagreement, or two
+/// different heads at the newest version, is refused.
+pub fn select_late_recipient_head<'a>(
+    closed_head: &'a BalanceState,
+    payee_regev_pk_digest: Bytes32,
+    signed_heads: &'a [SignedChannelHead],
+    named_head: Option<Bytes32>,
+) -> WResult<LateRecipientHead<'a>> {
+    let channel_id = closed_head.channel_id;
+    let closed_slot = active_slot_of_regev_key(closed_head, payee_regev_pk_digest)?;
+    let in_closed_head = |slot| LateRecipientHead::Closed {
+        balance_state: closed_head,
+        slot,
+    };
+
+    if let Some(digest) = named_head {
+        let head = signed_heads
+            .iter()
+            .find(|head| head.state.digest == digest)
+            .ok_or_else(|| {
+                WalletError(format!(
+                    "late recipient binding: the named head {digest} is not in the signed-head \
+                     archive ({} head(s) of channel {})",
+                    signed_heads.len(),
+                    channel_id.as_u64()
+                ))
+            })?;
+        let slot = signed_head_slot_of_regev_key(head, channel_id, payee_regev_pk_digest)?
+            .ok_or_else(|| {
+                WalletError(format!(
+                    "late recipient binding: the named head {digest} has no active slot with \
+                     Regev key digest {payee_regev_pk_digest}"
+                ))
+            })?;
+        // Naming the closed head itself is the closed-head statement.
+        return Ok(match closed_slot {
+            Some(closed) if head.state.balance_state.h1() == closed_head.h1() => {
+                in_closed_head(closed)
+            }
+            _ => LateRecipientHead::Signed { head, slot },
+        });
+    }
+
+    if let Some(slot) = closed_slot {
+        return Ok(in_closed_head(slot));
+    }
+
+    let mut holders: Vec<(&'a SignedChannelHead, usize)> = Vec::new();
+    for head in signed_heads {
+        if let Some(slot) = signed_head_slot_of_regev_key(head, channel_id, payee_regev_pk_digest)?
+        {
+            holders.push((head, slot));
+        }
+    }
+    let Some(&(first, first_slot)) = holders.first() else {
+        return bail(format!(
+            "late recipient binding: neither the closed head (v{}) nor any of the {} archived \
+             signed head(s) of channel {} has an active slot with Regev key digest \
+             {payee_regev_pk_digest}; the head the payee joined on is missing from the archive",
+            closed_head.state_version,
+            signed_heads.len(),
+            channel_id.as_u64()
+        ));
+    };
+    let first_member_set = registered_member_set_commitment(&first.record)?;
+    let first_recipient = first.state.balance_state.recipients[first_slot];
+    for &(head, slot) in &holders[1..] {
+        if slot != first_slot
+            || head.state.balance_state.recipients[slot] != first_recipient
+            || registered_member_set_commitment(&head.record)? != first_member_set
+        {
+            return bail(format!(
+                "late recipient binding: archived heads {} and {} disagree on the slot, exit \
+                 address or sig-cluster of Regev key digest {payee_regev_pk_digest}; name the \
+                 head to open explicitly",
+                first.state.digest, head.state.digest
+            ));
+        }
+    }
+    let newest = holders
+        .iter()
+        .map(|(head, _)| head.state.balance_state.state_version)
+        .max()
+        .unwrap_or_default();
+    let mut at_newest = holders
+        .iter()
+        .filter(|(head, _)| head.state.balance_state.state_version == newest);
+    let &(head, slot) = at_newest.next().expect("the maximum is attained");
+    if let Some((other, _)) = at_newest.find(|(other, _)| other.state.digest != head.state.digest) {
+        return bail(format!(
+            "late recipient binding: two different archived heads at state version {newest} \
+             ({} and {}); name the head to open explicitly",
+            head.state.digest, other.state.digest
+        ));
+    }
+    Ok(LateRecipientHead::Signed { head, slot })
+}
+
+/// The signed head a late recipient binding opens, as it travels to the late-incoming prover.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LateSignedHeadArtifact {
+    /// IMCH digest of the opened channel state.
+    pub state_digest: Bytes32,
+    /// The proof's member-set commitment. L1 requires it to equal
+    /// `rollup.channelMemberSetCommitment(channel_id)`.
+    pub member_set_commitment: Bytes32,
+    /// `SignedHeadCircuit` proof bytes. Not zero-knowledge: it reveals the head's header.
+    pub proof: Vec<u8>,
+}
+
+/// What the holder of the payee's Regev key hands to the late-incoming prover (the holder of the
+/// channel's private base state): the recipient-binding proof and, when it opens a signed head
+/// instead of the closed head, that head's proof. Every field beside the proof bytes restates
+/// what the proofs state and is checked against them by [`Self::open`]. It contains no secret,
+/// but it is not public either: the signed-head proof is not zero-knowledge.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LateRecipientBindingArtifact {
+    pub format_version: u8,
+    pub channel_id: ChannelId,
+    pub close_intent_digest: Bytes32,
+    pub incoming_tx_hash: Bytes32,
+    /// H1 of the head the binding opens.
+    pub head_balance_state_h1: Bytes32,
+    pub slot: u32,
+    /// The payee's signed L1 exit address under that head: where the claim pays.
+    pub recipient: Address,
+    /// `PostCloseClaimCircuit::new_late_binding` proof bytes.
+    pub recipient_binding_proof: Vec<u8>,
+    /// `Some` exactly when the binding opens a signed head that is not the closed head.
+    pub signed_head: Option<LateSignedHeadArtifact>,
+}
+
+/// The verified proofs of a [`LateRecipientBindingArtifact`].
+pub struct OpenedLateRecipientBinding {
+    pub recipient_binding: ProofWithPublicInputs<F, C, D>,
+    /// The signed-head proof and its member-set commitment.
+    pub signed_head: Option<(ProofWithPublicInputs<F, C, D>, Bytes32)>,
+}
+
+impl LateRecipientBindingArtifact {
+    pub const FORMAT_VERSION: u8 = 1;
+
+    /// Decode both proofs with the verifier data the late-incoming circuit pins, verify them,
+    /// and check every descriptive field of the artifact against the proof that states it.
+    pub fn open(
+        &self,
+        binding_vd: &VerifierCircuitData<F, C, D>,
+        signed_head_vd: &VerifierCircuitData<F, C, D>,
+    ) -> WResult<OpenedLateRecipientBinding> {
+        use crate::utils::conversion::ToU64 as _;
+
+        if self.format_version != Self::FORMAT_VERSION {
+            return bail(format!(
+                "unsupported late recipient binding artifact version {}",
+                self.format_version
+            ));
+        }
+        let recipient_binding = ProofWithPublicInputs::<F, C, D>::from_bytes(
+            self.recipient_binding_proof.clone(),
+            &binding_vd.common,
+        )
+        .map_err(|e| WalletError(format!("late recipient binding proof decode failed: {e}")))?;
+        binding_vd
+            .verify(recipient_binding.clone())
+            .map_err(|e| WalletError(format!("late recipient binding proof rejected: {e:?}")))?;
+        // Late-binding statement: [0..8] close intent | [8] channel | [9..17] incoming tx hash |
+        // [25..30] recipient | [40..48] H1 of the opened head.
+        let q = recipient_binding.public_inputs.to_u64_vec();
+        if q.len() != 66 {
+            return bail("late recipient binding proof is not a late-binding statement");
+        }
+        let word = |at: usize| Bytes32::from_u64_slice(&q[at..at + BYTES32_LEN]).map_err(we);
+        if word(0)? != self.close_intent_digest
+            || q[8] != self.channel_id.as_u64()
+            || word(9)? != self.incoming_tx_hash
+            || Address::from_u64_slice(&q[25..30]).map_err(we)? != self.recipient
+            || word(40)? != self.head_balance_state_h1
+        {
+            return bail("late recipient binding artifact does not describe its own proof");
+        }
+        let signed_head = match &self.signed_head {
+            None => None,
+            Some(head) => {
+                let proof = ProofWithPublicInputs::<F, C, D>::from_bytes(
+                    head.proof.clone(),
+                    &signed_head_vd.common,
+                )
+                .map_err(|e| WalletError(format!("signed-head proof decode failed: {e}")))?;
+                signed_head_vd
+                    .verify(proof.clone())
+                    .map_err(|e| WalletError(format!("signed-head proof rejected: {e:?}")))?;
+                let statement =
+                    SignedHeadPublicInputs::from_u64_slice(&proof.public_inputs.to_u64_vec())
+                        .map_err(|e| WalletError(format!("signed-head statement: {e}")))?;
+                if statement.channel_id != self.channel_id
+                    || statement.balance_state_h1 != self.head_balance_state_h1
+                    || statement.member_set_commitment != head.member_set_commitment
+                {
+                    return bail(
+                        "the signed-head proof is not a proof of the head the recipient binding \
+                         opens",
+                    );
+                }
+                Some((proof, statement.member_set_commitment))
+            }
+        };
+        Ok(OpenedLateRecipientBinding {
+            recipient_binding,
+            signed_head,
+        })
+    }
+}
+
+/// Process-built prover of the late recipient binding and, on first use, of the signed head it
+/// opens. Runs where the payee's Regev secret key is; holds no co-signer key.
+pub struct LateRecipientBindingProver {
+    falcon: FalconProverContext,
+    binding: PostCloseClaimProver,
+    /// Built on first use: only a payee without a slot in the closed head needs it.
+    signed_head: OnceLock<SignedHeadProver>,
+}
+
+impl Default for LateRecipientBindingProver {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LateRecipientBindingProver {
+    pub fn new() -> Self {
+        Self {
+            falcon: FalconProverContext::new(),
+            binding: PostCloseClaimProver::new_late_binding(),
+            signed_head: OnceLock::new(),
+        }
+    }
+
+    /// Verifier data of the late recipient-binding circuit.
+    pub fn binding_vd(&self) -> VerifierCircuitData<F, C, D> {
+        self.binding.vd()
+    }
+
+    pub fn signed_head(&self) -> &SignedHeadProver {
+        self.signed_head
+            .get_or_init(|| SignedHeadProver::with_falcon_context(self.falcon.clone()))
+    }
+
+    pub fn falcon_context(&self) -> &FalconProverContext {
+        &self.falcon
+    }
+
+    /// Prove the binding for `head` (from [`select_late_recipient_head`]) and, when `head` is a
+    /// signed head, that head. `aggregate` is the cached Falcon aggregate of that signed head,
+    /// if the caller has one; without it the head's own signatures are aggregated.
+    ///
+    /// `receiver_sk` is used for the key binding over the wallet's own public key and for
+    /// nothing else; the sender's delta is never decrypted (see
+    /// [`PostCloseClaimProver::build_witness`]). The payout address is not a parameter: it is
+    /// the exit address the opened head signed for the payee's slot.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prove(
+        &self,
+        head: &LateRecipientHead<'_>,
+        aggregate: Option<&FalconAggregateProofArtifact>,
+        receiver_pk: &RegevPk,
+        receiver_sk: &RegevSk,
+        receiver_pk_g: Bytes32,
+        close_intent_digest: Bytes32,
+        source: &InterChannelTransferDescriptor,
+    ) -> WResult<LateRecipientBindingArtifact> {
+        let balance_state = head.balance_state();
+        let slot = head.slot();
+        let payee = Bytes32::from(receiver_pk.poseidon_digest());
+        if active_slot_of_regev_key(balance_state, payee)? != Some(slot) {
+            return bail(format!(
+                "late recipient binding: slot {slot} of the opened head (v{}) does not commit \
+                 this wallet's Regev key",
+                balance_state.state_version
+            ));
+        }
+        let recipient = head.recipient();
+        let witness = PostCloseClaimProver::build_witness(
+            true,
+            balance_state,
+            slot,
+            receiver_pk,
+            receiver_sk,
+            receiver_pk_g,
+            recipient,
+            close_intent_digest,
+            source,
+            // The late binding opens no accumulator leaf and verifies no Regev proof.
+            &IncrementalMerkleTree::<Bytes32>::new(SETTLED_TX_ACCUMULATOR_HEIGHT),
+            0,
+            RegevSecurityLevel::Production,
+        )?;
+        let recipient_binding = self.binding.prove(&witness)?;
+        self.binding
+            .vd()
+            .verify(recipient_binding.clone())
+            .map_err(|e| {
+                WalletError(format!(
+                    "late recipient binding self-verification failed: {e:?}"
+                ))
+            })?;
+        let signed_head = match *head {
+            LateRecipientHead::Closed { .. } => None,
+            LateRecipientHead::Signed { head, .. } => {
+                let prover = self.signed_head();
+                let proof = match aggregate {
+                    Some(artifact) => {
+                        prover.prove_from_aggregate(&head.record, &head.state, artifact)?
+                    }
+                    None => prover.prove(&head.record, &head.state)?,
+                };
+                Some(LateSignedHeadArtifact {
+                    state_digest: head.state.digest,
+                    member_set_commitment: registered_member_set_commitment(&head.record)?,
+                    proof: proof.to_bytes(),
+                })
+            }
+        };
+        Ok(LateRecipientBindingArtifact {
+            format_version: LateRecipientBindingArtifact::FORMAT_VERSION,
+            channel_id: balance_state.channel_id,
+            close_intent_digest,
+            incoming_tx_hash: witness.public_inputs.incoming_tx_hash,
+            head_balance_state_h1: balance_state.h1(),
+            slot: slot as u32,
+            recipient,
+            recipient_binding_proof: recipient_binding.to_bytes(),
+            signed_head,
+        })
     }
 }
 
@@ -6957,6 +7852,14 @@ struct BlockFixture {
     tx_tree_root: String,
     key_ids: Vec<u32>,
     block_number: u64,
+    /// The `headDigests[i]` argument of `IntmaxRollup.postBlockAndSubmitWithHeads` for this
+    /// block: the IMCH digest of the head its members N-of-N signed, zero for a block that
+    /// applies no member signature.
+    ///
+    /// SECURITY (Immunefi #104962): the validity proof sealed the block hash chain of every
+    /// signing block with exactly this digest, so `finalize` accepts the batch only when the
+    /// post hands L1 the same value. Pulled from the generator that built the proof's witness.
+    head_digest: String,
 }
 
 #[derive(Serialize)]
@@ -7675,6 +8578,10 @@ pub fn build_channel_withdrawal(
                 tx_tree_root: block.tx_tree_root.to_string(),
                 key_ids: block.key_ids.clone(),
                 block_number: block_idx,
+                head_digest: guard
+                    .posted_head_digest(block_number)
+                    .unwrap_or_default()
+                    .to_string(),
             });
         }
         v
@@ -9529,6 +10436,124 @@ mod delegate_send_tests {
             .expect("a close proof built without any key material must verify");
     }
 
+    /// Immunefi #104962, wallet level: a party that holds the posted head but NOT one member
+    /// signature over it (the co-signer withheld) still builds a close proof, in posted-head
+    /// mode, and that proof can never be mistaken for a signature-mode one.
+    ///
+    ///   * `build_full_witness_for_posted_head` needs no signature and no key: the state carries an
+    ///     EMPTY signature list here.
+    ///   * The proof exposes the posted block number in limbs 65..66, the head's own digest and the
+    ///     REGISTERED member set (the same vector a signature-mode proof of the channel commits
+    ///     to), so L1's strict binder and the record check pin it.
+    ///   * The same witness is unprovable in signature mode: the filler aggregate is not the
+    ///     registered set's.
+    ///
+    /// HEAVY: builds the balance + close circuits and proves a close.
+    #[cfg_attr(debug_assertions, ignore = "run with --release")]
+    #[test]
+    fn posted_head_close_proves_without_any_member_signature() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        use crate::{
+            circuits::{
+                balance::{balance_processor::BalanceProcessor, spend_circuit::SpendCircuit},
+                channel::close_pis::{CHANNEL_CLOSE_PUBLIC_INPUTS_LEN, ChannelClosePublicInputs},
+            },
+            common::{channel_id::ChannelId, salt::Salt},
+            utils::conversion::ToU64 as _,
+        };
+
+        const POSTED_BLOCK: u64 = 7;
+        let channel = 29u32;
+        let (record, state): (ChannelRecord, ChannelState) = {
+            let mut rng = StdRng::seed_from_u64(0x0104_962);
+            let keys: Vec<MemberKeys> = (0..3).map(|_| MemberKeys::generate(&mut rng)).collect();
+            let members: Vec<MemberInfo> = keys
+                .iter()
+                .enumerate()
+                .map(|(i, k)| member_info(i as u32, k))
+                .collect();
+            let record = build_record(channel, &members, 0, 0).expect("record");
+            let encs: Vec<RegevCiphertext> = keys
+                .iter()
+                .map(|k| encrypt_amount(&mut rng, &k.regev_pk, 10).unwrap().0)
+                .collect();
+            let pkds: Vec<Bytes32> = members
+                .iter()
+                .map(|m| Bytes32::from(m.regev_pk.poseidon_digest()))
+                .collect();
+            // Nobody signs: the head reaches the prover with no member signature at all.
+            let state = assemble_genesis_state(&record, &encs, &pkds, &test_recipients(3), 30)
+                .expect("genesis");
+            assert!(state.member_signatures.is_empty());
+            (record, state)
+        };
+
+        let spend = SpendCircuit::<F, C, D>::new();
+        let bp = BalanceProcessor::<F, C, D>::new(&spend.data.verifier_data());
+        let balance_proof = bp
+            .prove_initial(
+                ChannelId::new(channel as u64).unwrap(),
+                Salt::rand(&mut rand::thread_rng()),
+            )
+            .expect("genesis balance proof");
+        let prover = CloseProver::new(&bp.balance_vd());
+
+        // Signature mode has nothing to work with.
+        assert!(
+            prover
+                .build_full_witness_from_signatures(
+                    &record,
+                    &state,
+                    &state.member_signatures,
+                    balance_proof.clone()
+                )
+                .is_err(),
+            "signature mode must not build a witness without the member signatures"
+        );
+
+        let witness = prover
+            .build_full_witness_for_posted_head(&record, &state, balance_proof)
+            .expect("posted-head close witness");
+        assert!(
+            prover.prove_posted_head(&witness, 0).is_err(),
+            "block number 0 selects signature mode"
+        );
+        // The filler aggregate is not the registered members': signature mode refuses it.
+        let by_signatures = catch_unwind(AssertUnwindSafe(|| prover.prove(&witness)));
+        assert!(
+            by_signatures.is_err() || by_signatures.unwrap().is_err(),
+            "a posted-head witness must be unprovable in signature mode"
+        );
+
+        let proof = prover
+            .prove_posted_head(&witness, POSTED_BLOCK)
+            .expect("posted-head close proof");
+        prover
+            .close_vd()
+            .verify(proof.clone())
+            .expect("posted-head close proof verifies");
+        let pis = ChannelClosePublicInputs::from_u64_slice(
+            &proof.public_inputs[..CHANNEL_CLOSE_PUBLIC_INPUTS_LEN].to_u64_vec(),
+        )
+        .expect("close public inputs");
+        assert_eq!(
+            pis.snapshot_medium_block_number, POSTED_BLOCK,
+            "limbs 65..66 mark the proof as posted-head mode"
+        );
+        assert_eq!(pis.final_channel_state_digest, state.digest);
+        assert_eq!(pis.member_count, 3);
+        // The witness lists the REGISTERED keys (the circuit commits to exactly this vector).
+        assert_eq!(
+            witness
+                .member_auth
+                .iter()
+                .map(|auth| auth.pk_g)
+                .collect::<Vec<_>>(),
+            record.member_pk_gs[..3].to_vec()
+        );
+    }
+
     /// Build a withdrawal claim for the closed channel's slot 0 through `WithdrawalClaimProver` and
     /// verify it. The amount is DERIVED by decrypting the slot ciphertext, and the circuit binds
     /// amount==decryption, so this also checks no over-claim. HEAVY (builds + proves the claim).
@@ -9827,158 +10852,34 @@ mod delegate_send_tests {
     #[cfg_attr(debug_assertions, ignore = "run with --release")]
     #[test]
     fn a3_post_close_claim_prover_builds_and_verifies() {
-        use crate::{
-            common::{
-                balance_state::{BalanceState, tx_leaf_hash},
-                channel::{
-                    ChannelProofEnvelope, InterChannelTx, MerkleInclusionProof, ProofBackend,
-                    ReceiverBalanceDelta, SignedSmallBlock, SmallBlockRootMessage,
-                    TransitionProofRole,
-                },
-                channel_id::ChannelId,
-            },
-            ethereum_types::{address::Address, u256::U256},
-            regev::{RegevSecurityLevel, channel_keygen},
-            utils::trees::incremental_merkle_tree::IncrementalMerkleTree,
+        // Immunefi #104981: the builder takes the sender's DESCRIPTOR and verifies its E-2 proof
+        // for (delta, public amount, receiver key) before the secret key is used, so the source
+        // tx of this test carries a real decrypted E-2 (the scene is shared with the light
+        // `post_close_claim_secret_key_tests`).
+        use super::post_close_claim_secret_key_tests::{
+            TOKEN_INDEX as claim_token_index, honest_send, keys, scene,
         };
 
-        let mut rng = StdRng::seed_from_u64(0x9c105e);
-        let (receiver_pk, receiver_sk) = channel_keygen(&mut rng);
-        let (other_pk, _) = channel_keygen(&mut rng);
-        let (sender_pk, _) = channel_keygen(&mut rng);
-        let amount = 21u64;
-        let (delta_ct, _) = encrypt_amount(&mut rng, &receiver_pk, amount).unwrap();
-        let (sender_delta_ct, _) = encrypt_amount(&mut rng, &sender_pk, 5).unwrap();
-        let (slot1_ct, _) = encrypt_amount(&mut rng, &other_pk, 3).unwrap();
-        let receiver_pk_g = Bytes32::from_u32_slice(&[11, 0, 0, 0, 0, 0, 0, 0]).unwrap();
-        let source_pk_g = Bytes32::from_u32_slice(&[10, 0, 0, 0, 0, 0, 0, 0]).unwrap();
-        let closed_channel_id = ChannelId::new(7).unwrap();
-        let source_channel_id = ChannelId::new(5).unwrap();
-        let close_intent_digest = Bytes32::from_u32_slice(&[1, 0, 0, 0, 0, 0, 0, 0]).unwrap();
-        let tx_tree_root = Bytes32::from_u32_slice(&[4, 0, 0, 0, 0, 0, 0, 0]).unwrap();
-
-        let receiver_regev_pk_digest = Bytes32::from(receiver_pk.poseidon_digest());
-        let tx_leaf = tx_leaf_hash(
-            source_pk_g,
-            sender_delta_ct.digest(),
-            receiver_pk_g,
-            receiver_regev_pk_digest,
-            delta_ct.digest(),
-        );
-        // TM-16 / Phase 5a: a NON-GENESIS token (base 55, destination registry slot 1) — the
-        // anchored tx_hash carries the token in ids limb 5 and the claim PI must expose it.
-        let claim_token_index = 55u32;
-        let tx_hash = inter_channel_tx_hash(
-            source_channel_id,
-            closed_channel_id,
-            claim_token_index,
-            tx_tree_root,
-            tx_leaf,
-        );
-
-        let mut accumulator = IncrementalMerkleTree::<Bytes32>::new(SETTLED_TX_ACCUMULATOR_HEIGHT);
-        // The fund import absorbs the IMUI-tagged UNAPPLIED leaf, not the raw tx_hash; a residual
-        // claim opens exactly that entry (the raw hash is what a bundle apply swaps in).
-        accumulator.push(crate::common::balance_state::unapplied_incoming_leaf(
-            tx_hash,
-        ));
-        accumulator.push(Bytes32::from_u32_slice(&[77, 0, 0, 0, 0, 0, 0, 0]).unwrap());
-        let incoming_tx_index = 0u64;
-        let accumulator_root = Bytes32::from(accumulator.get_root());
-
-        let source_tx = InterChannelTx {
-            tx_inclusion_proof: MerkleInclusionProof {
-                siblings: vec![],
-                leaf_index: U256::default(),
-            },
-            signed_small_block: SignedSmallBlock {
-                message: SmallBlockRootMessage {
-                    channel_id: source_channel_id,
-                    bp_member_slot: 0,
-                    bp_pk_g: source_pk_g,
-                    small_block_number: 1,
-                    prev_small_block_root: Bytes32::default(),
-                    tx_tree_root,
-                    state_commitment_root: Bytes32::default(),
-                    medium_epoch_hint: 3,
-                    close_freeze_nonce: 0,
-                },
-                signatures: vec![],
-                aggregated_signature_proof: vec![1],
-                medium_block_number: 3,
-                confirmation_proof: vec![2],
-            },
-            sender_delta_ct: sender_delta_ct.clone(),
-            source_channel_id,
-            destination_channel_id: closed_channel_id,
-            token_index: claim_token_index,
-            destination_base_transfer_salt: Salt::default(),
-            base_nonce: 1,
-            source_pk_g,
-            seal: Bytes32::default(),
-            tx_hash,
-            intmax_transfer_commitment: Bytes32::default(),
-            recipient_memo: vec![1, 2],
-            receiver_deltas: vec![ReceiverBalanceDelta {
-                receiver_pk_g,
-                receiver_regev_pk_digest,
-                amount: delta_ct.clone(),
-            }],
-            channel_update_zkp: ChannelProofEnvelope {
-                role: TransitionProofRole::ChannelStateUpdate,
-                backend: ProofBackend::Plonky3,
-                proof: vec![3],
-            },
-            transport_proof: vec![5],
-            sender_hash_sig: Vec::new(),
-            sender_pk_b: Bytes32::default(),
-        };
-
-        let final_balance_state = BalanceState {
-            channel_id: closed_channel_id,
-            member_count: 2,
-            delegate_count: 0,
-            enc_balances: BalanceState::pad_enc_balances_token0(&[delta_ct.clone(), slot1_ct]),
-            regev_pk_digests: BalanceState::pad_regev_pk_digests(&[
-                Bytes32::from(receiver_pk.poseidon_digest()),
-                Bytes32::from(other_pk.poseidon_digest()),
-            ]),
-            // B-1b: the receiver's (slot 0) leaf-bound exit address = the claim recipient below.
-            recipients: BalanceState::pad_recipients(&[
-                Address::from_u32_slice(&[1, 2, 3, 4, 5]).unwrap(),
-                Address::from_u32_slice(&[21, 22, 23, 24, 25]).unwrap(),
-            ]),
-            settled_tx_chain: Bytes32::default(),
-            settled_tx_accumulator_root: accumulator_root,
-            state_version: 9,
-            pending_adds: BalanceState::pad_pending_adds_token0(&[0, 0]),
-            // TM-16: two-token destination registry — the incoming tx's base token (55) sits at
-            // local slot 1 (non-genesis).
-            token_registry: {
-                let mut registry = BalanceState::single_token_registry(0);
-                registry[1] = claim_token_index;
-                registry
-            },
-            token_count: 2,
-        };
-
-        let recipient = Address::from_u32_slice(&[1, 2, 3, 4, 5]).unwrap();
+        let keys = keys();
+        let sent = honest_send(&keys, 21);
+        let scene = scene(&keys, &sent);
         let prover = PostCloseClaimProver::new();
         let witness = prover
             .build_full_witness(
-                &final_balance_state,
+                &scene.final_balance_state,
                 0,
-                &receiver_pk,
-                &receiver_sk,
-                receiver_pk_g,
-                recipient,
-                close_intent_digest,
-                &source_tx,
-                &accumulator,
-                incoming_tx_index,
+                &keys.receiver_pk,
+                &keys.receiver_sk,
+                scene.receiver_pk_g,
+                scene.recipient,
+                scene.close_intent_digest,
+                &scene.source,
+                &scene.accumulator,
+                scene.incoming_tx_index,
                 RegevSecurityLevel::Test,
             )
             .expect("post-close claim witness");
+        assert_eq!(witness.public_inputs.amount, sent.amount);
         // TM-16: the builder exposes the DESCRIPTOR's base token (no caller choice).
         assert_eq!(witness.public_inputs.token_index, claim_token_index);
         let proof = prover.prove(&witness).expect("post-close claim proof");
@@ -13235,5 +14136,883 @@ mod member_set_update_tests {
             .map(F::from_canonical_u64)
             .collect();
         assert_eq!(proof.public_inputs, expected_pis);
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────────────────────
+// Immunefi #104981: the post-close / late-incoming claim builder must not turn a sender-chosen
+// "delta" into a predicate on the receiver's Regev secret key. Light tests: Regev STARKs at the
+// test level and native witness building only; no plonky2 circuit is built here.
+// ─────────────────────────────────────────────────────────────────────────────────────────────
+#[cfg(test)]
+pub(crate) mod post_close_claim_secret_key_tests {
+    use rand010::{SeedableRng as _, rngs::StdRng};
+
+    use super::*;
+    use crate::{
+        circuits::channel::decryption_gadget::build_key_binding_witness,
+        common::{
+            balance_state::{tx_leaf_hash, unapplied_incoming_leaf},
+            channel::{
+                ChannelProofEnvelope, InterChannelTx, MerkleInclusionProof, ProofBackend,
+                ReceiverBalanceDelta, SignedSmallBlock, SmallBlockRootMessage, TransitionProofRole,
+            },
+        },
+        constants::TX_TREE_HEIGHT,
+        regev::{REGEV_N, REGEV_PLAIN_BITS, REGEV_Q},
+    };
+
+    const LEVEL: RegevSecurityLevel = RegevSecurityLevel::Test;
+    /// A NON-GENESIS base token at the closed channel's registry slot 1 (TM-16).
+    pub(crate) const TOKEN_INDEX: u32 = 55;
+
+    pub(crate) struct Keys {
+        pub receiver_pk: RegevPk,
+        pub receiver_sk: RegevSk,
+        pub other_pk: RegevPk,
+        pub other_sk: RegevSk,
+        pub sender_pk: RegevPk,
+        pub sender_sk: RegevSk,
+    }
+
+    pub(crate) fn keys() -> Keys {
+        let mut rng = StdRng::seed_from_u64(0x9c105e);
+        let (receiver_pk, receiver_sk) = channel_keygen(&mut rng);
+        let (other_pk, other_sk) = channel_keygen(&mut rng);
+        let (sender_pk, sender_sk) = channel_keygen(&mut rng);
+        Keys {
+            receiver_pk,
+            receiver_sk,
+            other_pk,
+            other_sk,
+            sender_pk,
+            sender_sk,
+        }
+    }
+
+    /// What the sending channel signed and shipped: the four E-2 ciphertexts, the PUBLIC amount
+    /// of the base transfer and the E-2 proof bytes.
+    #[derive(Clone)]
+    pub(crate) struct Sent {
+        pub amount: u64,
+        pub before: RegevCiphertext,
+        pub after: RegevCiphertext,
+        pub sender_delta: RegevCiphertext,
+        pub receiver_delta: RegevCiphertext,
+        pub e2_proof: Vec<u8>,
+    }
+
+    /// An honest inter-channel debit of `amount` to the receiver, with its real decrypted E-2.
+    pub(crate) fn honest_send(keys: &Keys, amount: u64) -> Sent {
+        let mut rng = StdRng::seed_from_u64(0xE2 ^ amount);
+        let balance = 100 + amount;
+        let (before, _) = encrypt_amount(&mut rng, &keys.sender_pk, balance).unwrap();
+        let (after, after_w) = encrypt_amount(&mut rng, &keys.sender_pk, balance - amount).unwrap();
+        let (sender_delta, sender_delta_w) =
+            encrypt_amount(&mut rng, &keys.sender_pk, amount).unwrap();
+        let (receiver_delta, receiver_delta_w) =
+            encrypt_amount(&mut rng, &keys.receiver_pk, amount).unwrap();
+        let e2_proof = prove_channel_update_decrypted(
+            LEVEL,
+            &keys.sender_pk,
+            &keys.sender_sk,
+            &keys.receiver_pk,
+            &before,
+            (&after, &after_w),
+            (&sender_delta, &sender_delta_w),
+            (&receiver_delta, &receiver_delta_w),
+            amount,
+            TOKEN_INDEX,
+        )
+        .unwrap();
+        Sent {
+            amount,
+            before,
+            after,
+            sender_delta,
+            receiver_delta,
+            e2_proof,
+        }
+    }
+
+    /// The report's probe for key coefficient `t`: `c1 = 2·x^((n − t) mod n)`,
+    /// `c2[0] = Δ/2 + off`, every other coefficient 0. Not an encryption; it decodes to 1 or 0
+    /// depending on `s[t]`.
+    fn key_probe_delta(t: usize, off: i64) -> RegevCiphertext {
+        let half_delta = (REGEV_Q >> REGEV_PLAIN_BITS) as i64 / 2;
+        let mut c1 = vec![0u32; REGEV_N];
+        c1[(REGEV_N - t) % REGEV_N] = 2;
+        let mut c2 = vec![0u32; REGEV_N];
+        c2[0] = (half_delta + off) as u32;
+        RegevCiphertext { c1, c2 }
+    }
+
+    /// The receiver's side of one transfer: a closed two-slot channel (receiver in slot 0) whose
+    /// accumulator holds the transfer as an unapplied incoming leaf, and the sender's descriptor.
+    pub(crate) struct Scene {
+        pub receiver_pk_g: Bytes32,
+        pub recipient: Address,
+        pub close_intent_digest: Bytes32,
+        pub final_balance_state: BalanceState,
+        pub accumulator: IncrementalMerkleTree<Bytes32>,
+        pub incoming_tx_index: u64,
+        pub source: InterChannelTransferDescriptor,
+    }
+
+    pub(crate) fn scene(keys: &Keys, sent: &Sent) -> Scene {
+        let receiver_pk_g = Bytes32::from_u32_slice(&[11, 0, 0, 0, 0, 0, 0, 0]).unwrap();
+        let source_pk_g = Bytes32::from_u32_slice(&[10, 0, 0, 0, 0, 0, 0, 0]).unwrap();
+        let closed_channel_id = ChannelId::new(7).unwrap();
+        let source_channel_id = ChannelId::new(5).unwrap();
+        let close_intent_digest = Bytes32::from_u32_slice(&[1, 0, 0, 0, 0, 0, 0, 0]).unwrap();
+        let tx_tree_root = Bytes32::from_u32_slice(&[4, 0, 0, 0, 0, 0, 0, 0]).unwrap();
+        let recipient = Address::from_u32_slice(&[1, 2, 3, 4, 5]).unwrap();
+
+        let receiver_regev_pk_digest = Bytes32::from(keys.receiver_pk.poseidon_digest());
+        let tx_leaf = tx_leaf_hash(
+            source_pk_g,
+            sent.sender_delta.digest(),
+            receiver_pk_g,
+            receiver_regev_pk_digest,
+            sent.receiver_delta.digest(),
+        );
+        // TM-16: the anchored tx_hash carries the base token in ids limb 5.
+        let tx_hash = inter_channel_tx_hash(
+            source_channel_id,
+            closed_channel_id,
+            TOKEN_INDEX,
+            tx_tree_root,
+            tx_leaf,
+        );
+
+        let mut accumulator = IncrementalMerkleTree::<Bytes32>::new(SETTLED_TX_ACCUMULATOR_HEIGHT);
+        // The fund import absorbs the IMUI-tagged UNAPPLIED leaf, not the raw tx_hash; a residual
+        // claim opens exactly that entry (the raw hash is what a bundle apply swaps in).
+        accumulator.push(unapplied_incoming_leaf(tx_hash));
+        accumulator.push(Bytes32::from_u32_slice(&[77, 0, 0, 0, 0, 0, 0, 0]).unwrap());
+
+        let inter_channel_tx = InterChannelTx {
+            tx_inclusion_proof: MerkleInclusionProof {
+                siblings: vec![],
+                leaf_index: U256::default(),
+            },
+            signed_small_block: SignedSmallBlock {
+                message: SmallBlockRootMessage {
+                    channel_id: source_channel_id,
+                    bp_member_slot: 0,
+                    bp_pk_g: source_pk_g,
+                    small_block_number: 1,
+                    prev_small_block_root: Bytes32::default(),
+                    tx_tree_root,
+                    state_commitment_root: Bytes32::default(),
+                    medium_epoch_hint: 3,
+                    close_freeze_nonce: 0,
+                },
+                signatures: vec![],
+                aggregated_signature_proof: vec![1],
+                medium_block_number: 3,
+                confirmation_proof: vec![2],
+            },
+            sender_delta_ct: sent.sender_delta.clone(),
+            source_channel_id,
+            destination_channel_id: closed_channel_id,
+            token_index: TOKEN_INDEX,
+            destination_base_transfer_salt: Salt::default(),
+            base_nonce: 1,
+            source_pk_g,
+            seal: Bytes32::default(),
+            tx_hash,
+            intmax_transfer_commitment: Bytes32::default(),
+            recipient_memo: vec![1, 2],
+            receiver_deltas: vec![ReceiverBalanceDelta {
+                receiver_pk_g,
+                receiver_regev_pk_digest,
+                amount: sent.receiver_delta.clone(),
+            }],
+            channel_update_zkp: ChannelProofEnvelope {
+                role: TransitionProofRole::ChannelStateUpdate,
+                backend: ProofBackend::Plonky3,
+                proof: sent.e2_proof.clone(),
+            },
+            transport_proof: vec![],
+            sender_hash_sig: Vec::new(),
+            sender_pk_b: Bytes32::default(),
+        };
+        let source = InterChannelTransferDescriptor {
+            source_channel_id,
+            destination_channel_id: closed_channel_id,
+            recipient_slot: 0,
+            amount: sent.amount,
+            tx_hash,
+            tx_tree_root,
+            source_pk_g,
+            receiver_pk_g,
+            destination_base_transfer_salt: Salt::default(),
+            source_pk: keys.sender_pk.clone(),
+            receiver_pk: keys.receiver_pk.clone(),
+            sender_before_ct: sent.before.clone(),
+            sender_after_ct: sent.after.clone(),
+            sender_delta_ct: sent.sender_delta.clone(),
+            receiver_delta: sent.receiver_delta.clone(),
+            inter_channel_tx,
+            // The TxV2 leg is the base-layer inclusion; the claim builder does not read it.
+            tx_v2: TxV2::default(),
+            tx_v2_merkle_proof: TxV2MerkleProof::dummy(TX_TREE_HEIGHT),
+        };
+
+        let (slot1_ct, _) =
+            encrypt_amount(&mut StdRng::seed_from_u64(0x5107), &keys.other_pk, 3).unwrap();
+        let final_balance_state = BalanceState {
+            channel_id: closed_channel_id,
+            member_count: 2,
+            delegate_count: 0,
+            enc_balances: BalanceState::pad_enc_balances_token0(&[
+                sent.receiver_delta.clone(),
+                slot1_ct,
+            ]),
+            regev_pk_digests: BalanceState::pad_regev_pk_digests(&[
+                receiver_regev_pk_digest,
+                Bytes32::from(keys.other_pk.poseidon_digest()),
+            ]),
+            // B-1b: the receiver's (slot 0) leaf-bound exit address = the claim recipient.
+            recipients: BalanceState::pad_recipients(&[
+                recipient,
+                Address::from_u32_slice(&[21, 22, 23, 24, 25]).unwrap(),
+            ]),
+            settled_tx_chain: Bytes32::default(),
+            settled_tx_accumulator_root: Bytes32::from(accumulator.get_root()),
+            state_version: 9,
+            pending_adds: BalanceState::pad_pending_adds_token0(&[0, 0]),
+            // TM-16: two-token destination registry — the incoming tx's base token (55) sits at
+            // local slot 1 (non-genesis).
+            token_registry: {
+                let mut registry = BalanceState::single_token_registry(0);
+                registry[1] = TOKEN_INDEX;
+                registry
+            },
+            token_count: 2,
+        };
+        Scene {
+            receiver_pk_g,
+            recipient,
+            close_intent_digest,
+            final_balance_state,
+            accumulator,
+            incoming_tx_index: 0,
+            source,
+        }
+    }
+
+    fn build(
+        late_binding: bool,
+        keys: &Keys,
+        scene: &Scene,
+        receiver_sk: &RegevSk,
+    ) -> WResult<PostCloseClaimFullWitness> {
+        PostCloseClaimProver::build_witness(
+            late_binding,
+            &scene.final_balance_state,
+            0,
+            &keys.receiver_pk,
+            receiver_sk,
+            scene.receiver_pk_g,
+            scene.recipient,
+            scene.close_intent_digest,
+            &scene.source,
+            &scene.accumulator,
+            scene.incoming_tx_index,
+            LEVEL,
+        )
+    }
+
+    /// The report's probes over coefficients holding each of `-1`, `0`, `+1` (and `t = 0`, whose
+    /// sign is flipped), with both query offsets. Returns `(probe, what it decodes to natively)`.
+    fn probes(sk: &RegevSk) -> Vec<(RegevCiphertext, u64)> {
+        let find = |v: i8| (1..REGEV_N).find(|&t| sk.s[t] == v).unwrap();
+        let mut out = Vec::new();
+        for t in [0, find(-1), find(0), find(1)] {
+            for off in [1i64, -1] {
+                let ct = key_probe_delta(t, off);
+                let decoded = decrypt_amount(sk, &ct).unwrap();
+                out.push((ct, decoded));
+            }
+        }
+        // The probes ARE a distinguisher for whoever decrypts them: both outcomes occur.
+        assert!(out.iter().any(|(_, d)| *d == 1) && out.iter().any(|(_, d)| *d == 0));
+        out
+    }
+
+    /// Immunefi #104981, decrypting (residual) lane. The sender ships the report's probe as the
+    /// receiver delta of a 1-unit transfer — with no proof, with garbage, or with a VALID E-2
+    /// proof it made for a different (honest) delta. The builder refuses every one of them with
+    /// the same fixed error, whichever coefficient is probed and whatever the probe would decode
+    /// to, and it does so before any secret-key operation: the outcome is identical for the real
+    /// key, for another key and for a malformed key that `decrypt_amount` / the E-3 prover would
+    /// reject on sight.
+    #[cfg_attr(debug_assertions, ignore = "run with --release")]
+    #[test]
+    fn residual_claim_refuses_a_probe_delta_before_any_secret_key_operation() {
+        let keys = keys();
+        let honest = honest_send(&keys, 1);
+        let malformed_sk = RegevSk { s: Vec::new() };
+        assert!(decrypt_amount(&malformed_sk, &honest.receiver_delta).is_err());
+
+        let mut outcomes = std::collections::BTreeSet::new();
+        let mut refused = 0usize;
+        for (probe, _decodes_to) in probes(&keys.receiver_sk) {
+            for e2_proof in [Vec::new(), vec![3], honest.e2_proof.clone()] {
+                let sent = Sent {
+                    receiver_delta: probe.clone(),
+                    e2_proof,
+                    ..honest.clone()
+                };
+                let scene = scene(&keys, &sent);
+                for sk in [&keys.receiver_sk, &keys.other_sk, &malformed_sk] {
+                    let error = build(false, &keys, &scene, sk)
+                        .err()
+                        .expect("a delta without a valid E-2 proof must be refused");
+                    outcomes.insert(error.0);
+                    refused += 1;
+                }
+            }
+        }
+        assert_eq!(refused, 8 * 3 * 3);
+        assert_eq!(
+            outcomes.into_iter().collect::<Vec<_>>(),
+            vec![RECEIVER_DELTA_E2_REFUSED.to_string()],
+            "one outcome for every probe, proof and key"
+        );
+    }
+
+    /// The E-2 gate binds the exact (delta, amount, key) triple: an honest delta is refused, with
+    /// the same error, when the descriptor states another amount, when the proof was made for
+    /// another receiver key, and when the claimant is not the key the proof names.
+    #[cfg_attr(debug_assertions, ignore = "run with --release")]
+    #[test]
+    fn residual_claim_binds_the_e2_proof_to_the_delta_the_amount_and_the_key() {
+        let keys = keys();
+        let honest = honest_send(&keys, 21);
+
+        let wrong_amount = Sent {
+            amount: 22,
+            ..honest.clone()
+        };
+        let error = build(
+            false,
+            &keys,
+            &scene(&keys, &wrong_amount),
+            &keys.receiver_sk,
+        )
+        .err()
+        .expect("another amount");
+        assert_eq!(error.0, RECEIVER_DELTA_E2_REFUSED);
+
+        // A proof for the same amount under ANOTHER recipient key (slot 1's).
+        let to_other = Keys {
+            receiver_pk: keys.other_pk.clone(),
+            receiver_sk: keys.other_sk.clone(),
+            other_pk: keys.receiver_pk.clone(),
+            other_sk: keys.receiver_sk.clone(),
+            sender_pk: keys.sender_pk.clone(),
+            sender_sk: keys.sender_sk.clone(),
+        };
+        let for_other_key = honest_send(&to_other, 21);
+        let error = build(
+            false,
+            &keys,
+            &scene(&keys, &for_other_key),
+            &keys.receiver_sk,
+        )
+        .err()
+        .expect("another key");
+        assert_eq!(error.0, RECEIVER_DELTA_E2_REFUSED);
+    }
+
+    /// The honest transfer still claims on the decrypting lane, and the amount is the public one.
+    #[cfg_attr(debug_assertions, ignore = "run with --release")]
+    #[test]
+    fn residual_claim_with_a_verified_e2_proof_builds() {
+        let keys = keys();
+        let honest = honest_send(&keys, 21);
+        let scene = scene(&keys, &honest);
+        let witness = build(false, &keys, &scene, &keys.receiver_sk).expect("honest claim");
+        assert_eq!(witness.public_inputs.amount, 21);
+        assert_eq!(witness.public_inputs.token_index, TOKEN_INDEX);
+        assert_eq!(witness.delta_c1, honest.receiver_delta.c1);
+        assert_eq!(witness.delta_c2, honest.receiver_delta.c2);
+    }
+
+    /// A delta that is not even a canonical ciphertext is an ordinary error on both lanes (the
+    /// digest the claim hashes asserts canonical form), for the real key and a malformed one alike.
+    #[cfg_attr(debug_assertions, ignore = "run with --release")]
+    #[test]
+    fn a_malformed_delta_is_an_error_before_any_secret_key_operation() {
+        let keys = keys();
+        let honest = honest_send(&keys, 1);
+        let malformed_sk = RegevSk { s: Vec::new() };
+        let mut non_canonical = honest.receiver_delta.clone();
+        non_canonical.c2[0] = REGEV_Q;
+        let mut short = honest.receiver_delta.clone();
+        short.c1.pop();
+        for receiver_delta in [non_canonical, short] {
+            // The scene would hash the delta; keep the honest one there and swap it afterwards.
+            let mut scene = scene(&keys, &honest);
+            scene.source.inter_channel_tx.receiver_deltas[0].amount = receiver_delta.clone();
+            scene.source.receiver_delta = receiver_delta;
+            let mut outcomes = std::collections::BTreeSet::new();
+            for late_binding in [false, true] {
+                for sk in [&keys.receiver_sk, &malformed_sk] {
+                    let error = build(late_binding, &keys, &scene, sk)
+                        .err()
+                        .expect("a malformed delta is refused");
+                    assert!(error.0.starts_with("post-close claim: malformed delta"));
+                    outcomes.insert(error.0);
+                }
+            }
+            assert_eq!(outcomes.len(), 1);
+        }
+    }
+
+    /// Immunefi #104981, late lane. The late binding has no decryption, so the builder never
+    /// lets the secret key meet the delta: every probe — whatever coefficient it targets,
+    /// whatever it would decode to, with or without any E-2 proof — yields a claim witness for
+    /// the PUBLIC base amount, and the secret-dependent part of that witness (the key-binding
+    /// witness of the late circuit) is the same for all of them. Nothing observable separates one
+    /// probe from another, so the claims reveal nothing about the key.
+    #[cfg_attr(debug_assertions, ignore = "run with --release")]
+    #[test]
+    fn late_claim_is_built_from_public_data_and_never_decrypts_the_delta() {
+        let keys = keys();
+        let honest = honest_send(&keys, 1);
+        let reference = build_key_binding_witness(
+            &keys.receiver_pk.a,
+            &keys.receiver_pk.b,
+            &keys.receiver_sk.s,
+        )
+        .expect("the receiver's key pair");
+
+        let mut digests = std::collections::BTreeSet::new();
+        for (probe, _decodes_to) in probes(&keys.receiver_sk) {
+            for e2_proof in [Vec::new(), honest.e2_proof.clone()] {
+                let sent = Sent {
+                    receiver_delta: probe.clone(),
+                    e2_proof,
+                    ..honest.clone()
+                };
+                let scene = scene(&keys, &sent);
+                let witness = build(true, &keys, &scene, &keys.receiver_sk)
+                    .expect("a late claim does not depend on the delta");
+                // The public base amount, not a decryption result.
+                assert_eq!(witness.public_inputs.amount, 1);
+                assert_eq!(witness.public_inputs.recipient, scene.recipient);
+                // No ciphertext reaches the circuit; only its digest (the tx-leaf wing limb).
+                assert!(witness.delta_c1.is_empty() && witness.delta_c2.is_empty());
+                assert_eq!(witness.receiver_delta_digest, probe.digest());
+                digests.insert(witness.receiver_delta_digest.to_string());
+                // Everything the late circuit computes from the secret key.
+                let key_binding =
+                    build_key_binding_witness(&witness.regev_a, &witness.regev_b, &witness.regev_s)
+                        .expect("key-binding witness");
+                assert_eq!(key_binding, reference);
+            }
+        }
+        assert_eq!(digests.len(), 8, "eight distinct probes were claimed alike");
+
+        // An honest late payment takes the same path.
+        let witness = build(true, &keys, &scene(&keys, &honest), &keys.receiver_sk).unwrap();
+        assert_eq!(witness.public_inputs.amount, 1);
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────────────────────
+// Immunefi #105082: which head a late recipient binding opens, and the signed-head prover.
+// The head-choice tests sign real heads natively and build no circuit.
+// ─────────────────────────────────────────────────────────────────────────────────────────────
+#[cfg(test)]
+pub(crate) mod late_recipient_head_tests {
+    use rand010::{SeedableRng as _, rngs::StdRng};
+
+    use super::*;
+    use crate::{
+        circuits::channel::signed_head_circuit::SignedHeadPublicInputs,
+        common::balance_state::zero_ciphertext, utils::conversion::ToU64 as _,
+    };
+
+    pub(crate) const CHANNEL: u32 = 7;
+
+    pub(crate) fn word(value: u32) -> Bytes32 {
+        Bytes32::from_u32_slice(&[value; 8]).unwrap()
+    }
+
+    /// The three co-signers of channel 7 (slots 0..3).
+    pub(crate) fn cosigners() -> Vec<MemberKeys> {
+        let mut rng = StdRng::seed_from_u64(0x105082);
+        (0..3).map(|_| MemberKeys::generate(&mut rng)).collect()
+    }
+
+    /// A participant that is not a co-signer: its identities, Regev key and L1 exit address.
+    #[derive(Clone)]
+    pub(crate) struct Payee {
+        pub pk_g: Bytes32,
+        pub pk_b: Bytes32,
+        pub regev_pk: RegevPk,
+        pub recipient: Address,
+    }
+
+    pub(crate) fn payee(tag: u32) -> Payee {
+        let mut rng = StdRng::seed_from_u64(0xde1e_0000 + u64::from(tag));
+        Payee {
+            pk_g: word(0xa000 + tag),
+            pk_b: word(0xb000 + tag),
+            regev_pk: channel_keygen(&mut rng).0,
+            recipient: Address::from_u32_slice(&[0xde1_0000 + tag; 5]).unwrap(),
+        }
+    }
+
+    /// A head of channel 7 at `state_version`, N-of-N signed by `cosigners`: the co-signers in
+    /// slots 0..3, then `delegates` in join order (what `channel_member join_delegate` appends).
+    pub(crate) fn signed_head(
+        cosigners: &[MemberKeys],
+        state_version: u64,
+        settled_tx_chain: Bytes32,
+        delegates: &[Payee],
+    ) -> SignedChannelHead {
+        let mut members: Vec<MemberInfo> = cosigners
+            .iter()
+            .enumerate()
+            .map(|(slot, keys)| MemberInfo {
+                slot: slot as u32,
+                pk_g: keys.pk_g(),
+                pk_b: keys.pk_b(),
+                regev_pk: keys.regev_pk.clone(),
+            })
+            .collect();
+        let mut recipients: Vec<Address> = (0..cosigners.len() as u32)
+            .map(|slot| Address::from_u32_slice(&[0x7e57_0000 + slot; 5]).unwrap())
+            .collect();
+        for delegate in delegates {
+            members.push(MemberInfo {
+                slot: members.len() as u32,
+                pk_g: delegate.pk_g,
+                pk_b: delegate.pk_b,
+                regev_pk: delegate.regev_pk.clone(),
+            });
+            recipients.push(delegate.recipient);
+        }
+        let record = build_record(CHANNEL, &members, 0, delegates.len() as u32).expect("record");
+        let channel_id = record.channel_id;
+        let active = members.len();
+        let key_digests: Vec<Bytes32> = members
+            .iter()
+            .map(|member| Bytes32::from(member.regev_pk.poseidon_digest()))
+            .collect();
+        let mut state = ChannelState {
+            channel_id,
+            epoch: state_version,
+            small_block_number: 4,
+            close_freeze_nonce: 0,
+            channel_fund: ChannelFund {
+                channel_id,
+                amounts: ChannelFund::single_token_amounts(U256::from(77u32)),
+                intmax_state_root: Bytes32::default(),
+            },
+            balance_state: BalanceState {
+                channel_id,
+                member_count: cosigners.len() as u8,
+                delegate_count: delegates.len() as _,
+                enc_balances: BalanceState::pad_enc_balances_token0(&vec![
+                    zero_ciphertext().clone();
+                    active
+                ]),
+                regev_pk_digests: BalanceState::pad_regev_pk_digests(&key_digests),
+                recipients: BalanceState::pad_recipients(&recipients),
+                settled_tx_chain,
+                settled_tx_accumulator_root: Bytes32::default(),
+                state_version,
+                pending_adds: BalanceState::pad_pending_adds_token0(&vec![0u32; active]),
+                token_registry: BalanceState::single_token_registry(0),
+                token_count: 1,
+            },
+            h2_tag: Bytes32::default(),
+            shared_native_nullifier_root: Bytes32::default(),
+            unallocated_confirmed_incoming: U256::default(),
+            prev_digest: Bytes32::default(),
+            digest: Bytes32::default(),
+            member_signatures: Vec::new(),
+        }
+        .with_computed_digest();
+        for (slot, keys) in cosigners.iter().enumerate() {
+            let signature = sign_state(keys, slot as u8, &state).expect("co-signature");
+            add_signature(&mut state, signature);
+        }
+        SignedChannelHead { record, state }
+    }
+
+    fn key_digest(payee: &Payee) -> Bytes32 {
+        Bytes32::from(payee.regev_pk.poseidon_digest())
+    }
+
+    /// The report's history: v1 (closed, no delegate), v2 (own unposted send), v3 = join(Del).
+    struct History {
+        cosigners: Vec<MemberKeys>,
+        del: Payee,
+        v1: SignedChannelHead,
+        v2: SignedChannelHead,
+        v3: SignedChannelHead,
+    }
+
+    fn history() -> History {
+        let cosigners = cosigners();
+        let del = payee(1);
+        let v1 = signed_head(&cosigners, 20, Bytes32::default(), &[]);
+        let v2 = signed_head(&cosigners, 21, word(2), &[]);
+        let v3 = signed_head(&cosigners, 22, word(2), std::slice::from_ref(&del));
+        History {
+            cosigners,
+            del,
+            v1,
+            v2,
+            v3,
+        }
+    }
+
+    #[cfg_attr(debug_assertions, ignore = "run with --release")]
+    #[test]
+    fn a_payee_of_an_unbacked_join_opens_the_signed_head_it_joined_on() {
+        let h = history();
+        let closed = &h.v1.state.balance_state;
+        assert_eq!(
+            active_slot_of_regev_key(closed, key_digest(&h.del)).unwrap(),
+            None
+        );
+        let archive = [h.v1.clone(), h.v2.clone(), h.v3.clone()];
+        let choice = select_late_recipient_head(closed, key_digest(&h.del), &archive, None)
+            .expect("the join head is archived");
+        match choice {
+            LateRecipientHead::Signed { head, slot } => {
+                assert_eq!(head.state.digest, h.v3.state.digest);
+                assert_eq!(slot, 3);
+            }
+            LateRecipientHead::Closed { .. } => panic!("the closed head has no slot for Del"),
+        }
+        assert_eq!(choice.recipient(), h.del.recipient);
+
+        // A later signed head that still carries the slot is the newest holder; it names the
+        // same slot and address, so either is a valid authority.
+        let v4 = signed_head(&h.cosigners, 23, word(3), std::slice::from_ref(&h.del));
+        let archive = [h.v3.clone(), v4.clone(), h.v2.clone()];
+        let choice =
+            select_late_recipient_head(closed, key_digest(&h.del), &archive, None).unwrap();
+        assert!(matches!(
+            choice,
+            LateRecipientHead::Signed { head, slot: 3 } if head.state.digest == v4.state.digest
+        ));
+        // ... and the caller may pin the join head instead.
+        let pinned = select_late_recipient_head(
+            closed,
+            key_digest(&h.del),
+            &archive,
+            Some(h.v3.state.digest),
+        )
+        .unwrap();
+        assert!(matches!(
+            pinned,
+            LateRecipientHead::Signed { head, slot: 3 } if head.state.digest == h.v3.state.digest
+        ));
+    }
+
+    #[cfg_attr(debug_assertions, ignore = "run with --release")]
+    #[test]
+    fn a_closed_head_that_has_the_slot_stays_in_closed_head_mode() {
+        let h = history();
+        // The channel closed on v3: Del's slot is in the closed head. The archive holds signed
+        // heads with the same slot, and none of them is used.
+        let closed = &h.v3.state.balance_state;
+        let v4 = signed_head(&h.cosigners, 23, word(3), std::slice::from_ref(&h.del));
+        for archive in [
+            vec![],
+            vec![h.v1.clone(), h.v2.clone(), h.v3.clone(), v4.clone()],
+        ] {
+            let choice =
+                select_late_recipient_head(closed, key_digest(&h.del), &archive, None).unwrap();
+            assert!(matches!(choice, LateRecipientHead::Closed { slot: 3, .. }));
+            assert_eq!(choice.balance_state().h1(), closed.h1());
+            assert_eq!(choice.recipient(), h.del.recipient);
+        }
+        // A co-signer's own slot is always in the closed head.
+        let cosigner = Bytes32::from(h.cosigners[1].regev_pk.poseidon_digest());
+        let choice =
+            select_late_recipient_head(&h.v1.state.balance_state, cosigner, &[], None).unwrap();
+        assert!(matches!(choice, LateRecipientHead::Closed { slot: 1, .. }));
+        // Naming the closed head itself is the closed-head statement too.
+        let archive = [h.v3.clone(), v4];
+        let named = select_late_recipient_head(
+            closed,
+            key_digest(&h.del),
+            &archive,
+            Some(h.v3.state.digest),
+        )
+        .unwrap();
+        assert!(matches!(named, LateRecipientHead::Closed { slot: 3, .. }));
+    }
+
+    #[cfg_attr(debug_assertions, ignore = "run with --release")]
+    #[test]
+    fn a_missing_unsigned_or_ambiguous_head_is_an_error_not_a_fallback() {
+        let h = history();
+        let closed = &h.v1.state.balance_state;
+        let del = key_digest(&h.del);
+
+        // The join head is not in the archive.
+        let error = select_late_recipient_head(closed, del, &[h.v1.clone(), h.v2.clone()], None)
+            .unwrap_err();
+        assert!(error.0.contains("missing from the archive"), "{error}");
+        let error = select_late_recipient_head(closed, del, &[], None).unwrap_err();
+        assert!(error.0.contains("missing from the archive"), "{error}");
+        // A named head that is not archived, or that has no slot for the payee.
+        let error =
+            select_late_recipient_head(closed, del, &[h.v2.clone()], Some(h.v3.state.digest))
+                .unwrap_err();
+        assert!(
+            error.0.contains("not in the signed-head archive"),
+            "{error}"
+        );
+        let error =
+            select_late_recipient_head(closed, del, &[h.v2.clone()], Some(h.v2.state.digest))
+                .unwrap_err();
+        assert!(error.0.contains("has no active slot"), "{error}");
+
+        // The join head without the complete signature set is not an authority, whether it is
+        // found by the rule or named.
+        let mut partly_signed = h.v3.clone();
+        partly_signed.state.member_signatures.pop();
+        for named in [None, Some(h.v3.state.digest)] {
+            let error = select_late_recipient_head(closed, del, &[partly_signed.clone()], named)
+                .unwrap_err();
+            assert!(error.0.contains("is not N-of-N signed"), "{error}");
+        }
+        // Nor is one signed by other keys than its record's co-signers.
+        let mut rng = StdRng::seed_from_u64(0xbad);
+        let strangers: Vec<MemberKeys> = (0..3).map(|_| MemberKeys::generate(&mut rng)).collect();
+        let mut forged = signed_head(&strangers, 22, word(2), std::slice::from_ref(&h.del));
+        forged.record = h.v3.record.clone();
+        let error = select_late_recipient_head(closed, del, &[forged], None).unwrap_err();
+        assert!(error.0.contains("is not N-of-N signed"), "{error}");
+        // A head of another channel in this channel's archive.
+        let mut foreign = h.v3.clone();
+        foreign.state.channel_id = ChannelId::new(8).unwrap();
+        let error = select_late_recipient_head(closed, del, &[foreign], None).unwrap_err();
+        assert!(error.0.contains("belongs to channel 8"), "{error}");
+
+        // Two N-of-N signed heads that pair the key with different exit addresses.
+        let mut elsewhere = h.del.clone();
+        elsewhere.recipient = Address::from_u32_slice(&[0xbad; 5]).unwrap();
+        let v3_other = signed_head(&h.cosigners, 23, word(2), &[elsewhere]);
+        let error =
+            select_late_recipient_head(closed, del, &[h.v3.clone(), v3_other.clone()], None)
+                .unwrap_err();
+        assert!(error.0.contains("disagree"), "{error}");
+        // ... which the caller resolves only by naming one.
+        let both = [h.v3.clone(), v3_other];
+        let named =
+            select_late_recipient_head(closed, del, &both, Some(h.v3.state.digest)).unwrap();
+        assert_eq!(named.recipient(), h.del.recipient);
+        // Two different heads at the same version.
+        let sibling = signed_head(&h.cosigners, 22, word(9), std::slice::from_ref(&h.del));
+        let error =
+            select_late_recipient_head(closed, del, &[h.v3.clone(), sibling], None).unwrap_err();
+        assert!(error.0.contains("two different archived heads"), "{error}");
+        // The same head archived twice is one head.
+        assert!(
+            select_late_recipient_head(closed, del, &[h.v3.clone(), h.v3.clone()], None).is_ok()
+        );
+
+        // One key digest in two active slots of a head: no slot is chosen.
+        let mut twice = h.v3.state.balance_state.clone();
+        twice.regev_pk_digests[0] = del;
+        assert!(
+            active_slot_of_regev_key(&twice, del)
+                .unwrap_err()
+                .0
+                .contains("ambiguous")
+        );
+        assert!(select_late_recipient_head(&twice, del, &[], None).is_err());
+        // The padding digest names nobody.
+        assert!(active_slot_of_regev_key(closed, Bytes32::default()).is_err());
+        // A slot past the active ones is not a slot.
+        let mut padded = h.v1.state.balance_state.clone();
+        padded.regev_pk_digests.push(del);
+        assert_eq!(active_slot_of_regev_key(&padded, del).unwrap(), None);
+    }
+
+    #[cfg_attr(debug_assertions, ignore = "run with --release")]
+    #[test]
+    fn the_registered_member_set_is_the_co_signers_and_survives_a_delegate_join() {
+        let h = history();
+        let hashes: [Bytes32; MAX_SIG_CLUSTER] = std::array::from_fn(|slot| {
+            h.cosigners
+                .get(slot)
+                .map(MemberKeys::pk_g)
+                .unwrap_or_default()
+        });
+        let expected = crate::common::channel::close_member_set_commitment(&hashes, 3);
+        assert_eq!(
+            registered_member_set_commitment(&h.v1.record).unwrap(),
+            expected
+        );
+        assert_eq!(h.v3.record.delegate_count, 1);
+        assert_eq!(
+            registered_member_set_commitment(&h.v3.record).unwrap(),
+            expected
+        );
+        let mut single = h.v1.record.clone();
+        single.member_count = 1;
+        assert!(registered_member_set_commitment(&single).is_err());
+    }
+
+    /// The wallet's signed-head proof states exactly (channel, H1 of the head, registered member
+    /// set), from the head's own detached signatures or from its cached aggregate. HEAVY (builds
+    /// the Falcon aggregation and signed-head circuits).
+    #[cfg_attr(debug_assertions, ignore = "run with --release")]
+    #[test]
+    fn signed_head_prover_states_the_head_under_the_registered_member_set() {
+        let h = history();
+        let prover = SignedHeadProver::new();
+        let proof = prover
+            .prove(&h.v3.record, &h.v3.state)
+            .expect("signed-head proof of the join head");
+        prover.vd().verify(proof.clone()).expect("verifies");
+        let statement =
+            SignedHeadPublicInputs::from_u64_slice(&proof.public_inputs.to_u64_vec()).unwrap();
+        assert_eq!(statement.channel_id, h.v3.record.channel_id);
+        assert_eq!(statement.balance_state_h1, h.v3.state.balance_state.h1());
+        assert_eq!(
+            statement.member_set_commitment,
+            registered_member_set_commitment(&h.v1.record).unwrap(),
+            "the delegate's join does not change who signs"
+        );
+
+        // The aggregate cached for the head gives the same statement; another head's does not fit.
+        let aggregate = prover
+            .falcon_context()
+            .prove_finalized_state(&h.v3.record, &h.v3.state)
+            .unwrap();
+        let again = prover
+            .prove_from_aggregate(&h.v3.record, &h.v3.state, &aggregate)
+            .unwrap();
+        assert_eq!(again.public_inputs, proof.public_inputs);
+        assert!(
+            prover
+                .prove_from_aggregate(&h.v2.record, &h.v2.state, &aggregate)
+                .is_err()
+        );
+
+        // No proof for a head that lacks a co-signature, or under another channel's record.
+        let mut partly_signed = h.v3.state.clone();
+        partly_signed.member_signatures.pop();
+        assert!(prover.prove(&h.v3.record, &partly_signed).is_err());
+        let mut other_channel = h.v3.record.clone();
+        other_channel.channel_id = ChannelId::new(8).unwrap();
+        assert!(prover.prove(&other_channel, &h.v3.state).is_err());
     }
 }

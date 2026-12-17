@@ -16,7 +16,7 @@ contract LateIncomingVerifierDispatchTest is LateIncomingLifecycleTest {
         uint256 escrowBefore = rollup.escrow(TOKEN);
         vm.expectCall(address(lateVerifier), abi.encodeCall(IPinnedMleVerifierV2.verifyCompactPublicInputs, (proof)));
         materializer.claimLateIncoming(manager, proof);
-        assertEq(materializer.lateBalanceStateCommitment(uint32(CHANNEL_ID)), next);
+        assertFalse(materializer.isLateClaimStart(uint32(CHANNEL_ID), next));
         assertTrue(materializer.lateReceiveNullifierUsed(uint32(CHANNEL_ID), nf));
         assertEq(rollup.escrow(TOKEN), escrowBefore - 7);
         assertEq(manager.lateIncomingFundAmount(TOKEN), 7);

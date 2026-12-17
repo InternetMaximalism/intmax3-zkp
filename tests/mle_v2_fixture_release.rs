@@ -454,6 +454,11 @@ struct BlockDescriptor {
     tx_tree_root: Bytes32,
     key_ids: Vec<u32>,
     block_number: u64,
+    /// Immunefi #104962: the head digest posted with the block
+    /// (`postBlockAndSubmitWithHeads`), zero for a block that names no signer. `None` only in a
+    /// lifecycle generated before the posted-head seal, which `validate_blocks` refuses.
+    #[serde(default)]
+    head_digest: Option<Bytes32>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -764,6 +769,26 @@ fn validate_blocks(values: &[BlockDescriptor], what: &str) -> Result<(), String>
         }
         if block.key_ids.is_empty() {
             return Err(format!("{what}.blocks[{i}].key_ids must not be empty"));
+        }
+        // Immunefi #104962: a block that names a signer is posted with the digest of the head
+        // its members signed (the validity proof sealed the block hash chain with it); a block
+        // that names none carries zero. A lifecycle without the field predates the seal: its
+        // proof commits to a chain the rollup no longer computes for a signed sub-block.
+        let names_signer = block.key_ids.iter().any(|&key_id| key_id != 0);
+        match block.head_digest {
+            None => {
+                return Err(format!(
+                    "{what}.blocks[{i}].head_digest is missing (fixture predates the posted-head \
+                     seal; regenerate)"
+                ));
+            }
+            Some(head_digest) if (head_digest != Bytes32::default()) != names_signer => {
+                return Err(format!(
+                    "{what}.blocks[{i}].head_digest must be nonzero exactly when the block names \
+                     a signer"
+                ));
+            }
+            Some(_) => {}
         }
         let _ = (block.channel_id, block.timestamp, block.tx_tree_root);
     }

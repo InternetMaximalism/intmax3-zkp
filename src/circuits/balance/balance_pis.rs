@@ -67,11 +67,14 @@ pub struct BalancePublicInputs {
     pub private_commitment: PoseidonHashOut,
 
     /*
-     * Hash-chain fold over every settle (deposit / inter-channel
-     * transfer) this balance proof has absorbed (detail2 §F-1).
-     * Genesis = 0x00..00; updated in-circuit via
-     * settled_tx_chain_push_circuit. Matched off-chain against the
-     * signed BalanceState.settled_tx_chain.
+     * Hash-chain fold over every settle (deposit / received
+     * transfer / own send) this balance proof has absorbed
+     * (detail2 §F-1). Genesis = 0x00..00; every step that changes
+     * the private state pushes exactly one kind-tagged entry
+     * (settled_tx_chain_entry_circuit: kind, id, token, amount;
+     * Immunefi #105989) via settled_tx_chain_push_circuit.
+     * Matched off-chain against the signed
+     * BalanceState.settled_tx_chain.
      */
     pub settled_tx_chain: Bytes32,
 }

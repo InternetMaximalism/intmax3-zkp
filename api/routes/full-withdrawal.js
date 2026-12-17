@@ -546,6 +546,15 @@ function validateValidityEnvelope(envelope, closeFunding, binding) {
       || !/^0x[0-9a-fA-F]{64}$/.test(String(block.channelRegHashChain || ''))) {
     throw workflowError(409, 'posted SubBlock diverges from the signed terminal child');
   }
+  // Immunefi #104962: the post carries one head digest per sub-block (the IMCH digest of the head
+  // its members signed; `postBlockAndSubmitWithHeads`), nonzero exactly when the sub-block names a
+  // signer. The validity proof sealed the block hash chain with it, and the rollup refuses a
+  // signed sub-block without one, so an artifact from a producer that predates the seal can
+  // neither post nor finalize: refuse it here, before the publisher is started.
+  if (!/^0x[0-9a-fA-F]{64}$/.test(String(block.headDigest || ''))
+      || /^0x0{64}$/.test(String(block.headDigest)) === block.keyIds.some(value => Number(value) !== 0)) {
+    throw workflowError(409, 'posted SubBlock head digest does not match its signer slots');
+  }
   const finalize = envelope.finalizeArtifact;
   let vpis;
   try { vpis = JSON.parse(finalize && finalize.vpisJson); } catch (_) {

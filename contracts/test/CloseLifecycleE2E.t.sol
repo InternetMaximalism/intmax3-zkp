@@ -9,6 +9,7 @@ import {ChannelSettlementVerifier} from "../src/ChannelSettlementVerifier.sol";
 import {CloseFundingMaterializer} from "../src/CloseFundingMaterializer.sol";
 import {FixtureLib} from "../script/FixtureLib.sol";
 import {TestProofDaVerifier} from "./helpers/ProofDaTestHelper.sol";
+import {PostedHeads} from "./helpers/PostedHeads.sol";
 
 /// @title Full local CLOSE lifecycle e2e (Sepolia-rehearsal).
 /// @notice One EVM run: deploy (CREATE2) -> register -> deposit{value} -> postBlock x3 ->
@@ -506,8 +507,20 @@ contract CloseLifecycleE2ETest is CloseE2EBase {
         // external view call as the pranked call and `postBlockAndSubmit` itself is sent by this
         // test contract, tripping the production block-producer authorization gate.
         bytes32 pendingChains = rollup.pendingChainsPin();
+        PostedHeads.Head memory postHead1 = PostedHeads.read(rollup);
+        // Read before `vm.prank`: the fixture's own head digest for this block (Immunefi #104962).
+        bytes32[] memory postHeads = PostedHeads.fromLifecycle(lcJson, base);
         vm.prank(poster);
-        rollup.postBlockAndSubmit{value: STAKE}(subBlocks, proofHash, proofLength, stateRoot, pendingChains);
+        rollup.postBlockAndSubmitWithHeads{value: STAKE}(
+            subBlocks,
+            postHeads,
+            proofHash,
+            proofLength,
+            stateRoot,
+            pendingChains,
+            postHead1.number,
+            postHead1.chain
+        );
     }
 
     function _parseVpis(string memory lcJson) internal pure returns (IntmaxRollup.ValidityPublicInputs memory v) {

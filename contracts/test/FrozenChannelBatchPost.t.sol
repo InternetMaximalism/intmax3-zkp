@@ -8,6 +8,7 @@ import {CloseFundingMaterializer} from "../src/CloseFundingMaterializer.sol";
 import {TestProofDaVerifier} from "./helpers/ProofDaTestHelper.sol";
 import {MockPinnedMleVerifierV2} from "./helpers/MockPinnedMleVerifierV2.sol";
 import {ExitManagerHarness} from "./SignerIndependentExit.t.sol";
+import {PostedHeads} from "./helpers/PostedHeads.sol";
 
 /// @dev A real Rollup whose channel registration is seeded directly, so the materializer binding
 ///      (`channelMemberSetCommitment != 0`) holds without a full `registerChannel` fixture.
@@ -78,15 +79,35 @@ contract FrozenChannelBatchPostTest is Test {
 
     function _post(IntmaxRollup.SubBlock[] memory batch) internal {
         bytes32 pin = rollup.pendingChainsPin();
+        PostedHeads.Head memory postHead1 = PostedHeads.read(rollup);
         vm.prank(producer);
-        rollup.postBlockAndSubmit{value: BOND}(batch, bytes32(0), 0, bytes32(0), pin);
+        rollup.postBlockAndSubmitWithHeads{value: BOND}(
+            batch,
+            PostedHeads.mock(batch),
+            bytes32(0),
+            0,
+            bytes32(0),
+            pin,
+            postHead1.number,
+            postHead1.chain
+        );
     }
 
     function _postExpectingFrozen(IntmaxRollup.SubBlock[] memory batch) internal {
         bytes32 pin = rollup.pendingChainsPin();
+        PostedHeads.Head memory postHead2 = PostedHeads.read(rollup);
         vm.prank(producer);
         vm.expectRevert(CloseFundingMaterializer.ChannelExitAlreadyFrozen.selector);
-        rollup.postBlockAndSubmit{value: BOND}(batch, bytes32(0), 0, bytes32(0), pin);
+        rollup.postBlockAndSubmitWithHeads{value: BOND}(
+            batch,
+            PostedHeads.mock(batch),
+            bytes32(0),
+            0,
+            bytes32(0),
+            pin,
+            postHead2.number,
+            postHead2.chain
+        );
     }
 
     /// Block 1 (channel A) posts. A freezes. The next batch [A, B] reverts as a whole; so does
@@ -182,9 +203,19 @@ contract FrozenChannelBatchPostTest is Test {
         mixed[0] = _subBlock(CHANNEL_B, 1);
         mixed[1] = _subBlock(CHANNEL_A, 2);
         bytes32 pin = rollup.pendingChainsPin();
+        PostedHeads.Head memory postHead3 = PostedHeads.read(rollup);
         vm.prank(producer);
         vm.expectRevert(CloseFundingMaterializer.ChannelAlreadyExited.selector);
-        rollup.postBlockAndSubmit{value: BOND}(mixed, bytes32(0), 0, bytes32(0), pin);
+        rollup.postBlockAndSubmitWithHeads{value: BOND}(
+            mixed,
+            PostedHeads.mock(mixed),
+            bytes32(0),
+            0,
+            bytes32(0),
+            pin,
+            postHead3.number,
+            postHead3.chain
+        );
         assertEq(rollup.blockNumber(), 0);
     }
 

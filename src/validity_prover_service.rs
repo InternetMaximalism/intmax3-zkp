@@ -279,6 +279,15 @@ pub struct ValidityPostingSubBlock {
     pub key_ids: Vec<u32>,
     pub deposit_hash_chain: Bytes32,
     pub channel_reg_hash_chain: Bytes32,
+    /// The `headDigests[i]` argument of `IntmaxRollup.postBlockAndSubmitWithHeads` for this
+    /// sub-block: the IMCH digest (`ChannelState::signing_digest()`) of the channel state its
+    /// members N-of-N signed, or zero for a sub-block that names no signer.
+    ///
+    /// SECURITY (Immunefi #104962): the validity proof of this candidate sealed the block hash
+    /// chain of every signing block with exactly this digest, so the batch finalizes only if the
+    /// poster hands L1 the same value. It is taken from the producer's replayed witness, never
+    /// from a caller.
+    pub head_digest: Bytes32,
 }
 
 /// Candidate-bound material needed to construct the L1 `SubBlock[]` argument. The proof payload
@@ -955,6 +964,22 @@ impl ValidityProverService {
                     block.num_users
                 )));
             }
+            // Immunefi #104962: a sub-block names a signer exactly when the producer sealed its
+            // chain value with a head digest. Refuse to export a span where the two disagree: L1
+            // would revert the post (`HeadDigestMismatch`) or seal a chain the proof never reached.
+            let head_digest = candidate_producer.posted_head_digest(block_number);
+            let names_signer = block.key_ids.iter().any(|&key_id| key_id != 0);
+            if names_signer != head_digest.is_some() {
+                return Err(ValidityProverServiceError::ProducerReconciliation(format!(
+                    "producer block {raw} names a signer = {names_signer} but its posted head \
+                     digest is {}",
+                    if head_digest.is_some() {
+                        "present"
+                    } else {
+                        "absent"
+                    }
+                )));
+            }
             sub_blocks.push(ValidityPostingSubBlock {
                 channel_id: block.channel_id,
                 timestamp: block.timestamp,
@@ -963,6 +988,7 @@ impl ValidityProverService {
                 key_ids: block.key_ids,
                 deposit_hash_chain: block.deposit_hash_chain,
                 channel_reg_hash_chain: block.channel_reg_hash_chain,
+                head_digest: head_digest.unwrap_or_default(),
             });
         }
         if sub_blocks.len() != capacity {

@@ -29,6 +29,12 @@ contract MockRollupRegistry is IChannelRegistry {
     }
 
     /// Every root is finalized unless a derived double overrides this (LateDepositLifecycle).
+    /// @dev Immunefi #104962: this double records no posted heads, so a close in posted-head mode
+    ///      is always refused; the real record is exercised in AuditFixHPostedHead.t.sol.
+    function isFinalizedPostedHead(uint64, bytes32) external pure virtual returns (bool) {
+        return false;
+    }
+
     function isFinalizedStateRoot(bytes32) external view virtual returns (bool) {
         return true;
     }

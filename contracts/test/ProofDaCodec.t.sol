@@ -34,7 +34,7 @@ contract ProofDaCodecTest is Test {
 
         assertEq(keccak256(payload), keccak256(proof));
         // PoW 28 (2026-11-26): the maximum-resource proof fits one blob; PoW 22's 129,284 needed two.
-        assertEq(payload.length, 122_052);
+        assertEq(payload.length, 121_764);
         assertEq(codec.blobCountForLength(payload.length), 1);
         assertEq(codec.blobCountForLength((4096 - 1) * 31), 1);
         assertEq(codec.blobCountForLength((4096 - 1) * 31 + 1), 2);

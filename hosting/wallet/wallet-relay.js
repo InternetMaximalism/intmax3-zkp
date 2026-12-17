@@ -29,6 +29,9 @@ const burnOperations = require('../../api/lib/burn-operation').createBurnOperati
 const { importL1Deposit, journalBackingDeposit } = require('../../api/lib/deposit-pipeline');
 const { createCluster } = require('../../api/lib/cluster');
 const producer = require('../../api/lib/block-producer');
+const { closeTimingRefusal } = require('../../api/lib/close-timing');
+const { postedHeadAwaitingFinalization, postedHeadCloseSubmitted } = require('../../api/lib/posted-head-close');
+const lateIncomingHead = require('../../api/lib/late-incoming-head');
 const { flushPublishedHead } = require('../../api/lib/producer-head');
 const depositSequencer = require('../../api/lib/deposit-sequencer');
 const validityDeployment = require('../../api/lib/validity-deployment');
@@ -205,7 +208,19 @@ function sendRouteError(res, e) {
   console.error(error);
   const status = e && Number.isInteger(e.status) && e.status >= 400 && e.status <= 599
     ? e.status : (e && e.staleAnchor ? 409 : 500);
-  res.status(status).json(e && e.code === 'NOT_AVAILABLE' ? { error, code: e.code } : { error });
+  const coded = e && (e.code === 'NOT_AVAILABLE' || e.code === 'LATE_CLAIM_START_NOT_ATTESTED'
+    || e.code === 'LATE_RECIPIENT_HEAD_NOT_CLOSED_HEAD' || e.code === 'LATE_SIGNED_HEAD_NOT_REGISTERED_MEMBER_SET');
+  res.status(status).json(coded ? { error, code: e.code } : { error });
+}
+// Close / cancel timing rules of the Manager (Immunefi #105667, #104920, #104992): the CLI refused
+// before signing and named the L1 time to come back at (null: never). Answer 409 with it so the
+// caller schedules one retry instead of polling a 500 (api/lib/close-timing.js).
+function sendCloseRouteError(res, e) {
+  const refusal = closeTimingRefusal(e);
+  if (!refusal) return sendRouteError(res, e);
+  console.error(fullCliError(e));
+  if (refusal.waitSecs !== null) res.set('Retry-After', String(Math.max(1, refusal.waitSecs)));
+  res.status(409).json(refusal);
 }
 // ---- Delegate views (src/slot_view.rs) ---------------------------------------------------------
 // A delegate holds only its own slot: the relay serves it the signed head's header, its own row
@@ -376,6 +391,8 @@ const clusterMs = (name, dflt) => { const v = parseInt(process.env[name] || '', 
 function readCliState(ch) { return JSON.parse(fs.readFileSync(wc(ch, 'cli_state.json'), 'utf8')); }
 function readSnapshot(ch) { return JSON.parse(fs.readFileSync(wc(ch, 'channel_snapshot.json'), 'utf8')); }
 
+// channel -> L1 time before which the Manager refuses a close request (ChannelThawing).
+const autoCloseNotBefore = new Map();
 const cluster = (clusterSelfUrl && clusterPeers) ? createCluster({
   self: { url: clusterSelfUrl, slots: clusterSignSlots },
   peers: clusterPeers,
@@ -425,14 +442,40 @@ const cluster = (clusterSelfUrl && clusterPeers) ? createCluster({
   // Node-program rule: a channel halted for 24 h is closed at its LAST fully signed state (the
   // head every host adopted) through the ACTIVE settlement binding; never at the stalled proposal.
   onAutoClose: (ch, info) => withLock(ch, () => {
+    // Immunefi #105667: after a cancel no close can be requested before `closeThawUntil`
+    // (ChannelThawing). The watchdog calls this every tick; inside a thaw it must not start the
+    // close CLI again and again, so the refusal's time is remembered and awaited.
+    const thawUntil = autoCloseNotBefore.get(Number(ch));
+    if (thawUntil && Date.now() / 1000 < thawUntil) {
+      throw new Error(`auto-close waits for the close thaw: no close can be requested before L1 time ${thawUntil} (ChannelThawing)`);
+    }
+    autoCloseNotBefore.delete(Number(ch));
     const st = readCliState(ch);
     const manager = process.env.INTMAX_CLUSTER_CLOSE_MANAGER
       || (st.settlement_binding && st.settlement_binding.manager) || '';
     if (!manager) throw new Error('no ACTIVE settlement binding / INTMAX_CLUSTER_CLOSE_MANAGER to close against');
     const head = readSnapshot(ch).state;
     console.error(`[cluster] channel ${ch}: auto-closing at v${head.balanceState.stateVersion} (halted since ${new Date(info.since).toISOString()}, missing ${JSON.stringify(info.missing)})`);
-    const out = cli(ch, ['close', manager, RPC], { CLOSE_SV: String(head.balanceState.stateVersion) });
-    return { manager, stateVersion: head.balanceState.stateVersion, log: String(out).slice(-2000) };
+    let out;
+    try {
+      out = cli(ch, ['close', manager, RPC], { CLOSE_SV: String(head.balanceState.stateVersion) });
+    } catch (e) {
+      const refusal = closeTimingRefusal(e);
+      if (refusal && refusal.code === 'ChannelThawing' && refusal.retryAt !== null) autoCloseNotBefore.set(Number(ch), refusal.retryAt);
+      // Immunefi #104962: the newest signed post carries a head whose rollup block is not
+      // finalized yet; neither it nor the local head is closable until it is. Surface the
+      // marker so the watchdog reports a wait (it retries every tick) instead of a failure.
+      const waiting = postedHeadAwaitingFinalization(e);
+      if (waiting) {
+        throw Object.assign(new Error(`${waiting.code}: (rollup block ${waiting.postedBlock}) is not finalized (latest finalized rollup block ${waiting.latestFinalizedBlock})`), { code: waiting.code, postedHead: waiting });
+      }
+      throw e;
+    }
+    // Immunefi #104962: `close` itself selects posted-head mode when the channel's newest
+    // finalized signed post recorded a successor this host holds an exit kit for but not every
+    // co-signer's signature. The closed head is then that successor, not the local head.
+    const postedHead = postedHeadCloseSubmitted(out);
+    return { manager, stateVersion: head.balanceState.stateVersion, ...(postedHead ? { postedHead } : {}), log: String(out).slice(-2000) };
   }),
 }) : null;
 if (cluster) console.log(`[cluster] enabled: self ${clusterSelfUrl} slots ${JSON.stringify(clusterSignSlots)}, peers ${JSON.stringify(clusterPeers)}`);
@@ -1415,7 +1458,8 @@ app.post('/api/close', (req, res) => {
     const out = cli(ch, ['close', manager, RPC], { CLOSE_SV: sv });
     if (ticket) { ticket.status = 'close_done'; ticket.steps.close = { completedAt: Date.now() }; upsertTicket(ch, ticket); }
     res.json({ ok: true, log: out });
-  }).catch((e) => sendRouteError(res, e));
+  // 409 { code: 'ChannelThawing', retryAt } inside the thaw that follows a cancel.
+  }).catch((e) => sendCloseRouteError(res, e));
 });
 
 // POST /api/settle?channel=N  body: { manager }
@@ -1713,20 +1757,31 @@ app.post('/api/deploy-settlement', (req, res) => {
 });
 
 // ─── Late deposit: post-close refund of an L1 deposit no signed state imported ───────────────
+// SECURITY (Immunefi #104912, #104915): CloseFundingMaterializer has NO late cursor. A late claim
+// proves ONE receive step from `prev` = this host's own Balance commitment of the CLOSED HEAD, and
+// L1 admits `prev` iff `isLateClaimStart(channel, prev)`: a verified CloseAssetBacking proof
+// attested that commitment for the finalized (settled chain, fund vector) composition. The proof's
+// `next` is ignored on L1 and is never the start of another claim. So every stranded deposit of a
+// close is prepared from the SAME start, in any order or concurrently, and nothing is "adopted"
+// between claims; `lateReceiveNullifierUsed` alone makes each refund unique.
+//
 // POST /api/late-deposit/prepare?channel=N  body: { request?, depositSalt? }
 //   `request` = the rollup `Deposited` event's fields as the producer journals them
 //   ({ depositIndex, depositor, recipient, tokenIndex, amount, auxData, expectedDepositHashChain });
 //   `depositSalt` = the channel's deposit salt (channel_backing.json `deposit_salt` for the
 //   setup-backing recipient). Both may be omitted when this host's daemon received the deposit
-//   before the close (it retained that pre-receive generation with them). The close cursor
-//   (close id, finalized H1, late Balance commitment) is read from the settlement contracts.
-//   Writes ch<N>/late_deposit_<nullifier>.json (0600: it carries the next private checkpoint) and
-//   returns the statement. The cursor is read at the FINALIZED block, and a claimed receipt whose
-//   next cursor that is gets adopted first, so a second stranded deposit starts where the first
-//   claim moved the cursor; then:
+//   before the close (it retained that pre-receive generation with them). The closed head (close
+//   id, finalized H1, finalized settled-tx chain) is read from the settlement contracts at the
+//   FINALIZED block, and the start is the daemon's generation of that head which L1 admits.
+//   Writes ch<N>/late_deposit_<nullifier>.json (0600) and returns the statement; then:
 // POST /api/late-deposit/claim?channel=N  body: { nullifier }
 //   sends CloseFundingMaterializer.claimLateDeposit(manager, compactProof) with the relay's L1 key.
-//   Any holder of the private base state can run both (every cluster host, see live-replica.js).
+// POST /api/late-claim/attest-start?channel=N  body: { closedHead? }
+//   only when prepare answers LATE_CLAIM_START_NOT_ATTESTED (the close was materialized with
+//   someone else's backing of the same composition): sends
+//   CloseFundingMaterializer.attestSignedHeadBacking(manager, <this host's own backing proof>).
+//   Permissionless and idempotent. Retry prepare once that transaction is finalized.
+//   Any holder of the private base state can run all three (every cluster host, see live-replica.js).
 function lateDepositSettlement(ch) {
   const s = JSON.parse(fs.readFileSync(wc(ch, 'settlement.json'), 'utf8'));
   const materializer = s.close_funding_materializer || s.closeFundingMaterializer;
@@ -1741,43 +1796,100 @@ function abiEncodeAddressBytes(address, bytes) {
   return word(address.slice(2).toLowerCase()) + word((64).toString(16)) + word(bytes.length.toString(16))
     + data + '0'.repeat((64 - (data.length % 64)) % 64);
 }
+// The closed head and the late-claim start set, read at the FINALIZED block: a start must never
+// be rolled back by a reorg. Throws while the channel has no finalized materialized close.
+const ZERO_WORD_RE = /^0x0+$/;
+function lateClaimContext(ch) {
+  const { manager, materializer } = lateDepositSettlement(ch);
+  const call = (to, sig, ...args) => require('../../api/lib/cli').sh('cast', ['call', to, sig, ...args,
+    '--block', 'finalized', '--rpc-url', RPC], { stdio: 'pipe' }).trim().split(/\s+/)[0];
+  const closeIntentDigest = call(materializer, 'materializedChannelExit(uint32)(bytes32)', String(ch));
+  const statementKey = call(materializer, 'materializedBackingStatementKey(uint32)(bytes32)', String(ch));
+  if (ZERO_WORD_RE.test(closeIntentDigest) || ZERO_WORD_RE.test(statementKey)) {
+    throw new Error(`channel ${ch} has no finalized materialized close on ${materializer}: nothing to refund against yet`);
+  }
+  return {
+    manager, materializer, closeIntentDigest, statementKey,
+    finalBalanceStateH1: call(manager, 'finalizedBalanceStateH1()(bytes32)'),
+    finalizedSettledTxChain: call(manager, 'finalizedSettledTxChain()(bytes32)'),
+    finalizedTokenFundsDigest: call(manager, 'finalizedTokenFundsDigest()(bytes32)'),
+    isLateClaimStart: (commitment) =>
+      call(materializer, 'isLateClaimStart(uint32,bytes32)(bool)', String(ch), commitment) === 'true',
+    nullifierUsed: (nullifier) =>
+      call(materializer, 'lateReceiveNullifierUsed(uint32,bytes32)(bool)', String(ch), nullifier) === 'true',
+    // The member set `claimLateIncoming` compares a signed-head claim with: the materializer's
+    // own rollup, the channel's registration-time IMCM commitment.
+    registeredMemberSetCommitment: () =>
+      call(call(materializer, 'rollup()(address)'), 'channelMemberSetCommitment(uint32)(bytes32)', String(ch)),
+  };
+}
+// This host's Balance generations of the closed head, and the one L1 admits as a late-claim start
+// (null when none is attested yet). Pure read; independent of every earlier late claim.
+async function lateClaimStart(ch, context) {
+  const { starts } = await producer.liveLateClaimStarts(ch, context.finalizedSettledTxChain);
+  if (!Array.isArray(starts) || starts.length === 0) {
+    throw new Error(`this host holds no Balance generation of channel ${ch}'s closed head ` +
+      `(finalized settled-tx chain ${context.finalizedSettledTxChain}): it cannot build a late claim for this close`);
+  }
+  return { starts, start: starts.find((candidate) => context.isLateClaimStart(candidate.commitment)) || null };
+}
+function lateClaimStartNotAttested(ch, context, starts) {
+  const error = new Error(
+    `none of this host's closed-head Balance commitments (${starts.map((c) => c.commitment).join(', ')}) is a late-claim ` +
+    `start on ${context.materializer} yet (isLateClaimStart is false at the finalized block; backing statement key ` +
+    `${context.statementKey}). Attest this host's own backing first: POST /api/late-claim/attest-start?channel=${ch}, ` +
+    'then retry once that transaction is finalized.');
+  error.status = 409;
+  error.code = 'LATE_CLAIM_START_NOT_ATTESTED';
+  return error;
+}
+function writePrivateJsonAtomic(file, value) {
+  const temporary = `${file}.${process.pid}.${crypto.randomUUID()}.tmp`;
+  fs.writeFileSync(temporary, JSON.stringify(value), { mode: 0o600 });
+  fs.renameSync(temporary, file);
+}
+// No channel lock: the handler reads finalized L1 state and the daemon's read-only late-claim
+// start, and writes one file named by the deposit's own nullifier. Prepares of different deposits
+// of one close do not depend on each other, on their order, or on any claim being sent.
 app.post('/api/late-deposit/prepare', (req, res) => {
   let ch;
   try { ch = reqChannel(req); } catch (e) { return sendRouteError(res, e); }
-  withLock(ch, async () => {
-    const { manager, materializer } = lateDepositSettlement(ch);
-    // Read at the finalized block: an adopted cursor must never be rolled back by a reorg.
-    const call = (to, sig, ...args) => require('../../api/lib/cli').sh('cast', ['call', to, sig, ...args,
-      '--block', 'finalized', '--rpc-url', RPC], { stdio: 'pipe' }).trim();
-    const closeIntentDigest = call(materializer, 'materializedChannelExit(uint32)(bytes32)', String(ch));
-    const finalBalanceStateH1 = call(manager, 'finalizedBalanceStateH1()(bytes32)');
-    const confirmedCommitment = call(materializer, 'lateBalanceStateCommitment(uint32)(bytes32)', String(ch));
-    if (/^0x0+$/.test(closeIntentDigest) || /^0x0+$/.test(confirmedCommitment)) {
-      throw new Error(`channel ${ch} has no finalized materialized close on ${materializer}: nothing to refund against yet`);
-    }
-    // A claimed receipt whose next cursor is the confirmed one moved the cursor: adopt its private
-    // continuation (idempotent) so this claim starts there.
-    for (const name of fs.readdirSync(wc(ch, '.')).filter((f) => /^late_deposit_0x[0-9a-fA-F]{64}\.json$/.test(f))) {
-      const saved = JSON.parse(fs.readFileSync(wc(ch, name), 'utf8'));
-      const next = saved.prepared && saved.prepared.statement && saved.prepared.statement.nextBalanceCommitment;
-      if (saved.claim && next && String(next).toLowerCase() === confirmedCommitment.toLowerCase()) {
-        await producer.liveAdoptLateDeposit(ch, { prepared: saved.prepared, confirmedCommitment });
-      }
-    }
+  (async () => {
+    const context = lateClaimContext(ch);
+    const { starts, start } = await lateClaimStart(ch, context);
+    if (!start) throw lateClaimStartNotAttested(ch, context, starts);
+    const { manager, materializer, closeIntentDigest, finalBalanceStateH1, finalizedSettledTxChain } = context;
     const body = req.body || {};
     const out = await producer.livePrepareLateDeposit(ch, {
-      closeIntentDigest, finalBalanceStateH1, confirmedCommitment,
+      closeIntentDigest, finalBalanceStateH1, finalizedSettledTxChain, startCommitment: start.commitment,
       ...(body.request ? { request: body.request } : {}),
       ...(body.depositSalt ? { depositSalt: body.depositSalt } : {}),
     });
     const statement = out.prepared.statement;
     const file = wc(ch, `late_deposit_${statement.depositNullifier}.json`);
-    fs.writeFileSync(file, JSON.stringify({ channel: ch, manager, materializer, closeIntentDigest, finalBalanceStateH1,
-      confirmedCommitment, preparedAt: Date.now(), ...out }), { mode: 0o600 });
-    return { statement, fromRetainedPreReceiveGeneration: out.fromRetainedPreReceiveGeneration, file,
+    writePrivateJsonAtomic(file, { channel: ch, manager, materializer, closeIntentDigest, finalBalanceStateH1,
+      finalizedSettledTxChain, startCommitment: start.commitment, preparedAt: Date.now(), ...out });
+    return { statement, startCommitment: start.commitment, startSource: out.startSource,
+      fromRetainedPreReceiveGeneration: out.fromRetainedPreReceiveGeneration, file,
+      alreadyClaimed: context.nullifierUsed(statement.depositNullifier),
       next: `POST /api/late-deposit/claim?channel=${ch} { "nullifier": "${statement.depositNullifier}" }` };
-  }).then((out) => res.json(out)).catch((e) => sendRouteError(res, e));
+  })().then((out) => res.json(out)).catch((e) => sendRouteError(res, e));
 });
+// The L1 sends share the relay's L1 key, so they stay under the channel lock (nonce order only:
+// no late claim waits for another one to be mined or finalized).
+function sendMaterializerProofCall(materializer, manager, signature, proofBytes) {
+  const helper = require('../../api/lib/cli');
+  // The proof is ~130 KB (~260,000 hex characters), over Linux's 131,071-byte argument limit:
+  // `cast send <materializer> <sig> <manager> <proof>` cannot start on the host (E2BIG).
+  // channel_member signs the call with the same L1 signer and reads the calldata from stdin.
+  const calldata = helper.sh('cast', ['sig', signature], { stdio: 'pipe' }).trim()
+    + abiEncodeAddressBytes(manager, Buffer.from(proofBytes));
+  const out = helper.sh(helper.CLI, ['l1-call', RPC, materializer], { input: calldata, stdio: 'pipe' });
+  return {
+    txHash: (out.match(/"transactionHash"\s*:\s*"(0x[0-9a-fA-F]+)"/) || [])[1] || '',
+    status: (out.match(/"status"\s*:\s*"(0x[0-9a-fA-F]+)"/) || [])[1] || '',
+  };
+}
 app.post('/api/late-deposit/claim', (req, res) => {
   let ch;
   try { ch = reqChannel(req); } catch (e) { return sendRouteError(res, e); }
@@ -1787,23 +1899,186 @@ app.post('/api/late-deposit/claim', (req, res) => {
     const file = wc(ch, `late_deposit_${nullifier}.json`);
     if (!fs.existsSync(file)) throw new Error(`no prepared late deposit ${nullifier} for channel ${ch}: run /api/late-deposit/prepare first`);
     const prepared = JSON.parse(fs.readFileSync(file, 'utf8'));
-    const { manager, materializer } = lateDepositSettlement(ch);
+    const context = lateClaimContext(ch);
+    const { manager, materializer } = context;
     if (prepared.manager !== manager || prepared.materializer !== materializer) throw new Error('prepared late deposit names another settlement');
-    const helper = require('../../api/lib/cli');
-    // The proof is ~130 KB (~260,000 hex characters), over Linux's 131,071-byte argument limit:
-    // `cast send <materializer> claimLateDeposit(address,bytes) <manager> <proof>` cannot start on
-    // the host (E2BIG). channel_member signs the call with the same L1 signer and reads the
-    // calldata from stdin.
-    const calldata = helper.sh('cast', ['sig', 'claimLateDeposit(address,bytes)'], { stdio: 'pipe' }).trim()
-      + abiEncodeAddressBytes(manager, Buffer.from(prepared.prepared.compactProof));
-    const out = helper.sh(helper.CLI, ['l1-call', RPC, materializer], { input: calldata, stdio: 'pipe' });
-    const txHash = (out.match(/"transactionHash"\s*:\s*"(0x[0-9a-fA-F]+)"/) || [])[1] || '';
-    const status = (out.match(/"status"\s*:\s*"(0x[0-9a-fA-F]+)"/) || [])[1] || '';
-    fs.writeFileSync(file, JSON.stringify({ ...prepared, claim: { txHash, status, sentAt: Date.now() } }), { mode: 0o600 });
-    return { txHash, status, statement: prepared.prepared.statement, depositor: prepared.prepared.statement.depositor,
+    const statement = prepared.prepared.statement;
+    // Precise refusals instead of the materializer's one opaque `InvalidLateDeposit()`.
+    if (context.nullifierUsed(statement.depositNullifier)) {
+      return { alreadyClaimed: true, statement, depositor: statement.depositor,
+        howTo: 'this deposit was already refunded on L1 (lateReceiveNullifierUsed); the depositor withdraws the credit from the rollup' };
+    }
+    if (!context.isLateClaimStart(statement.previousBalanceCommitment)) {
+      const error = new Error(
+        `prepared late deposit ${nullifier} starts from ${statement.previousBalanceCommitment}, which is not a late-claim start on ` +
+        `${materializer} (an artifact prepared from the pre-fix late cursor, or from a continuation of another claim, can never be ` +
+        `admitted): run /api/late-deposit/prepare again`);
+      error.status = 409; error.code = 'LATE_CLAIM_START_NOT_ATTESTED';
+      throw error;
+    }
+    const { txHash, status } = sendMaterializerProofCall(materializer, manager, 'claimLateDeposit(address,bytes)', prepared.prepared.compactProof);
+    writePrivateJsonAtomic(file, { ...prepared, claim: { txHash, status, sentAt: Date.now() } });
+    return { txHash, status, statement, depositor: statement.depositor,
       howTo: 'the depositor withdraws the credited amount from the rollup (pendingWithdrawals / pendingTokenWithdrawals) with its own wallet' };
   }).then((out) => res.json(out)).catch((e) => sendRouteError(res, e));
 });
+app.post('/api/late-claim/attest-start', (req, res) => {
+  let ch;
+  try { ch = reqChannel(req); } catch (e) { return sendRouteError(res, e); }
+  withLock(ch, async () => {
+    const context = lateClaimContext(ch);
+    const { start } = await lateClaimStart(ch, context);
+    if (start) return { alreadyAttested: true, startCommitment: start.commitment };
+    const body = req.body || {};
+    const backing = await producer.liveLateClaimStartBacking(ch, {
+      finalizedSettledTxChain: context.finalizedSettledTxChain,
+      finalizedTokenFundsDigest: context.finalizedTokenFundsDigest,
+      ...(body.closedHead ? { closedHead: body.closedHead } : {}),
+    });
+    const { txHash, status } = sendMaterializerProofCall(context.materializer, context.manager,
+      'attestSignedHeadBacking(address,bytes)', backing.compactProof);
+    return { txHash, status, startCommitment: backing.commitment, startSource: backing.source,
+      next: `once ${txHash || 'the transaction'} is finalized: POST /api/late-deposit/prepare?channel=${ch}` };
+  }).then((out) => res.json(out)).catch((e) => sendRouteError(res, e));
+});
+
+// ─── Late incoming: post-close claim of an inter-channel payment no signed state imported ────
+// The payment finalized on L1 but this channel closed before importing it. Like a late deposit
+// it is ONE receive step from this host's closed-head Balance generation that L1 admits
+// (`isLateClaimStart`), independent of every other late claim, and it shares their nullifier set.
+// It additionally carries the payee's RECIPIENT BINDING: a proof, made with the payee's Regev
+// secret key, that opens the payee's slot leaf (key digest, L1 exit address) under a head.
+//
+// SECURITY (Immunefi #105082): WHICH HEAD. The binding opens the closed head when it has the
+// payee's slot. A payee that joined on an N-of-N signed head which never became the close head
+// (the head sat on an unposted own send when the channel froze) has no slot there; its binding
+// opens that signed head and carries the head's proof, and L1 accepts it iff the head's signers
+// are the channel's registered member set. `channel_member late-incoming-binding` applies that
+// rule over the signed-head archive, the daemon reads the mode back from the binding proof, and
+// this route compares the signers with `rollup.channelMemberSetCommitment` (finalized block)
+// before the heavy proof and again on the proved statement (api/lib/late-incoming-head.js).
+//
+// POST /api/late-incoming/prepare?channel=N
+//   body: { transferDescriptor, sourceArtifact? | producerRequestId?, signedHead?, binding? }
+//   `transferDescriptor` / `sourceArtifact`: the sender's, exactly as an ordinary inter-channel
+//   receive takes them; `producerRequestId` fetches the artifact from this daemon when the source
+//   channel is served here. `binding`: a recipient-binding artifact made by the payee's own
+//   wallet, for a payee whose key this host does not hold; without it the host proves the binding
+//   for a slot whose key it can derive. `signedHead`: the digest of the archived head to open
+//   instead of the newest one that has the payee's slot.
+//   Writes ch<N>/late_incoming_<receive nullifier>.json (0600) and returns the statement; then:
+// POST /api/late-incoming/claim?channel=N  body: { nullifier }
+//   sends CloseFundingMaterializer.claimLateIncoming(manager, compactProof) with the relay's L1
+//   key. The payout is credited on the Manager to the slot's signed exit address.
+function lateIncomingBadRequest(message) { return Object.assign(new Error(message), { status: 400 }); }
+// The recipient binding for a payee whose Regev key this host derives. Runs the CLI in the
+// channel directory (its signed-head archive and Falcon aggregate cache live there).
+function proveLateRecipientBinding(ch, context, descriptor, signedHead) {
+  if (signedHead !== undefined && !/^0x[0-9a-fA-F]{64}$/.test(String(signedHead))) {
+    throw lateIncomingBadRequest('signedHead must be the 0x + 64 hex digest of an archived signed head');
+  }
+  const tag = `${process.pid}.${crypto.randomUUID()}`;
+  const descriptorFile = `late_incoming_descriptor.${tag}.json`;
+  const bindingFile = `late_incoming_binding.${tag}.json`;
+  try {
+    fs.writeFileSync(wc(ch, descriptorFile), JSON.stringify(descriptor), { mode: 0o600 });
+    cli(ch, ['late-incoming-binding', descriptorFile, context.closeIntentDigest, context.finalBalanceStateH1, bindingFile,
+      ...(signedHead !== undefined ? [String(signedHead)] : [])]);
+    return JSON.parse(fs.readFileSync(wc(ch, bindingFile), 'utf8'));
+  } finally {
+    for (const file of [descriptorFile, bindingFile]) fs.rmSync(wc(ch, file), { force: true });
+  }
+}
+app.post('/api/late-incoming/prepare', (req, res) => {
+  let ch;
+  try { ch = reqChannel(req); } catch (e) { return sendRouteError(res, e); }
+  (async () => {
+    const body = req.body || {};
+    const descriptor = body.transferDescriptor;
+    if (!descriptor || Number(descriptor.destinationChannelId) !== ch) {
+      throw lateIncomingBadRequest(`late-incoming prepare needs { transferDescriptor } of a payment to channel ${ch}`);
+    }
+    const context = lateClaimContext(ch);
+    const { starts, start } = await lateClaimStart(ch, context);
+    if (!start) throw lateClaimStartNotAttested(ch, context, starts);
+    const source = Number(descriptor.sourceChannelId);
+    let sourceArtifact = body.sourceArtifact;
+    if (!sourceArtifact) {
+      if (!body.producerRequestId || !CHANNELS.includes(source)) {
+        throw lateIncomingBadRequest('late-incoming prepare needs the sender\'s { sourceArtifact }, or { producerRequestId } when the source channel is served by this relay');
+      }
+      sourceArtifact = await producer.liveSendArtifact(source, String(body.producerRequestId));
+    }
+    // The CLI step shares the channel directory with every other CLI call.
+    const binding = body.binding || await withLock(ch, () => proveLateRecipientBinding(ch, context, descriptor, body.signedHead));
+    // The L1 head rule, before the heavy proof. The registered member set is read (once, at
+    // the finalized block) only for a signed-head claim.
+    let registered = null;
+    const l1 = {
+      finalBalanceStateH1: context.finalBalanceStateH1,
+      registeredMemberSetCommitment: () => (registered = registered || context.registeredMemberSetCommitment()),
+    };
+    const recipientHead = lateIncomingHead.requireLateRecipientHead(
+      lateIncomingHead.bindingClaimHead(binding, context.finalBalanceStateH1), l1);
+    const { manager, materializer, closeIntentDigest, finalBalanceStateH1, finalizedSettledTxChain } = context;
+    const out = await producer.livePrepareLateIncoming(ch, {
+      closeIntentDigest, finalBalanceStateH1, finalizedSettledTxChain, startCommitment: start.commitment,
+      descriptor, sourceArtifact, recipientBinding: binding,
+      ...(recipientHead === 'signedHead' ? { registeredMemberSetCommitment: registered } : {}),
+    });
+    // The same rule on the statement that was actually proved: it is what L1 reads.
+    const statement = out.prepared.statement;
+    const proved = lateIncomingHead.requireLateRecipientHead(
+      { headBalanceStateH1: statement.finalBalanceStateH1, signedHeadMemberSet: out.prepared.signedHeadMemberSet || null }, l1);
+    if (proved !== recipientHead) throw new Error(`the daemon proved a ${proved} claim for a ${recipientHead} binding`);
+    const file = wc(ch, `late_incoming_${statement.receiveNullifier}.json`);
+    writePrivateJsonAtomic(file, { channel: ch, manager, materializer, closeIntentDigest, finalBalanceStateH1,
+      finalizedSettledTxChain, startCommitment: start.commitment, recipientHead,
+      ...(registered ? { registeredMemberSetCommitment: registered } : {}), preparedAt: Date.now(), prepared: out.prepared });
+    return { statement, recipientHead, startCommitment: start.commitment, file,
+      ...(out.prepared.signedHeadMemberSet ? { signedHeadMemberSet: out.prepared.signedHeadMemberSet } : {}),
+      alreadyClaimed: context.nullifierUsed(statement.receiveNullifier),
+      next: `POST /api/late-incoming/claim?channel=${ch} { "nullifier": "${statement.receiveNullifier}" }` };
+  })().then((out) => res.json(out)).catch((e) => sendRouteError(res, e));
+});
+app.post('/api/late-incoming/claim', (req, res) => {
+  let ch;
+  try { ch = reqChannel(req); } catch (e) { return sendRouteError(res, e); }
+  withLock(ch, () => {
+    const nullifier = String((req.body && req.body.nullifier) || '');
+    if (!/^0x[0-9a-fA-F]{64}$/.test(nullifier)) throw lateIncomingBadRequest('late-incoming claim needs { nullifier } (0x + 64 hex)');
+    const file = wc(ch, `late_incoming_${nullifier}.json`);
+    if (!fs.existsSync(file)) throw lateIncomingBadRequest(`no prepared late incoming ${nullifier} for channel ${ch}: run /api/late-incoming/prepare first`);
+    const prepared = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const context = lateClaimContext(ch);
+    const { manager, materializer } = context;
+    if (prepared.manager !== manager || prepared.materializer !== materializer) throw new Error('prepared late incoming names another settlement');
+    const statement = prepared.prepared.statement;
+    // Precise refusals instead of the materializer's one opaque `InvalidLateIncoming()`.
+    if (context.nullifierUsed(statement.receiveNullifier)) {
+      return { alreadyClaimed: true, statement, recipient: statement.recipient,
+        howTo: 'this payment was already claimed on L1 (lateReceiveNullifierUsed); the recipient pulls the credit from the Manager' };
+    }
+    if (String(statement.closeIntentDigest).toLowerCase() !== String(context.closeIntentDigest).toLowerCase()) {
+      throw Object.assign(new Error(`prepared late incoming ${nullifier} is for close ${statement.closeIntentDigest}, the channel's materialized close is ${context.closeIntentDigest}`), { status: 409 });
+    }
+    if (!context.isLateClaimStart(statement.previousBalanceCommitment)) {
+      const error = new Error(
+        `prepared late incoming ${nullifier} starts from ${statement.previousBalanceCommitment}, which is not a late-claim start on ` +
+        `${materializer}: run /api/late-incoming/prepare again`);
+      error.status = 409; error.code = 'LATE_CLAIM_START_NOT_ATTESTED';
+      throw error;
+    }
+    const recipientHead = lateIncomingHead.requireLateRecipientHead(
+      { headBalanceStateH1: statement.finalBalanceStateH1, signedHeadMemberSet: prepared.prepared.signedHeadMemberSet || null },
+      { finalBalanceStateH1: context.finalBalanceStateH1, registeredMemberSetCommitment: context.registeredMemberSetCommitment });
+    const { txHash, status } = sendMaterializerProofCall(materializer, manager, 'claimLateIncoming(address,bytes)', prepared.prepared.compactProof);
+    writePrivateJsonAtomic(file, { ...prepared, claim: { txHash, status, sentAt: Date.now() } });
+    return { txHash, status, statement, recipientHead, recipient: statement.recipient,
+      howTo: 'the recipient pulls the credited amount from the Manager with its own wallet' };
+  }).then((out) => res.json(out)).catch((e) => sendRouteError(res, e));
+});
+
 
 // GET /api/settlement?channel=N
 app.get('/api/settlement', (req, res) => {

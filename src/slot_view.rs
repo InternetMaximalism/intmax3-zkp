@@ -25,7 +25,10 @@ use crate::{
         extract_address_from_recipient,
     },
     common::{
-        balance_state::{BalanceState, SlotRow, settled_tx_chain_push, tx_leaf_hash},
+        balance_state::{
+            BalanceState, SlotRow, settled_send_entry_for_transfers, settled_tx_chain_push,
+            tx_leaf_hash,
+        },
         channel::{
             ChannelProofEnvelope, ChannelRecord, ChannelState, ChannelStateHeader, ChannelTx,
             InterChannelTx, MemberSignature, MerkleInclusionProof, ProofBackend,
@@ -538,33 +541,12 @@ pub struct BuiltViewInterChannelSend {
     pub new_balance: u64,
 }
 
-/// The settled-tx-chain leaf an inter-channel debit pushes: the burn descriptor for an L1 burn,
-/// the tx leaf otherwise. Recomputed by the co-signer from the signed tx.
-fn debit_chain_leaf(tx: &InterChannelTx, amount: u64) -> WResult<(Bytes32, Bytes32)> {
-    let delta = tx
-        .receiver_deltas
-        .first()
-        .ok_or_else(|| WalletError("inter-channel tx has no receiver delta".into()))?;
-    let tx_leaf = tx_leaf_hash(
-        tx.source_pk_g,
-        tx.sender_delta_ct.digest(),
-        delta.receiver_pk_g,
-        delta.receiver_regev_pk_digest,
-        delta.amount.digest(),
-    );
-    let chain_leaf = if tx.destination_channel_id.channel_id() == BURN_CHANNEL_ID {
-        burn_descriptor(
-            tx.source_channel_id,
-            tx.base_nonce,
-            tx_leaf,
-            delta.receiver_pk_g,
-            tx.token_index,
-            u64_to_u256(amount),
-        )
-    } else {
-        tx_leaf
-    };
-    Ok((tx_leaf, chain_leaf))
+/// The settled-tx-chain entry an inter-channel debit (send or L1 burn) pushes: the `IMTS` entry
+/// of the canonical base send, recomputed by the co-signer from the signed tx and the E-2-proved
+/// amount (Immunefi #105989 / #106841: no longer the bare tx leaf or burn descriptor).
+fn debit_chain_leaf(tx: &InterChannelTx, amount: u64) -> WResult<Bytes32> {
+    tx.settled_send_entry(amount)
+        .map_err(|e| WalletError(format!("inter-channel debit chain entry: {e}")))
 }
 
 /// Inter-channel send from a slot view. Mirrors `wallet_core::build_inter_channel_send_with`
@@ -689,8 +671,12 @@ pub fn build_view_inter_channel_send(
     next.small_block_number = prev.small_block_number + 1;
     next.channel_fund.amounts[token_slot] -= u64_to_u256(amount);
     next.balance_state.slot_tree_root = view.slot_root_for(&next_row);
-    next.balance_state.settled_tx_chain =
-        settled_tx_chain_push(prev.balance_state.settled_tx_chain, burn_aux);
+    // Immunefi #105989 / #106841: the `IMTS` entry of the base send just built, as in
+    // `wallet_core::build_inter_channel_send_with` (and `debit_chain_leaf` on the co-signer side).
+    next.balance_state.settled_tx_chain = settled_tx_chain_push(
+        prev.balance_state.settled_tx_chain,
+        settled_send_entry_for_transfers(std::slice::from_ref(&base_transfer), base_nonce),
+    );
     next.balance_state.settled_tx_accumulator_root = view.accumulator_root_after_push(tx_hash);
     next.balance_state.state_version = prev.balance_state.state_version + 1;
     next.h2_tag = tx_tree_root;
@@ -847,7 +833,7 @@ pub fn inflate_inter_channel_debit(
     if prev.channel_fund.amounts[token_slot] < u64_to_u256(slim.amount) {
         return err("channel fund below the debit amount");
     }
-    let (_tx_leaf, chain_leaf) = debit_chain_leaf(tx, slim.amount)?;
+    let chain_leaf = debit_chain_leaf(tx, slim.amount)?;
     let mut accumulator = snapshot.settled_tx_accumulator.clone();
     if accumulator.len() as u64 >= 1u64 << accumulator.height() {
         return err("settled-tx accumulator is full");

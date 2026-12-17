@@ -106,6 +106,13 @@ contract IntmaxRollup {
     // (`withdrawNative` credits `pendingWithdrawals`, the recipient then pulls via `withdraw(amount)`,
     // which sends to `msg.sender` and reverts with `WithdrawTransferFailed`).
     error EthDepositValueMismatch();
+    /// @dev Immunefi #104939: a zero-amount deposit pays nothing yet takes one strictly ordered
+    ///      slot of the deposit chain (one recursive proving step in front of every later deposit).
+    error DepositAmountZero();
+    /// @dev Immunefi #104924: every exit lane of a deposit (channel import, Manager claims,
+    ///      `claimLateDeposit`) carries the amount in 64 bits; a larger deposit could enter but
+    ///      never leave.
+    error DepositAmountExceedsU64();
     error NonEthDepositMustNotCarryEth();
     error WithdrawTransferFailed();
     error KzgVerifierAlreadySet();
@@ -118,6 +125,13 @@ contract IntmaxRollup {
     ///      authorized producer moving either field makes the transaction revert before stake or
     ///      batch state is written.
     error BlockHeadMoved();
+    /// @dev Immunefi #104962: `postBlockAndSubmitWithHeads` takes exactly one head digest per
+    ///      sub-block.
+    error HeadDigestCountMismatch();
+    /// @dev Immunefi #104962: a sub-block that names a signer must carry the digest of the head
+    ///      its members signed, and a sub-block that names none must carry zero. The endpoints
+    ///      without head digests therefore refuse a sub-block that names a signer.
+    error HeadDigestMismatch();
     /// The producer's declared pending-chain pin is unknown or predates an already processed
     /// checkpoint. Every real pending-chain pair is retained so a proof may consume its exact
     /// historical prefix even when a later deposit/registration races publication.
@@ -711,6 +725,24 @@ contract IntmaxRollup {
     mapping(uint256 => BatchMetadata) internal _batchMetadata;
     uint64 public processedDepositCount;
 
+    /// @notice The head a signed sub-block authorized: block number => IMCH digest
+    ///         (`ChannelState::signing_digest()`) of the channel state its members N-of-N signed,
+    ///         as posted with the block. Zero for a block posted without one.
+    /// @dev SECURITY (Immunefi #104962). A signed post moves the channel's `lastPostedBlock`, after
+    ///      which no earlier head can close; the head the post authorized used to exist only in
+    ///      the validity proof's private witness, so a co-signer that kept its own signature left
+    ///      the other members no closable head. `_postBlock` seals the block hash chain with this
+    ///      digest and the validity circuit seals with the digest it recomputed and saw N-of-N
+    ///      signed (`posted_head.rs`), so the two chains agree only if they are the same digest.
+    ///      The value is UNAUTHENTICATED until its block is finalized: read it through
+    ///      `isFinalizedPostedHead`. Deleted with its block by `_rollbackBatch`. Declared last so
+    ///      no earlier storage slot moves.
+    mapping(uint64 => bytes32) public postedHeadDigest;
+
+    /// @dev "IMPH": domain word of the posted-head seal. MUST equal the Rust
+    ///      `POSTED_HEAD_SEAL_DOMAIN` (`src/circuits/validity/block_hash_chain/posted_head.rs`).
+    bytes4 private constant POSTED_HEAD_SEAL_DOMAIN = 0x494d5048;
+
     /// @notice Mask to clear top 3 bits so a 256-bit value fits in the
     ///         BLS12-381 scalar field (used for KZG blob field elements).
 
@@ -1025,7 +1057,9 @@ contract IntmaxRollup {
         // the deployment chain, but this endpoint's preflight can be raced by another producer,
         // so a public deployment only ever publishes through `postBlockAndSubmitGuarded`.
         if (block.chainid != ROLLUP_LOCAL_DEVNET_CHAIN_ID) revert ReleaseRuntimeUnavailable();
-        _postBlockAndSubmitPinned(subBlocks, proofHash, proofLength, stateRoot, expectedPendingChains);
+        _postBlockAndSubmitPinned(
+            subBlocks, _noHeadDigests(), proofHash, proofLength, stateRoot, expectedPendingChains
+        );
     }
 
     /// @notice Post a batch using both its authenticated pending-chain checkpoint and the exact
@@ -1042,14 +1076,87 @@ contract IntmaxRollup {
         uint64 expectedBlockNumber,
         bytes32 expectedBlockHashChain
     ) external payable releaseRuntime nonReentrant {
+        _postGuarded(
+            subBlocks,
+            _noHeadDigests(),
+            proofHash,
+            proofLength,
+            stateRoot,
+            expectedPendingChains,
+            expectedBlockNumber,
+            expectedBlockHashChain
+        );
+    }
+
+    /// @notice `postBlockAndSubmitGuarded` plus, for every sub-block, the digest of the channel
+    ///         head its member signatures authorize (zero for a sub-block that names no signer).
+    ///         This is the only endpoint that accepts a batch containing a signed sub-block:
+    ///         the validity circuit seals every signing block with its head digest, so a signed
+    ///         sub-block posted without one could never be finalized, and `postBlockAndSubmit`
+    ///         / `postBlockAndSubmitGuarded` revert `HeadDigestMismatch` on it.
+    /// @dev SECURITY (Immunefi #104962). `headDigests[i]` is the IMCH digest
+    ///      (`ChannelState::signing_digest()`) of the head all N members of `subBlocks[i]`'s
+    ///      channel signed. It is sealed into the block hash chain and recorded in
+    ///      `postedHeadDigest`, which makes the posted head closable by any member once the block
+    ///      is finalized, without the signatures (`isFinalizedPostedHead`). Nothing here trusts the
+    ///      producer: a digest the members did not sign gives a chain no validity proof reaches,
+    ///      the batch is removed, and the record goes with it.
+    function postBlockAndSubmitWithHeads(
+        SubBlock[] calldata subBlocks,
+        bytes32[] calldata headDigests,
+        bytes32 proofHash,
+        uint32 proofLength,
+        bytes32 stateRoot,
+        bytes32 expectedPendingChains,
+        uint64 expectedBlockNumber,
+        bytes32 expectedBlockHashChain
+    ) external payable releaseRuntime nonReentrant {
+        // An empty batch reverts `EmptyBatch` below, so a matching count is never zero here and
+        // `_postBlock` can tell this endpoint (one digest per sub-block) from the endpoints that
+        // carry none.
+        if (headDigests.length != subBlocks.length) revert HeadDigestCountMismatch();
+        _postGuarded(
+            subBlocks,
+            headDigests,
+            proofHash,
+            proofLength,
+            stateRoot,
+            expectedPendingChains,
+            expectedBlockNumber,
+            expectedBlockHashChain
+        );
+    }
+
+    /// @dev The predecessor guard of the two production endpoints, evaluated before the stake is
+    ///      recorded or any block/submission state is mutated. Shared so the posting path is
+    ///      compiled once for both (EIP-170 budget).
+    function _postGuarded(
+        SubBlock[] calldata subBlocks,
+        bytes32[] calldata headDigests,
+        bytes32 proofHash,
+        uint32 proofLength,
+        bytes32 stateRoot,
+        bytes32 expectedPendingChains,
+        uint64 expectedBlockNumber,
+        bytes32 expectedBlockHashChain
+    ) private {
         if (blockNumber != expectedBlockNumber || blockHashChain != expectedBlockHashChain) {
             revert BlockHeadMoved();
         }
-        _postBlockAndSubmitPinned(subBlocks, proofHash, proofLength, stateRoot, expectedPendingChains);
+        _postBlockAndSubmitPinned(subBlocks, headDigests, proofHash, proofLength, stateRoot, expectedPendingChains);
+    }
+
+    /// @dev The empty digest list of the endpoints that predate `postBlockAndSubmitWithHeads`.
+    function _noHeadDigests() private pure returns (bytes32[] calldata none) {
+        assembly ("memory-safe") {
+            none.offset := 0
+            none.length := 0
+        }
     }
 
     function _postBlockAndSubmitPinned(
         SubBlock[] calldata subBlocks,
+        bytes32[] calldata headDigests,
         bytes32 proofHash,
         uint32 proofLength,
         bytes32 stateRoot,
@@ -1084,6 +1191,7 @@ contract IntmaxRollup {
         }
         _postBlockAndSubmit(
             subBlocks,
+            headDigests,
             proofHash,
             proofLength,
             stateRoot,
@@ -1095,6 +1203,7 @@ contract IntmaxRollup {
 
     function _postBlockAndSubmit(
         SubBlock[] calldata subBlocks,
+        bytes32[] calldata headDigests,
         bytes32 proofHash,
         uint32 proofLength,
         bytes32 stateRoot,
@@ -1105,8 +1214,9 @@ contract IntmaxRollup {
         if (!isBlockProducer[msg.sender] && msg.sender != blockProducerAdmin) {
             revert NotAuthorizedBlockProducer();
         }
-        BatchMetadata memory meta =
-            _postBlock(subBlocks, checkpointDepositChain, checkpointRegistrationChain, checkpointDepositCount);
+        BatchMetadata memory meta = _postBlock(
+            subBlocks, headDigests, checkpointDepositChain, checkpointRegistrationChain, checkpointDepositCount
+        );
         uint256 submissionId = _submit(proofHash, proofLength, stateRoot);
         _batchMetadata[submissionId] = meta;
         _submissions[submissionId].postIndex = _chargeBond();
@@ -1128,6 +1238,7 @@ contract IntmaxRollup {
 
     function _postBlock(
         SubBlock[] calldata subBlocks,
+        bytes32[] calldata headDigests,
         bytes32 checkpointDepositChain,
         bytes32 checkpointRegistrationChain,
         uint64 checkpointDepositCount
@@ -1179,7 +1290,8 @@ contract IntmaxRollup {
             // a signer slot is set. An all-zero sub-block labelled with another channel's id used
             // to be recorded all the same, raising that channel's `lastPostedBlock` above its last
             // real send so no honest backing proof could ever satisfy the close ordering rule.
-            if (exitMaterializer != address(0) && _hasSigner(subBlocks[i].keyIds)) {
+            bool signedSubBlock = _hasSigner(subBlocks[i].keyIds);
+            if (exitMaterializer != address(0) && signedSubBlock) {
                 uint32 postedChannel = subBlocks[i].channelId;
                 assembly ("memory-safe") {
                     let ptr := mload(0x40)
@@ -1223,6 +1335,26 @@ contract IntmaxRollup {
             );
             blockDepositHash[currentBlockNumber] = depositHash;
             blockChannelRegHash[currentBlockNumber] = regHash;
+
+            // SECURITY (Immunefi #104962): seal a signed sub-block with the head its members
+            // signed and record that head. The validity circuit seals a block exactly when it
+            // applies a member signature, with the IMCH digest it recomputed and saw N-of-N
+            // signed; a sealed preimage (68 bytes) can never equal an unsealed block preimage
+            // (140 bytes or more), so `finalize` accepts this batch only if this digest IS that
+            // digest. A sub-block that names a signer always applies a signature in a provable
+            // block (the channel leaf's previous block number is below the current one), hence
+            // the two-way check: no signed sub-block without its head, and no head on a
+            // sub-block nobody signed. The endpoints without digests (`headDigests` empty) carry
+            // a zero digest for every sub-block, so the same check makes them refuse a signed
+            // sub-block: its unsealed chain value is one no validity proof can reach, and it
+            // would retire the channel's earlier heads (`recordPost` above) for a batch that can
+            // only be removed at the finalize deadline.
+            bytes32 headDigest = headDigests.length == 0 ? bytes32(0) : headDigests[i];
+            if ((headDigest != bytes32(0)) != signedSubBlock) revert HeadDigestMismatch();
+            if (signedSubBlock) {
+                currentHash = _sealPostedHead(currentHash, headDigest);
+                postedHeadDigest[currentBlockNumber] = headDigest;
+            }
 
             emit BlockPosted(
                 currentBlockNumber,
@@ -1269,6 +1401,13 @@ contract IntmaxRollup {
         releaseRuntime
         nonReentrant
     {
+        // SECURITY (Immunefi #104924, #104939): refuse an amount no exit lane can return, and a
+        // zero amount, before any value, escrow or deposit-chain effect, on the ETH and the
+        // ERC-20 lane alike. The channel import, the Manager claims and `claimLateDeposit` are
+        // 64-bit, so an accepted amount of 2^64 base units or more would stay in escrow forever.
+        if (amount == 0) revert DepositAmountZero();
+        if (amount > type(uint64).max) revert DepositAmountExceedsU64();
+
         // --- Native-ETH escrow (Phase 1) ---
         // SECURITY: For ETH deposits the caller MUST forward exactly `amount` wei; we then grow
         // `totalEscrowed`, the global ceiling for all future native payouts. CEI: this is a pure
@@ -1717,6 +1856,28 @@ contract IntmaxRollup {
     // -----------------------------------------------------------------------
     // View helpers
     // -----------------------------------------------------------------------
+
+    /// @notice True only when `digest` is the head recorded for block `postedBlockNumber` AND
+    ///         that block is finalized: the validity proof then showed that the registered
+    ///         members of the block's channel N-of-N signed exactly the channel state with this
+    ///         IMCH digest.
+    /// @dev SECURITY (Immunefi #104962). This is the statement a close may rely on in place of
+    ///      the N signatures (`ChannelSettlementManager`, close proof with a nonzero
+    ///      posted-head block number).
+    ///      - Optimistic finality: a posted digest is unchecked calldata until a validity proof
+    ///        covers its block, so nothing above `latestFinalizedBlockNumber` qualifies. A block
+    ///        at or below that height can no longer be removed (`fraudProof` reverts
+    ///        `SubmissionBeforeFinalizedBlock`, `_truncateSubmissions` reverts on a finalized
+    ///        entry), so a true answer stays true.
+    ///      - Channel binding: the record is keyed by block number only. The IMCH preimage
+    ///        commits to the channel id, and both the validity circuit and the close circuit fix
+    ///        that limb to their own channel, so a head recorded for one channel never equals the
+    ///        digest of another channel's close.
+    ///      - A zero digest never qualifies: zero is the "no record" value.
+    function isFinalizedPostedHead(uint64 postedBlockNumber, bytes32 digest) external view returns (bool) {
+        return digest != bytes32(0) && postedBlockNumber <= latestFinalizedBlockNumber
+            && postedHeadDigest[postedBlockNumber] == digest;
+    }
 
     function getSubmission(uint256 id) external view returns (SubmissionView memory) {
         Submission storage sub = _submissions[id];
@@ -2294,6 +2455,9 @@ contract IntmaxRollup {
                 delete blockDepositHash[bn];
                 delete blockChannelRegHash[bn];
                 delete blockHashChainAt[bn];
+                // Immunefi #104962: the head record dies with its block, so a digest that was
+                // never proven cannot survive at a block number that is posted again.
+                delete postedHeadDigest[bn];
                 if (bn == meta.startBlockNumber) break;
                 unchecked {
                     --bn;
@@ -2395,6 +2559,12 @@ contract IntmaxRollup {
             mstore(0x40, and(add(cursor, 31), not(31)))
         }
         return result;
+    }
+
+    /// @dev The posted-head seal, byte-identical to Rust `posted_head::seal_posted_head`:
+    ///      keccak256("IMPH" || blockHash || headDigest), 68 bytes (Immunefi #104962).
+    function _sealPostedHead(bytes32 blockHash, bytes32 headDigest) internal pure returns (bytes32) {
+        return keccak256(abi.encodePacked(POSTED_HEAD_SEAL_DOMAIN, blockHash, headDigest));
     }
 
     /// @dev Compute deposit hash matching Rust's Deposit::hash_with_prev_hash:

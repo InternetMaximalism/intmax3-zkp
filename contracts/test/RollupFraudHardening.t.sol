@@ -7,6 +7,7 @@ import {BlobKZGVerifierExt} from "../src/BlobKZGVerifier.sol";
 import {KZGProof, TestProofDaVerifier} from "./helpers/ProofDaTestHelper.sol";
 import {IPinnedMleVerifierV2} from "../src/IPinnedMleVerifierV2.sol";
 import {MockPinnedMleVerifierV2} from "./helpers/MockPinnedMleVerifierV2.sol";
+import {PostedHeads} from "./helpers/PostedHeads.sol";
 
 abstract contract PinnedVerifierV2Stub is IPinnedMleVerifierV2 {
     uint256 public constant override allowedChainId = 31337;
@@ -441,9 +442,15 @@ contract RollupFraudHardeningTest is Test {
         uint32[] memory ids = new uint32[](1);
         ids[0] = 1;
         _mockBlob();
-        rollup.postBlockAndSubmit{value: 1 ether}(
-            _batch(1, ids, 100, bytes32(uint256(0x101))), keccak256("p"), 1, keccak256("s"),
-            rollup.pendingChainsPin()
+        rollup.postBlockAndSubmitWithHeads{value: 1 ether}(
+            _batch(1, ids, 100, bytes32(uint256(0x101))),
+            PostedHeads.mock(_batch(1, ids, 100, bytes32(uint256(0x101)))),
+            keccak256("p"),
+            1,
+            keccak256("s"),
+            rollup.pendingChainsPin(),
+            rollup.blockNumber(),
+            rollup.blockHashChain()
         );
         bytes32 chainWithD1Only = rollup.blockDepositHash(1);
         assertTrue(chainWithD1Only != bytes32(0), "D1 folded into the posted block");
@@ -468,9 +475,15 @@ contract RollupFraudHardeningTest is Test {
         // ...so the deposit chain that entitles anyone to it must not be rolled back either.
         // Re-post: the new block must carry a chain that still includes D2.
         _mockBlob();
-        rollup.postBlockAndSubmit{value: 1 ether}(
-            _batch(1, ids, 300, bytes32(uint256(0x303))), keccak256("p2"), 1, keccak256("s2"),
-            rollup.pendingChainsPin()
+        rollup.postBlockAndSubmitWithHeads{value: 1 ether}(
+            _batch(1, ids, 300, bytes32(uint256(0x303))),
+            PostedHeads.mock(_batch(1, ids, 300, bytes32(uint256(0x303)))),
+            keccak256("p2"),
+            1,
+            keccak256("s2"),
+            rollup.pendingChainsPin(),
+            rollup.blockNumber(),
+            rollup.blockHashChain()
         );
         assertTrue(
             rollup.blockDepositHash(1) != chainWithD1Only,
@@ -485,9 +498,15 @@ contract RollupFraudHardeningTest is Test {
         uint32[] memory ids = new uint32[](1);
         ids[0] = 1;
         _mockBlob();
-        rollup.postBlockAndSubmit{value: 1 ether}(
-            _batch(1, ids, 100, bytes32(uint256(0x101))), keccak256("p"), 1, keccak256("s"),
-            rollup.pendingChainsPin()
+        rollup.postBlockAndSubmitWithHeads{value: 1 ether}(
+            _batch(1, ids, 100, bytes32(uint256(0x101))),
+            PostedHeads.mock(_batch(1, ids, 100, bytes32(uint256(0x101)))),
+            keccak256("p"),
+            1,
+            keccak256("s"),
+            rollup.pendingChainsPin(),
+            rollup.blockNumber(),
+            rollup.blockHashChain()
         );
         bytes32 regChainBefore = rollup.blockChannelRegHash(1);
 
@@ -504,9 +523,15 @@ contract RollupFraudHardeningTest is Test {
 
         // Re-post; the registration must still be in the chain.
         _mockBlob();
-        rollup.postBlockAndSubmit{value: 1 ether}(
-            _batch(1, ids, 300, bytes32(uint256(0x303))), keccak256("p2"), 1, keccak256("s2"),
-            rollup.pendingChainsPin()
+        rollup.postBlockAndSubmitWithHeads{value: 1 ether}(
+            _batch(1, ids, 300, bytes32(uint256(0x303))),
+            PostedHeads.mock(_batch(1, ids, 300, bytes32(uint256(0x303)))),
+            keccak256("p2"),
+            1,
+            keccak256("s2"),
+            rollup.pendingChainsPin(),
+            rollup.blockNumber(),
+            rollup.blockHashChain()
         );
         assertTrue(
             rollup.blockChannelRegHash(1) != regChainBefore,
@@ -568,8 +593,15 @@ contract RollupFraudHardeningTest is Test {
         _mockBlob();
         target.setBlockProducer(address(this), true);
         vm.deal(address(this), address(this).balance + 1 ether);
-        target.postBlockAndSubmit{value: 1 ether}(
-            batch, bytes32(uint256(1)), 1, stateRoot, target.pendingChainsPin()
+        target.postBlockAndSubmitWithHeads{value: 1 ether}(
+            batch,
+            PostedHeads.mock(batch),
+            bytes32(uint256(1)),
+            1,
+            stateRoot,
+            target.pendingChainsPin(),
+            target.blockNumber(),
+            target.blockHashChain()
         );
         pis.finalBlockNumber = target.blockNumber();
         pis.finalBlockChain = target.blockHashChain();
@@ -654,9 +686,17 @@ contract RollupFraudHardeningTest is Test {
         vm.blobhashes(hs);
         target.setBlockProducer(poster, true);
         bytes32 pin = target.pendingChainsPin();
+        PostedHeads.Head memory postHead1 = PostedHeads.read(target);
         vm.prank(poster);
-        target.postBlockAndSubmit{value: 1 ether}(
-            batch, keccak256(proofBytes), uint32(proofBytes.length), stateRoot, pin
+        target.postBlockAndSubmitWithHeads{value: 1 ether}(
+            batch,
+            PostedHeads.mock(batch),
+            keccak256(proofBytes),
+            uint32(proofBytes.length),
+            stateRoot,
+            pin,
+            postHead1.number,
+            postHead1.chain
         );
     }
 

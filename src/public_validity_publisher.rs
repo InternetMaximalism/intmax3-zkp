@@ -2,7 +2,8 @@
 //!
 //! The API/prover is intentionally keyless. This module is the narrow operator-owned boundary
 //! that turns its candidate-bound posting/finalization envelope into three L1 writes:
-//! `postBlockAndSubmitGuarded` (EIP-4844), `attestProofData`, and `finalize`. Every write is signed
+//! `postBlockAndSubmitWithHeads` (EIP-4844; the guarded post plus one head digest per sub-block,
+//! Immunefi #104962), `attestProofData`, and `finalize`. Every write is signed
 //! persisted as a raw transaction before publication. A restart can therefore only replay the
 //! exact transaction; it can never guess whether an unjournaled write escaped.
 
@@ -64,7 +65,18 @@ const MAX_JOURNAL_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_RAW_TRANSACTION_CHARS: usize = 4 * 1024 * 1024;
 const MAX_RPC_JSON_BYTES: usize = 16 * 1024 * 1024;
 const EVENT_LOG_BLOCK_SPAN: u64 = 10_000;
-const POST_SIGNATURE: &str = "postBlockAndSubmitGuarded((uint32,uint64,bytes32,uint32[])[],bytes32,uint32,bytes32,bytes32,uint64,bytes32)";
+// SECURITY (Immunefi #104962): the validity circuit seals the block hash chain of every block
+// that applies a member signature with the IMCH digest of the head its members signed, and
+// `IntmaxRollup` seals a posted sub-block only with a digest it is handed. A signed sub-block
+// posted through an endpoint without digests can never be finalized (and the rollup now refuses
+// it), so this publisher posts only through the heads endpoint.
+const POST_FUNCTION: &str = "postBlockAndSubmitWithHeads";
+const POST_SIGNATURE: &str = "postBlockAndSubmitWithHeads((uint32,uint64,bytes32,uint32[])[],bytes32[],bytes32,uint32,bytes32,bytes32,uint64,bytes32)";
+/// "IMPH": MUST equal `IntmaxRollup.POSTED_HEAD_SEAL_DOMAIN` and the Rust
+/// `posted_head::POSTED_HEAD_SEAL_DOMAIN`.
+const POSTED_HEAD_SEAL_DOMAIN: [u8; 4] =
+    crate::circuits::validity::block_hash_chain::posted_head::POSTED_HEAD_SEAL_DOMAIN.to_be_bytes();
+const ZERO_WORD_HEX: &str = "0x0000000000000000000000000000000000000000000000000000000000000000";
 const ATTEST_SIGNATURE: &str = "attestProofData(uint256,bytes,bytes)";
 const FINALIZE_SIGNATURE: &str =
     "finalize(uint256,bytes32,(uint64,bytes32,bytes32,uint64,bytes32,bytes32,address),bytes)";
@@ -165,6 +177,17 @@ struct PostingSubBlock {
     key_ids: Vec<u32>,
     deposit_hash_chain: String,
     channel_reg_hash_chain: String,
+    /// `headDigests[i]` of the post: the IMCH digest of the head this sub-block's members N-of-N
+    /// signed, zero for a sub-block that names no signer (Immunefi #104962). Required: an
+    /// envelope written before the posted-head seal has no such field and is refused, because
+    /// its proof was built for a chain L1 no longer computes for a signed sub-block.
+    head_digest: String,
+}
+
+impl PostingSubBlock {
+    fn names_signer(&self) -> bool {
+        self.key_ids.iter().any(|&key_id| key_id != 0)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -196,6 +219,8 @@ struct PreparedEnvelope {
     proof_length: u32,
     post_calldata: String,
     post_cast_sub_blocks: String,
+    /// `cast` literal of the `bytes32[] headDigests` argument, one entry per sub-block.
+    post_cast_head_digests: String,
     final_state_root: String,
     expected_pending_chains: String,
     vpis: Value,
@@ -280,6 +305,13 @@ struct DeploymentManifest {
     mle_proof_layout_hash: String,
     mle_compact_layout_hash: String,
     mle_compact_proof_encoding: String,
+    /// The reviewed selector of the post this publisher signs. The JSON key keeps its historical
+    /// name (`postBlockAndSubmitGuardedSelector`); since Immunefi #104962 the post is
+    /// `postBlockAndSubmitWithHeads` and the pinned value must be `0x8651f939`. A manifest that
+    /// still pins the guarded endpoint's selector is refused (`deployment ABI selector mismatch`),
+    /// which is the intended fail-closed behaviour: that deployment's rollup predates the head
+    /// record or the manifest was reviewed against the old ABI.
+    #[serde(alias = "postBlockAndSubmitWithHeadsSelector")]
     post_block_and_submit_guarded_selector: String,
     attest_proof_data_selector: String,
     finalize_selector: String,
@@ -1087,7 +1119,47 @@ fn validated_compact_mle_v2_fixture(
     })
 }
 
+/// The block hash chain after `block`, exactly as `IntmaxRollup._postBlock` computes it when the
+/// sub-block is posted through `postBlockAndSubmitWithHeads` and as the validity circuit proves
+/// it (`posted_head::posted_block_hash_chain`): the plain block hash, sealed with the head digest
+/// when the sub-block names a signer.
+///
+/// SECURITY (Immunefi #104962): the two-way rule is L1's `HeadDigestMismatch`. A signed
+/// sub-block without its digest, or a digest on a sub-block nobody signed, is refused here before
+/// anything is signed, instead of predicting a chain the rollup would never reach.
 fn posted_block_hash(
+    previous: &str,
+    block: &PostingSubBlock,
+) -> std::result::Result<String, String> {
+    let head_digest = decode_hex(
+        &Value::String(block.head_digest.clone()),
+        Some(32),
+        "sub-block head digest",
+    )?;
+    let has_head_digest = head_digest.iter().any(|&byte| byte != 0);
+    if has_head_digest != block.names_signer() {
+        return Err(format!(
+            "sub-block names a signer = {} but its head digest is {}",
+            block.names_signer(),
+            if has_head_digest { "nonzero" } else { "zero" }
+        ));
+    }
+    let block_hash = plain_posted_block_hash(previous, block)?;
+    if !has_head_digest {
+        return Ok(block_hash);
+    }
+    // keccak256("IMPH" || blockHash || headDigest), 68 bytes: IntmaxRollup._sealPostedHead.
+    let mut material = POSTED_HEAD_SEAL_DOMAIN.to_vec();
+    material.extend(decode_hex(
+        &Value::String(block_hash),
+        Some(32),
+        "block hash",
+    )?);
+    material.extend(head_digest);
+    Ok(keccak_hex(&material))
+}
+
+fn plain_posted_block_hash(
     previous: &str,
     block: &PostingSubBlock,
 ) -> std::result::Result<String, String> {
@@ -1248,6 +1320,25 @@ fn prepare_envelope(bytes: &[u8]) -> Result<PreparedEnvelope> {
             &format!("subBlocks[{index}].channelRegHashChain"),
         )
         .map_err(&fail)?;
+        // Immunefi #104962: one head digest per sub-block, nonzero exactly when the sub-block
+        // names a signer (`IntmaxRollup` reverts `HeadDigestMismatch` otherwise).
+        let head_digest = normalize_hex(
+            &block.head_digest,
+            32,
+            &format!("subBlocks[{index}].headDigest"),
+        )
+        .map_err(&fail)?;
+        if same_hex(&head_digest, ZERO_WORD_HEX) == block.names_signer() {
+            return Err(fail(format!(
+                "postingArtifact.subBlocks[{index}] names a signer = {} but its headDigest is {}",
+                block.names_signer(),
+                if block.names_signer() {
+                    "zero"
+                } else {
+                    "nonzero"
+                }
+            )));
+        }
     }
     let final_block = envelope
         .posting_artifact
@@ -1378,11 +1469,21 @@ fn prepare_envelope(bytes: &[u8]) -> Result<PreparedEnvelope> {
     let initial_chain_value = Value::String(initial_block_chain.clone());
     let sub_blocks_kind = AbiKind::DynamicArray(Box::new(post_sub_block_kind()));
     let bytes32_kind = AbiKind::FixedBytes(32);
+    let head_digests_kind = AbiKind::DynamicArray(Box::new(AbiKind::FixedBytes(32)));
+    let head_digests_value = Value::Array(
+        envelope
+            .posting_artifact
+            .sub_blocks
+            .iter()
+            .map(|block| Value::String(block.head_digest.clone()))
+            .collect(),
+    );
     let u32_kind = AbiKind::Uint(32);
     let post_calldata = encode_function(
-        "postBlockAndSubmitGuarded",
+        POST_FUNCTION,
         &[
             (&sub_blocks_kind, &sub_blocks_value, "subBlocks"),
+            (&head_digests_kind, &head_digests_value, "headDigests"),
             (&bytes32_kind, &proof_hash_value, "proofHash"),
             (&u32_kind, &proof_length_value, "proofLength"),
             (&bytes32_kind, &final_root_value, "stateRoot"),
@@ -1418,6 +1519,16 @@ fn prepare_envelope(bytes: &[u8]) -> Result<PreparedEnvelope> {
                     .collect::<Vec<_>>()
                     .join(",")
             ))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    let post_cast_head_digests = format!(
+        "[{}]",
+        envelope
+            .posting_artifact
+            .sub_blocks
+            .iter()
+            .map(|block| block.head_digest.as_str())
             .collect::<Vec<_>>()
             .join(",")
     );
@@ -1473,6 +1584,7 @@ fn prepare_envelope(bytes: &[u8]) -> Result<PreparedEnvelope> {
         proof_length,
         post_calldata,
         post_cast_sub_blocks,
+        post_cast_head_digests,
         final_state_root,
         expected_pending_chains,
         vpis,
@@ -1894,6 +2006,7 @@ fn sign_blob_transaction(
         &prepared.envelope.rollup,
         POST_SIGNATURE,
         &prepared.post_cast_sub_blocks,
+        &prepared.post_cast_head_digests,
         &prepared.proof_hash,
         &proof_length,
         &prepared.final_state_root,
@@ -5472,6 +5585,7 @@ mod tests {
             proof_length: 4,
             post_calldata: "0x01020304".into(),
             post_cast_sub_blocks: "[]".into(),
+            post_cast_head_digests: "[]".into(),
             final_state_root: word(0x34),
             expected_pending_chains: word(0x15),
             vpis,
@@ -5492,10 +5606,11 @@ const subBlockComponents = [
 ];
 const calldata = new Interface([{
   type: 'function',
-  name: 'postBlockAndSubmitGuarded',
+  name: 'postBlockAndSubmitWithHeads',
   stateMutability: 'payable',
   inputs: [
     { name: 'subBlocks', type: 'tuple[]', components: subBlockComponents },
+    { name: 'headDigests', type: 'bytes32[]' },
     { name: 'proofHash', type: 'bytes32' },
     { name: 'proofLength', type: 'uint32' },
     { name: 'stateRoot', type: 'bytes32' },
@@ -5504,8 +5619,9 @@ const calldata = new Interface([{
     { name: 'expectedBlockHashChain', type: 'bytes32' },
   ],
   outputs: [],
-}]).encodeFunctionData('postBlockAndSubmitGuarded', [
+}]).encodeFunctionData('postBlockAndSubmitWithHeads', [
   input.subBlocks,
+  input.headDigests,
   input.proofHash,
   input.proofLength,
   input.stateRoot,
@@ -5589,6 +5705,7 @@ process.stdout.write(calldata);
             "txTreeRoot": word(0xef),
             "keyIds": [1, 0],
         }]);
+        let head_digests = serde_json::json!([word(0x77)]);
         let proof_hash = Value::String(word(0x11));
         let proof_length = Value::from(131_872u32);
         let state_root = Value::String(word(0x22));
@@ -5596,11 +5713,13 @@ process.stdout.write(calldata);
         let expected_number = Value::from(9u64);
         let expected_chain = Value::String(word(0x44));
         let sub_blocks_kind = AbiKind::DynamicArray(Box::new(post_sub_block_kind()));
+        let head_digests_kind = AbiKind::DynamicArray(Box::new(AbiKind::FixedBytes(32)));
         let bytes32_kind = AbiKind::FixedBytes(32);
         let rust = encode_function(
-            "postBlockAndSubmitGuarded",
+            POST_FUNCTION,
             &[
                 (&sub_blocks_kind, &sub_blocks, "subBlocks"),
+                (&head_digests_kind, &head_digests, "headDigests"),
                 (&bytes32_kind, &proof_hash, "proofHash"),
                 (&AbiKind::Uint(32), &proof_length, "proofLength"),
                 (&bytes32_kind, &state_root, "stateRoot"),
@@ -5612,6 +5731,7 @@ process.stdout.write(calldata);
         .unwrap();
         let ethers = node_guarded_post_reference(&serde_json::json!({
             "subBlocks": sub_blocks,
+            "headDigests": head_digests,
             "proofHash": proof_hash,
             "proofLength": proof_length,
             "stateRoot": state_root,
@@ -5620,7 +5740,9 @@ process.stdout.write(calldata);
             "expectedBlockHashChain": expected_chain,
         }));
         assert_eq!(rust, ethers);
-        assert_eq!(&rust[..10], "0xe913eaa3");
+        // `postBlockAndSubmitWithHeads` (Immunefi #104962), as `forge inspect IntmaxRollup
+        // methodIdentifiers` reports it.
+        assert_eq!(&rust[..10], "0x8651f939");
         assert_eq!(
             &format!(
                 "0x{}",
@@ -5768,11 +5890,53 @@ process.stdout.write(calldata);
             key_ids: vec![1, 0],
             deposit_hash_chain: word(0x55),
             channel_reg_hash_chain: word(0x66),
+            head_digest: word(0x77),
+        };
+        // The unsealed `_computeBlockHash` value (golden unchanged by Immunefi #104962).
+        const PLAIN: &str = "0x0b597d4488d0ffe1db2e92c58d3f76ba40eaa9e403b14f0e6e01da52304c0bf1";
+        assert_eq!(plain_posted_block_hash(&word(0x31), &block).unwrap(), PLAIN);
+        // A sub-block that names a signer is sealed with its head digest:
+        // keccak256("IMPH" || PLAIN || 0x77..77), computed independently with `cast keccak`.
+        let sealed = posted_block_hash(&word(0x31), &block).unwrap();
+        assert_eq!(
+            sealed,
+            "0x9723520490f9ba3b82659198f9eec0af25a206ca9854299c13f8f6f11821efa0"
+        );
+        // ... and that is the native mirror every other component uses.
+        use crate::ethereum_types::u32limb_trait::U32LimbTrait as _;
+        let bytes32 = |hex_word: &str| {
+            Bytes32::from_bytes_be(&hex::decode(hex_word.trim_start_matches("0x")).unwrap())
+                .unwrap()
         };
         assert_eq!(
-            posted_block_hash(&word(0x31), &block).unwrap(),
-            "0x0b597d4488d0ffe1db2e92c58d3f76ba40eaa9e403b14f0e6e01da52304c0bf1"
+            bytes32(&sealed),
+            crate::circuits::validity::block_hash_chain::posted_head::seal_posted_head(
+                bytes32(PLAIN),
+                bytes32(&word(0x77)),
+            )
         );
+
+        // A sub-block that names no signer keeps the plain hash and carries a zero digest.
+        let unsigned = PostingSubBlock {
+            key_ids: vec![0, 0],
+            head_digest: word(0x00),
+            ..block.clone()
+        };
+        assert_eq!(
+            posted_block_hash(&word(0x31), &unsigned).unwrap(),
+            plain_posted_block_hash(&word(0x31), &unsigned).unwrap()
+        );
+        // The two-way rule (L1 `HeadDigestMismatch`).
+        let missing = PostingSubBlock {
+            head_digest: word(0x00),
+            ..block.clone()
+        };
+        assert!(posted_block_hash(&word(0x31), &missing).is_err());
+        let spurious = PostingSubBlock {
+            head_digest: word(0x77),
+            ..unsigned
+        };
+        assert!(posted_block_hash(&word(0x31), &spurious).is_err());
     }
 
     #[test]

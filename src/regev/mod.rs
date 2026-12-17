@@ -16,6 +16,8 @@ pub mod hash_sig;
 pub mod keys;
 pub mod params;
 pub mod transfer_stark;
+#[cfg(test)]
+mod zk_shape_tests;
 
 pub use encrypt::{
     AmountWitness, REGEV_CT_DOMAIN, RegevCiphertext, RegevError, add_ciphertexts, decrypt_amount,

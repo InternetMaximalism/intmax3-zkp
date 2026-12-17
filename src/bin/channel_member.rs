@@ -82,8 +82,8 @@ use intmax3_zkp::{
     common::{
         balance_state::{BalanceState, tx_leaf_hash},
         channel::{
-            ChannelRecord, ChannelState, CloseIntent, CloseWithdrawal, InterChannelTx,
-            MemberSignature, burn_descriptor, close_member_set_commitment, token_funds_digest,
+            ChannelRecord, ChannelState, CloseIntent, CloseWithdrawal, MemberSignature,
+            burn_descriptor, close_member_set_commitment, token_funds_digest,
         },
         channel_id::ChannelId,
         deposit::Deposit,
@@ -101,9 +101,10 @@ use intmax3_zkp::{
         validate_decoded_blob_transaction,
     },
     public_close_prover::{
-        MAX_BALANCE_VERIFIER_DATA_BYTES, MAX_PUBLIC_BACKING_ENVELOPE_BYTES,
-        PublicCloseExpectations, parse_public_close_backing_envelope, verify_public_backing,
-        verify_public_backing_proposed,
+        CloseHeadAuthenticationChoice, MAX_BALANCE_VERIFIER_DATA_BYTES,
+        MAX_PUBLIC_BACKING_ENVELOPE_BYTES, PostedHeadObservation, PublicCloseExpectations,
+        choose_close_head_authentication, parse_public_close_backing_envelope,
+        verify_public_backing, verify_public_backing_proposed,
     },
     regev::{RegevCiphertext, RegevPk, RegevSecurityLevel, encrypt_amount},
     utils::{
@@ -114,16 +115,17 @@ use intmax3_zkp::{
         BatchTxApply, BuiltInterChannelCredit, BuiltSend, CancelCloseProver,
         ChannelBalanceAttestation, ChannelSnapshot, ChannelWithdrawalParams, CloseProver,
         Erc20LaneParams, FalconAggregateProofArtifact, FalconProverContext,
-        InterChannelDebitPayload, InterChannelTransferDescriptor, MemberInfo, MemberKeys,
-        PostCloseClaimProver, RefreshPayload, SendPayload, SlimSendPayload, WithdrawalClaimProver,
-        add_signature, assemble_genesis_state_backed, build_batch_next_state,
-        build_channel_withdrawal, build_inter_channel_credit, build_l1_deposit_import,
-        build_record, build_refresh, build_send_token_decrypted, build_token_register,
-        burn_withdrawal_leaf, decrypt_balance_token, default_settled_tx_accumulator,
-        inter_channel_base_transfer, inter_channel_tx_v2, regev_pks_array,
-        resolve_local_token_slot, sign_state, sign_state_if_backed, verify_all_signatures,
-        verify_base_nonce_available, verify_inter_channel_credit_transition,
-        verify_inter_channel_descriptor_matches_debit,
+        InterChannelDebitPayload, InterChannelTransferDescriptor, LateRecipientBindingProver,
+        LateRecipientHead, MemberInfo, MemberKeys, PostCloseClaimProver, RefreshPayload,
+        SendPayload, SignedChannelHead, SlimSendPayload, WithdrawalClaimProver,
+        active_slot_of_regev_key, add_signature, assemble_genesis_state_backed,
+        build_batch_next_state, build_channel_withdrawal, build_inter_channel_credit,
+        build_l1_deposit_import, build_record, build_refresh, build_send_token_decrypted,
+        build_token_register, burn_withdrawal_leaf, decrypt_balance_token,
+        default_settled_tx_accumulator, inter_channel_base_transfer, inter_channel_tx_v2,
+        regev_pks_array, resolve_local_token_slot, select_late_recipient_head, sign_state,
+        sign_state_if_backed, verify_all_signatures, verify_base_nonce_available,
+        verify_inter_channel_credit_transition, verify_inter_channel_descriptor_matches_debit,
         verify_inter_channel_send_transition_with_lookup, verify_l1_deposit_import_transition,
         verify_refresh_transition, verify_send_transition, verify_send_transition_as_recipient,
         verify_slim_send_tx, verify_slim_send_tx_as_recipient, verify_snapshot, verify_state_sig,
@@ -5159,6 +5161,9 @@ fn send_guarded_member_close_request(rpc: &str, manager: &str, signer: &L1Signer
         "durable highestCancelledRevivedStateVersion",
     );
     require_stable_durable_l1_checkpoint(rpc, &checkpoint);
+    // Immunefi #105667: a cancel thaws the channel until `closeThawUntil`; a request signed
+    // inside the thaw reverts `ChannelThawing`. Refuse here with the exact time instead.
+    refuse_close_request_inside_thaw(rpc, manager);
 
     let freeze_nonce = freeze_nonce.to_string();
     let cancellation_floor = cancellation_floor.to_string();
@@ -5466,12 +5471,9 @@ fn archived_signer_exit_kit_envelopes_at(
 /// envelope with its exact statement key exists and verifies.
 const SIGNED_HEAD_ARCHIVE_DIR: &str = ".signed-heads";
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct ArchivedSignedHead {
-    record: ChannelRecord,
-    state: ChannelState,
-}
+/// `{ record, state }`: the library's archive entry (the late recipient binding reads the same
+/// files, `wallet_core::select_late_recipient_head`).
+type ArchivedSignedHead = SignedChannelHead;
 
 fn signed_head_archive_path_at(directory: &Path, digest: &Bytes32) -> PathBuf {
     directory
@@ -5515,6 +5517,38 @@ fn archived_signed_head_at(
         return None;
     }
     Some(archived)
+}
+
+/// Every archived signed head of this channel, in no particular order. An entry that does not
+/// load under its own file name (`archived_signed_head_at`) is reported and left out; it can
+/// then only make a later lookup fail for want of a head, never select a different one.
+fn archived_signed_heads_at(cli: &CliState, directory: &Path) -> Vec<ArchivedSignedHead> {
+    let archive = directory.join(SIGNED_HEAD_ARCHIVE_DIR);
+    let Ok(entries) = fs::read_dir(&archive) else {
+        return Vec::new();
+    };
+    let mut heads = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
+            continue;
+        }
+        let loaded = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .and_then(|stem| Bytes32::from_hex(&format!("0x{stem}")).ok())
+            .and_then(|digest| archived_signed_head_at(cli, directory, &digest));
+        match loaded {
+            Some(head) => heads.push(head),
+            None => eprintln!(
+                "[signed-heads] {} is not a signed head of channel {} archived under its own \
+                 digest; ignored",
+                path.display(),
+                cli.snapshot.record.channel_id.as_u64()
+            ),
+        }
+    }
+    heads
 }
 
 /// The exit kit that backs `state`: the envelope proved for exactly this head when one exists,
@@ -5875,6 +5909,146 @@ mod close_head_fallback_tests {
     }
 }
 
+/// A posted head this member can close WITHOUT the complete member signature set (Immunefi
+/// #104962): the successor its pre-sign exit kit was prepared for, now on L1's finalized record.
+struct PostedHeadClose {
+    record: ChannelRecord,
+    state: ChannelState,
+    balance_proof: Vec<u8>,
+    /// The rollup block whose signed sub-block posted `state`; the close intent's
+    /// `snapshotMediumBlockNumber` and the close proof's limbs 65..66.
+    posted_block_number: u64,
+}
+
+/// Stable marker of the "posted, not finalized yet" state, for callers that drive `close`
+/// (`api/lib/cluster.js`): retry after the rollup finalizes the block, do nothing else.
+const CLOSE_POSTED_HEAD_AWAITING_FINALIZATION: &str = "CLOSE_POSTED_HEAD_AWAITING_FINALIZATION";
+
+/// Immunefi #104962. THE CASE: this member verified and archived a pre-sign exit kit for a
+/// block-posting successor `H'` (`prepared_exit_kit_receipt`), the co-signers completed the
+/// signature set, the block was posted, and the full set never came back (a co-signer withheld
+/// its own signature). The local head is still the predecessor, whose backing went stale the
+/// moment the block was posted, so the ordinary signature-mode close of it is refused on L1.
+///
+/// THE EXIT: `IntmaxRollup` recorded the digest the block's signatures covered. Apply the
+/// selection rule (`choose_close_head_authentication`) to the prepared successor:
+///   * its digest is the recorded head of the channel's newest signed post and that block is
+///     finalized: close `H'` in posted-head mode (returns `Some`);
+///   * recorded but not finalized: nothing is closable yet. Stop with
+///     `CLOSE_POSTED_HEAD_AWAITING_FINALIZATION`; the block either finalizes or is rolled back at
+///     the finalize deadline, after which the predecessor closes again;
+///   * not recorded (the proposal was never posted): `None`, the ordinary path closes the fully
+///     signed head.
+///
+/// SECURITY: every byte that enters the close witness comes from the content-addressed archive
+/// this signer verified before it released its signature, re-hashed and cryptographically
+/// re-verified here (pinned Balance verifier data, Balance proof, backing proof, exact
+/// successor digest). L1 is consulted only to pick the mode and the block number; a lying RPC
+/// can waste a proof (the Manager re-checks `isFinalizedPostedHead`), never widen what closes.
+fn resolve_posted_head_close(
+    cli: &CliState,
+    rpc: &str,
+    rollup: &str,
+    materializer: Option<&str>,
+) -> Option<PostedHeadClose> {
+    let prepared = cli.prepared_exit_kit_receipt.as_ref()?;
+    let materializer = materializer?;
+    let head_digest = prepared.receipt.source_signed_head_digest;
+    let channel = cli.snapshot.record.channel_id.channel_id().to_string();
+    let posted_block_number = parse_u64_quantity(
+        cast_call(
+            rpc,
+            materializer,
+            "lastPostedBlock(uint32)(uint64)",
+            &[&channel],
+        )
+        .split_whitespace()
+        .next()
+        .unwrap_or_default(),
+        "materializer lastPostedBlock",
+    );
+    let posted_block_text = posted_block_number.to_string();
+    let posted_head_digest = Bytes32::from_hex(
+        cast_call(
+            rpc,
+            rollup,
+            "postedHeadDigest(uint64)(bytes32)",
+            &[&posted_block_text],
+        )
+        .trim(),
+    )
+    .unwrap_or_else(|error| die(format!("[close] parse postedHeadDigest: {error:?}")));
+    let latest_finalized_block_number = parse_u64_quantity(
+        cast_call(rpc, rollup, "latestFinalizedBlockNumber()(uint64)", &[])
+            .split_whitespace()
+            .next()
+            .unwrap_or_default(),
+        "rollup latestFinalizedBlockNumber",
+    );
+    let observation = PostedHeadObservation {
+        posted_block_number,
+        posted_head_digest,
+        latest_finalized_block_number,
+    };
+    // `false`: a successor whose full signature set this member held would have been adopted as
+    // the durable head, and its prepared receipt promoted (`adopt_head_with_exit_kit_receipts`).
+    match choose_close_head_authentication(head_digest, false, Some(&observation)) {
+        CloseHeadAuthenticationChoice::Signatures
+        | CloseHeadAuthenticationChoice::NotClosable { .. } => None,
+        CloseHeadAuthenticationChoice::WaitForFinalization {
+            block_number,
+            latest_finalized_block_number,
+        } => die(format!(
+            "[close] {CLOSE_POSTED_HEAD_AWAITING_FINALIZATION}: the channel's newest signed \
+             sub-block (rollup block {block_number}) carries head {head_digest}, for which this \
+             member holds a verified exit kit but not every co-signer's signature. The block is \
+             not finalized yet (latest finalized rollup block {latest_finalized_block_number}), \
+             so neither this head nor its predecessor is closable right now. Retry `close` once \
+             the block is finalized (posted-head close), or after the finalize deadline removes \
+             it (the predecessor closes again)."
+        )),
+        CloseHeadAuthenticationChoice::PostedHead { block_number } => {
+            verify_persisted_prepared_exit_kit(cli, prepared).unwrap_or_else(|error| {
+                die(format!(
+                    "[close] posted-head close: the archived pre-sign exit kit failed \
+                     re-verification: {error}"
+                ))
+            });
+            let path = exit_kit_receipt_archive_path(&prepared.receipt);
+            let bytes = read_bounded_regular_file(
+                &path,
+                MAX_PUBLIC_BACKING_ENVELOPE_BYTES as u64,
+                "content-addressed prepared signer exit-kit envelope",
+            )
+            .unwrap_or_else(|error| die(format!("[close] posted-head close: {error}")));
+            if sha256_bytes(&bytes) != prepared.receipt.archive_sha256 {
+                die("[close] posted-head close: the exit-kit archive changed while it was read");
+            }
+            let envelope = parse_public_close_backing_envelope(&bytes).unwrap_or_else(|error| {
+                die(format!(
+                    "[close] posted-head close: parse exit kit: {error}"
+                ))
+            });
+            let state = envelope.backing.signed_head;
+            if state.digest != head_digest || state.digest != posted_head_digest {
+                die("[close] posted-head close: the archived head is not the recorded head");
+            }
+            eprintln!(
+                "[close] POSTED-HEAD close (Immunefi #104962): rollup block {block_number} is \
+                 finalized and recorded head {head_digest}; closing it without the co-signers' \
+                 signatures (local durable head {} stays untouched)",
+                cli.snapshot.state.digest
+            );
+            Some(PostedHeadClose {
+                record: envelope.backing.channel_record,
+                state,
+                balance_proof: envelope.backing.balance_attestation.balance_proof,
+                posted_block_number: block_number,
+            })
+        }
+    }
+}
+
 fn cmd_close(args: &[String]) {
     let manager = args
         .get(1)
@@ -5906,6 +6080,12 @@ fn cmd_close(args: &[String]) {
     // verifies the wrapped MLE proof and the manager enforces challenge ordering (epoch, version).
     let skip_request = std::env::var("CLOSE_SKIP_REQUEST").is_ok();
     if std::env::var("CLOSE_REQUEST_ONLY").is_ok() {
+        if !skip_request {
+            // Immunefi #105667: inside the thaw that follows a cancel `requestClose` reverts
+            // `ChannelThawing`. Say so, with the time, instead of sending a transaction that
+            // reverts.
+            refuse_close_request_inside_thaw(&rpc, &manager);
+        }
         eprintln!(
             "[close] guarded requestClose on manager {manager} (A26 request-only phase, no proving)…"
         );
@@ -5928,6 +6108,12 @@ fn cmd_close(args: &[String]) {
     // path error cost a full proof. (Not hoisted above the CLOSE_REQUEST_ONLY branch on purpose:
     // that branch is a pure `cast send` and legitimately needs no checkout.)
     let contracts_dir = require_contracts_dir("close", &["script/RunClose.s.sol"]);
+    if !skip_request {
+        // Immunefi #105667: the same thaw refusal for the combined flow, BEFORE the heavy close
+        // proof is built. It follows the contracts resolution so a wrong checkout is still the
+        // first thing this command reports (F4).
+        refuse_close_request_inside_thaw(&rpc, &manager);
+    }
 
     // Load the final signed state and the base-layer balance proof.
     //
@@ -5945,10 +6131,22 @@ fn cmd_close(args: &[String]) {
             backing.rollup, settlement_binding.rollup
         ));
     }
+    // Immunefi #104962: when the channel's newest signed post carries a successor this member
+    // holds a verified exit kit for but not the full signature set, that posted head is the only
+    // closable one, in posted-head mode and only once its block is finalized.
+    let posted_head = resolve_posted_head_close(
+        &st,
+        &rpc,
+        &backing.rollup,
+        settlement_binding.materializer.as_deref(),
+    );
+    let posted_head_block_number = posted_head.as_ref().map(|head| head.posted_block_number);
     // M7: close the latest head only when its backing root is finalized on L1; otherwise the
     // newest archived predecessor that is (see `resolve_close_head`). Never the latest head blind.
-    let (record, state, balance_proof_bytes) =
-        resolve_close_head(&st, &rpc, &backing.rollup, att.balance_proof.clone());
+    let (record, state, balance_proof_bytes) = match posted_head {
+        Some(head) => (head.record, head.state, head.balance_proof),
+        None => resolve_close_head(&st, &rpc, &backing.rollup, att.balance_proof.clone()),
+    };
     let member_count = state.balance_state.member_count as usize;
     let balance_proof =
         ProofWithPublicInputs::<BF, BC, BD>::from_bytes(balance_proof_bytes, &balance_vd.common)
@@ -5958,14 +6156,30 @@ fn cmd_close(args: &[String]) {
         "[close] building close witness (member_count={member_count}) + proving close circuit + MLE (HEAVY)…"
     );
     let prover = CloseProver::new(&balance_vd);
-    let falcon_artifact = cache_falcon_aggregate(prover.falcon_context(), &record, &state)
-        .unwrap_or_else(|e| die(format!("Falcon aggregate cache: {e}")));
-    let witness = prover
-        .build_full_witness_from_aggregate(&record, &state, &falcon_artifact, balance_proof)
-        .unwrap_or_else(|e| die(format!("build close witness: {}", e.0)));
-    let close_proof = prover
-        .prove(&witness)
-        .unwrap_or_else(|e| die(format!("close proof: {}", e.0)));
+    let (witness, close_proof) = match posted_head_block_number {
+        // Signature mode: the head carries its complete N-of-N.
+        None => {
+            let falcon_artifact = cache_falcon_aggregate(prover.falcon_context(), &record, &state)
+                .unwrap_or_else(|e| die(format!("Falcon aggregate cache: {e}")));
+            let witness = prover
+                .build_full_witness_from_aggregate(&record, &state, &falcon_artifact, balance_proof)
+                .unwrap_or_else(|e| die(format!("build close witness: {}", e.0)));
+            let close_proof = prover
+                .prove(&witness)
+                .unwrap_or_else(|e| die(format!("close proof: {}", e.0)));
+            (witness, close_proof)
+        }
+        // Posted-head mode: no member signature; L1's finalized record authenticates the head.
+        Some(posted_block_number) => {
+            let witness = prover
+                .build_full_witness_for_posted_head(&record, &state, balance_proof)
+                .unwrap_or_else(|e| die(format!("build posted-head close witness: {}", e.0)));
+            let close_proof = prover
+                .prove_posted_head(&witness, posted_block_number)
+                .unwrap_or_else(|e| die(format!("posted-head close proof: {}", e.0)));
+            (witness, close_proof)
+        }
+    };
     let mle_json = prover
         .prove_mle(&close_proof)
         .unwrap_or_else(|e| die(format!("close MLE: {}", e.0)));
@@ -5975,6 +6189,11 @@ fn cmd_close(args: &[String]) {
     let pi_limbs = close_proof.public_inputs[..CHANNEL_CLOSE_PUBLIC_INPUTS_LEN].to_u64_vec();
     let pis = ChannelClosePublicInputs::from_u64_slice(&pi_limbs)
         .unwrap_or_else(|e| die(format!("decode close PIs: {e:?}")));
+    // Limbs 65..66 name the proof's statement (0 = the N members signed; n = the recorded head
+    // of finalized block n). Never submit a proof whose mode is not the one selected above.
+    if pis.snapshot_medium_block_number != posted_head_block_number.unwrap_or(0) {
+        die("close proof exposes a head-authentication mode other than the selected one");
+    }
     let member_pk_gs: Vec<String> = witness
         .member_auth
         .iter()
@@ -6030,8 +6249,10 @@ fn cmd_close(args: &[String]) {
         burn_amount: state.channel_fund.amounts[0],
         zkp: Vec::new(),
     };
-    let close_intent = CloseIntent::new(&state, &close_tx)
+    let mut close_intent = CloseIntent::new(&state, &close_tx)
         .unwrap_or_else(|e| die(format!("reconstruct close intent for persistence: {e:?}")));
+    // The posted block of a posted-head close (0 in signature mode); not part of the digest.
+    close_intent.snapshot_medium_block_number = pis.snapshot_medium_block_number;
     write_json(CLOSE_INTENT_FULL_FILE, &close_intent);
     println!(
         "[close] wrote {CLOSE_INTENT_FILE} + {CLOSE_INTENT_MLE_FILE} + {CLOSE_INTENT_FULL_FILE} (close_intent_digest {})",
@@ -6098,6 +6319,13 @@ fn cmd_close(args: &[String]) {
     if !status.success() {
         die(
             "forge submitCloseIntent step failed (set CLOSE_SV to the settlement verifier address; ensure the close VK is initialized)",
+        );
+    }
+    // The posted-head line is read by `api/lib/posted-head-close.js`; keep its shape.
+    if let Some(posted_block_number) = posted_head_block_number {
+        println!(
+            "[close] close intent submitted on-chain in POSTED-HEAD mode (rollup block {posted_block_number}, head {}).",
+            pis.final_channel_state_digest.to_hex()
         );
     }
     println!(
@@ -6686,6 +6914,117 @@ fn cmd_claim(args: &[String]) {
     );
 }
 
+/// `cast call` of a getter that a Manager deployed before the close/cancel timing rules does not
+/// have. `None` when the call reverts (no such function: that Manager enforces no such rule);
+/// every other failure is fatal, so a flaky RPC is never read as "no rule".
+fn cast_call_if_implemented(
+    rpc: &str,
+    to: &str,
+    sig: &str,
+    args: &[&str],
+    block_number: u64,
+) -> Option<String> {
+    let block = format!("0x{block_number:x}");
+    let mut argv: Vec<&str> = vec!["call", to, sig];
+    argv.extend_from_slice(args);
+    argv.extend_from_slice(&["--block", &block, "--rpc-url", rpc]);
+    let out = Command::new("cast")
+        .args(&argv)
+        .output()
+        .unwrap_or_else(|e| die(format!("cast failed to start ({e}); is foundry installed?")));
+    if out.status.success() {
+        return Some(strip_cast_number_annotations(&String::from_utf8_lossy(
+            &out.stdout,
+        )));
+    }
+    let error = String::from_utf8_lossy(&out.stderr);
+    if error.contains("execution reverted") {
+        return None;
+    }
+    die(format!("cast {argv:?} failed: {error}"));
+}
+
+/// The pending close intent's digest at `block_number`, or `None` when no intent is pending
+/// (`pendingClose.active == false`): word 0 / word 6 of the raw `getPendingClose()` tuple.
+fn pending_close_intent_digest_at(rpc: &str, manager: &str, block_number: u64) -> Option<Bytes32> {
+    let encoded = cast_call_at(rpc, manager, "getPendingClose()", &[], block_number);
+    let words = encoded
+        .trim()
+        .strip_prefix("0x")
+        .unwrap_or_else(|| die("getPendingClose returned non-hex ABI data"));
+    if words.len() < 7 * 64 || !words.as_bytes().iter().all(u8::is_ascii_hexdigit) {
+        die("getPendingClose returned truncated or malformed ABI data");
+    }
+    if abi_word(words, 0).bytes().all(|b| b == b'0') {
+        return None;
+    }
+    Some(
+        Bytes32::from_hex(&format!("0x{}", abi_word(words, 6)))
+            .unwrap_or_else(|e| die(format!("parse pending close-intent digest: {e:?}"))),
+    )
+}
+
+/// The Manager's close/cancel timing state (Immunefi #105667, #104920, #104992), every field read
+/// at ONE block: the latest, because these rules compare with the timestamp of the block the
+/// transaction is mined in and the next block is never earlier than the latest. Returns the view
+/// and the pending close-intent digest of that block.
+fn read_close_timing(
+    rpc: &str,
+    manager: &str,
+) -> (
+    intmax3_zkp::public_close_publisher::CloseTimingView,
+    Option<Bytes32>,
+) {
+    let raw = rpc_block_json(rpc, "latest")
+        .unwrap_or_else(|e| die(format!("read the latest L1 block: {e}")));
+    let block: serde_json::Value = serde_json::from_str(raw.trim())
+        .unwrap_or_else(|e| die(format!("parse the latest L1 block: {e}")));
+    let field = |name: &str| {
+        json_u64_quantity(&block[name], name)
+            .unwrap_or_else(|e| die(format!("latest L1 block: {e}")))
+    };
+    let (number, block_timestamp) = (field("number"), field("timestamp"));
+    let uint = |sig: &str| parse_u64_quantity(&cast_call_at(rpc, manager, sig, &[], number), sig);
+    let pending_digest = pending_close_intent_digest_at(rpc, manager, number);
+    let pending_close_cancelled_once = pending_digest.is_some_and(|digest| {
+        cast_call_if_implemented(
+            rpc,
+            manager,
+            "cancelledCloseIntent(bytes32)",
+            &[&digest.to_hex()],
+            number,
+        )
+        .is_some_and(|raw| parse_u64_quantity(&raw, "cancelledCloseIntent") != 0)
+    });
+    let view = intmax3_zkp::public_close_publisher::CloseTimingView {
+        block_timestamp,
+        close_thaw_until: cast_call_if_implemented(rpc, manager, "closeThawUntil()", &[], number)
+            .map_or(0, |raw| parse_u64_quantity(&raw, "closeThawUntil")),
+        close_challenge_horizon: uint("closeChallengeHorizon()"),
+        challenge_period: uint("challengePeriod()"),
+        pending_close_cancelled_once,
+    };
+    (view, pending_digest)
+}
+
+/// Exit with the Manager's timing refusal: one machine-readable line
+/// (`close-timing-refusal: {"code","retryAt","observedAt","waitSecs"}`) for the caller that
+/// schedules the retry, then the explanation. No transaction was signed.
+fn die_close_timing(
+    action: &str,
+    refusal: &intmax3_zkp::public_close_publisher::CloseTimingRefusal,
+) -> ! {
+    eprintln!("close-timing-refusal: {}", refusal.to_json());
+    die(format!("{action} not sent: {refusal}"));
+}
+
+/// Immunefi #105667: no close can be requested before `closeThawUntil`.
+fn refuse_close_request_inside_thaw(rpc: &str, manager: &str) {
+    if let Some(refusal) = read_close_timing(rpc, manager).0.close_request_refusal() {
+        die_close_timing("requestClose", &refusal);
+    }
+}
+
 /// A30 cancelClose descriptor — the on-chain `ChannelSettlementManager.CancelCloseRequest` fields
 /// plus the member pk_g set (so the manager/forge step can confirm the registered member-set
 /// commitment matches the proven one). Every value is a PROVED cancel-close public input.
@@ -6711,6 +7050,18 @@ struct CancelCloseDescriptor {
 /// circuit + manager enforce both: revived_version > close.final_state_version, the era fence
 /// (revived.close_freeze_nonce + 1 == close.close_freeze_nonce), and `close_intent_digest` ==
 /// `pendingClose.closeIntentDigest`. Any mismatch fails closed (no fund movement in cancelClose).
+///
+/// TIMING (Immunefi #105667, #104920, #104992). A cancel is for one case: the newer signed head
+/// is NOT backable yet because its block was withheld by this very freeze (a newer BACKED head
+/// replaces the pending close through `close` with CLOSE_SKIP_REQUEST=1 instead). The Manager
+///   - admits a cancel only `min(3600 s, challengePeriod / 2)` after the era's first intent
+///     (`CancelTooEarly(notBefore)`): this command still builds and saves the proof, then exits
+///     naming `notBefore`; re-running it at that time submits the saved proof without re-proving;
+///   - admits ONE cancel per close-intent digest (`CloseAlreadyCancelledOnce()`): this command
+///     refuses before proving, a second cancel can never be admitted;
+///   - after a cancel refuses every `requestClose` until `closeThawUntil` (`ChannelThawing`): that
+///     window is for the block producer to post the withheld block, and this command prints it.
+/// A refusal prints `close-timing-refusal: {json}` on stderr and signs nothing.
 fn cmd_cancel_close(args: &[String]) {
     let manager = args
         .get(1)
@@ -6726,6 +7077,22 @@ fn cmd_cancel_close(args: &[String]) {
     // `require_contracts_dir`). A cancel that dies on a path lookup after proving is worse than a
     // cancel that never started: the challenge window is what a cancel is racing.
     let contracts_dir = require_contracts_dir("cancel-close", &["script/RunClose.s.sol"]);
+
+    // Before the heavy proof: is there a close to cancel, and can a cancel of it ever be admitted?
+    let (timing, pending_digest) = read_close_timing(&rpc, &manager);
+    let pending_digest = pending_digest.unwrap_or_else(|| {
+        die(
+            "cancel-close: no close intent is pending on this manager (CloseNotActive); nothing \
+             to cancel",
+        )
+    });
+    if let Some(refusal) = timing.cancel_close_refusal() {
+        if refusal.retry_at().is_none() {
+            die_close_timing("cancelClose", &refusal);
+        }
+        // Too early only: build the proof now, submit when the Manager admits it (below).
+        eprintln!("[cancel-close] {refusal}");
+    }
 
     // The REVIVED (later) signed state is the current committed head. It already carries the N-of-N
     // cosignatures over its own IMCH digest, which is exactly what the cancel circuit binds.
@@ -6751,47 +7118,95 @@ fn cmd_cancel_close(args: &[String]) {
         ));
     }
 
-    eprintln!(
-        "[cancel-close] building cancel witness (member_count={member_count}, revived v{} > close v{}) + proving + MLE (HEAVY)…",
-        revived_state.balance_state.state_version, close_intent.final_state_version
-    );
-    let prover = CancelCloseProver::new();
-    let falcon_artifact = cache_falcon_aggregate(prover.falcon_context(), &record, &revived_state)
-        .unwrap_or_else(|e| die(format!("Falcon aggregate cache: {e}")));
-    let witness = prover
-        .build_full_witness_from_aggregate(&record, &revived_state, &falcon_artifact, &close_intent)
-        .unwrap_or_else(|e| die(format!("build cancel-close witness: {}", e.0)));
-    let cancel_proof = prover
-        .prove(&witness)
-        .unwrap_or_else(|e| die(format!("cancel-close proof: {}", e.0)));
-    let mle_json = prover
-        .prove_mle(&cancel_proof)
-        .unwrap_or_else(|e| die(format!("cancel-close MLE: {}", e.0)));
+    // A proof this command already saved for exactly this (pending close, revived head) pair is
+    // reused: a run that stopped at `CancelTooEarly` must not prove again when it comes back.
+    let saved_for_this_cancel = fs::read_to_string(CANCEL_CLOSE_FILE)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .is_some_and(|saved| {
+            saved["close_intent_digest"].as_str() == Some(pending_digest.to_string().as_str())
+                && saved["revived_channel_state_digest"].as_str()
+                    == Some(revived_state.digest.to_string().as_str())
+                && saved["revived_state_version"].as_u64()
+                    == Some(revived_state.balance_state.state_version)
+        })
+        && Path::new(CANCEL_CLOSE_MLE_FILE).is_file();
+    if saved_for_this_cancel {
+        eprintln!(
+            "[cancel-close] reusing the saved cancel proof ({CANCEL_CLOSE_FILE} + {CANCEL_CLOSE_MLE_FILE}) for close_intent_digest {}",
+            pending_digest.to_hex()
+        );
+    } else {
+        eprintln!(
+            "[cancel-close] building cancel witness (member_count={member_count}, revived v{} > close v{}) + proving + MLE (HEAVY)…",
+            revived_state.balance_state.state_version, close_intent.final_state_version
+        );
+        let prover = CancelCloseProver::new();
+        let falcon_artifact =
+            cache_falcon_aggregate(prover.falcon_context(), &record, &revived_state)
+                .unwrap_or_else(|e| die(format!("Falcon aggregate cache: {e}")));
+        let witness = prover
+            .build_full_witness_from_aggregate(
+                &record,
+                &revived_state,
+                &falcon_artifact,
+                &close_intent,
+            )
+            .unwrap_or_else(|e| die(format!("build cancel-close witness: {}", e.0)));
+        let cancel_proof = prover
+            .prove(&witness)
+            .unwrap_or_else(|e| die(format!("cancel-close proof: {}", e.0)));
+        let mle_json = prover
+            .prove_mle(&cancel_proof)
+            .unwrap_or_else(|e| die(format!("cancel-close MLE: {}", e.0)));
 
-    let pi_limbs = cancel_proof.public_inputs[..CANCEL_CLOSE_PUBLIC_INPUTS_LEN].to_u64_vec();
-    let pis = CancelClosePublicInputs::from_u64_slice(&pi_limbs)
-        .unwrap_or_else(|e| die(format!("decode cancel-close PIs: {e:?}")));
-    let member_pk_gs: Vec<String> = witness
-        .member_auth
-        .iter()
-        .map(|a| a.pk_g.to_string())
-        .collect();
-    let descriptor = CancelCloseDescriptor {
-        channel_id: pis.channel_id.channel_id(),
-        close_intent_digest: pis.close_intent_digest.to_string(),
-        member_set_commitment: pis.member_set_commitment.to_string(),
-        revived_state_version: pis.revived_state_version,
-        revived_channel_state_digest: pis.revived_channel_state_digest.to_string(),
-        member_pk_gs,
-    };
+        let pi_limbs = cancel_proof.public_inputs[..CANCEL_CLOSE_PUBLIC_INPUTS_LEN].to_u64_vec();
+        let pis = CancelClosePublicInputs::from_u64_slice(&pi_limbs)
+            .unwrap_or_else(|e| die(format!("decode cancel-close PIs: {e:?}")));
+        if pis.close_intent_digest != pending_digest {
+            die(format!(
+                "cancel-close: the close pending on L1 ({}) is not the close persisted in \
+                 {CLOSE_INTENT_FULL_FILE} ({}); the Manager would revert CloseIntentDigestMismatch",
+                pending_digest.to_hex(),
+                pis.close_intent_digest.to_hex()
+            ));
+        }
+        let member_pk_gs: Vec<String> = witness
+            .member_auth
+            .iter()
+            .map(|a| a.pk_g.to_string())
+            .collect();
+        let descriptor = CancelCloseDescriptor {
+            channel_id: pis.channel_id.channel_id(),
+            close_intent_digest: pis.close_intent_digest.to_string(),
+            member_set_commitment: pis.member_set_commitment.to_string(),
+            revived_state_version: pis.revived_state_version,
+            revived_channel_state_digest: pis.revived_channel_state_digest.to_string(),
+            member_pk_gs,
+        };
 
-    fs::write(CANCEL_CLOSE_MLE_FILE, &mle_json)
-        .unwrap_or_else(|e| die(format!("write {CANCEL_CLOSE_MLE_FILE}: {e}")));
-    write_json(CANCEL_CLOSE_FILE, &descriptor);
-    println!(
-        "[cancel-close] wrote {CANCEL_CLOSE_FILE} + {CANCEL_CLOSE_MLE_FILE} (close_intent_digest {})",
-        pis.close_intent_digest.to_hex()
-    );
+        fs::write(CANCEL_CLOSE_MLE_FILE, &mle_json)
+            .unwrap_or_else(|e| die(format!("write {CANCEL_CLOSE_MLE_FILE}: {e}")));
+        write_json(CANCEL_CLOSE_FILE, &descriptor);
+        println!(
+            "[cancel-close] wrote {CANCEL_CLOSE_FILE} + {CANCEL_CLOSE_MLE_FILE} (close_intent_digest {})",
+            pis.close_intent_digest.to_hex()
+        );
+    }
+
+    // The proof took time: read the Manager again, at the latest block, right before signing. A
+    // refusal here costs nothing on L1; the saved proof is submitted by the next run.
+    let (timing, pending_now) = read_close_timing(&rpc, &manager);
+    if pending_now != Some(pending_digest) {
+        die(format!(
+            "cancel-close: the pending close changed while proving (was {}, now {}); nothing sent",
+            pending_digest.to_hex(),
+            pending_now.map_or("none".to_string(), |digest| digest.to_hex())
+        ));
+    }
+    if let Some(refusal) = timing.cancel_close_refusal() {
+        die_close_timing("cancelClose", &refusal);
+    }
 
     // ── On-chain: cancelClose (large struct calldata → forge step). ──
     let data_dir = contracts_dir.join("test/data");
@@ -6829,6 +7244,19 @@ fn cmd_cancel_close(args: &[String]) {
         );
     }
     println!("[cancel-close] cancelClose submitted on-chain; channel status restored to Active.");
+    // Immunefi #105667: the cancel opened a thaw. It exists so the block the freeze withheld can
+    // post; no close can be requested before it ends.
+    let (after, _) = read_close_timing(&rpc, &manager);
+    if after.close_thaw_until != 0 {
+        println!(
+            "[cancel-close] channel thawed until L1 time {} ({} s from L1 time {}): the block \
+             producer must post the withheld block before then, and requestClose reverts \
+             ChannelThawing until then.",
+            after.close_thaw_until,
+            after.close_thaw_until.saturating_sub(after.block_timestamp),
+            after.block_timestamp
+        );
+    }
 }
 
 /// A34 submitPostCloseClaim descriptor — the on-chain `ChannelSettlementManager.PostCloseClaim`
@@ -6849,9 +7277,178 @@ struct PostCloseClaimDescriptor {
     token_index: u32,
 }
 
+/// Late-incoming recipient binding (the wallet half of `claimLateIncoming`). Usage:
+///   channel_member late-incoming-binding <descriptor.json> <close_intent_digest>
+///       <finalized_balance_state_h1> <out.json> [signed_head_digest]
+///
+/// `descriptor.json` is the sender's `InterChannelTransferDescriptor` of a payment to this
+/// channel that no signed state imported before the close. `close_intent_digest` and
+/// `finalized_balance_state_h1` are the closed head as L1 has it (the materializer's
+/// `materializedChannelExit(channel)` and the Manager's `finalizedBalanceStateH1()`, read at a
+/// finalized block by the caller). Writes a `LateRecipientBindingArtifact` to `out.json` for the
+/// holder of the channel's private base state (`livePrepareLateIncoming`) and prints one JSON
+/// line describing it. Nothing is signed or sent.
+///
+/// SECURITY (Immunefi #105082): WHICH HEAD IS OPENED. The payee is the Regev key the sender
+/// wrote into the tx leaf. If the closed head has an active slot with that key digest, the
+/// binding opens the closed head. Otherwise it opens an archived N-of-N signed head of this
+/// channel that has it (`.signed-heads/`, every signature re-verified), and a signed-head proof
+/// is attached; `signed_head_digest` pins that head instead of taking the newest. A closed head
+/// this host does not hold, an archive without the payee's head, and heads that disagree on the
+/// payee's slot or exit address are fatal: nothing is guessed. The payout address is the exit
+/// address the opened head signed for the slot, never an argument.
+///
+/// This command needs the payee's Regev SECRET key, so it serves the slots this host can derive
+/// (`claim_keys_for_slot`). The key is used for the key binding over the wallet's own public key
+/// only; the sender's delta is never decrypted (Immunefi #104981).
+fn cmd_late_incoming_binding(args: &[String]) {
+    const USAGE: &str = "late-incoming-binding needs <descriptor.json> <close_intent_digest> \
+                         <finalized_balance_state_h1> <out.json> [signed_head_digest]";
+    let word = |index: usize, what: &str| -> Bytes32 {
+        let raw = args.get(index).unwrap_or_else(|| die(USAGE));
+        Bytes32::from_hex(raw).unwrap_or_else(|e| die(format!("parse {what} {raw:?}: {e:?}")))
+    };
+    let descriptor_path = args.get(1).unwrap_or_else(|| die(USAGE));
+    let close_intent_digest = word(2, "close_intent_digest");
+    let closed_head_h1 = word(3, "finalized_balance_state_h1");
+    let out_path = args.get(4).unwrap_or_else(|| die(USAGE));
+    let named_head = args.get(5).map(|_| word(5, "signed_head_digest"));
+
+    let st = load_state();
+    let channel_id = st.snapshot.record.channel_id;
+    let descriptor: InterChannelTransferDescriptor = read_json(descriptor_path);
+    if descriptor.destination_channel_id != channel_id
+        || descriptor.inter_channel_tx.destination_channel_id != channel_id
+    {
+        die(format!(
+            "late-incoming-binding: the descriptor pays channel {}, this is channel {}",
+            descriptor.destination_channel_id.as_u64(),
+            channel_id.as_u64()
+        ));
+    }
+    // The payee: the key digest in the receiver wing of the tx leaf (public data).
+    let mut wings = descriptor
+        .inter_channel_tx
+        .receiver_deltas
+        .iter()
+        .filter(|delta| delta.receiver_pk_g == descriptor.receiver_pk_g);
+    let payee_key_digest = match (wings.next(), wings.next()) {
+        (Some(wing), None) => wing.receiver_regev_pk_digest,
+        _ => die(
+            "late-incoming-binding: the descriptor's tx does not carry exactly one receiver \
+             delta for its receiver_pk_g",
+        ),
+    };
+
+    // This host's signed heads: the archive, plus the current head when it is completely signed
+    // (a state file older than the archive may not have archived it).
+    let mut heads = archived_signed_heads_at(&st, Path::new("."));
+    let current = &st.snapshot.state;
+    if current.member_signatures.len() == st.snapshot.record.member_count as usize
+        && !heads.iter().any(|head| head.state.digest == current.digest)
+    {
+        heads.push(ArchivedSignedHead {
+            record: st.snapshot.record.clone(),
+            state: current.clone(),
+        });
+    }
+    // The closed head is fixed by L1's H1; only its Balance state (the H1 preimage) is used, so
+    // it may also come from a retained exit-kit envelope: a posted-head close (Immunefi #104962)
+    // ends on a head this host holds without every co-signer's signature.
+    let closed_head = heads
+        .iter()
+        .find(|head| head.state.balance_state.h1() == closed_head_h1)
+        .map(|head| head.state.balance_state.clone())
+        .or_else(|| {
+            archived_signer_exit_kit_envelopes_at(&st, Path::new("."))
+                .unwrap_or_else(|e| die(format!("late-incoming-binding: {e}")))
+                .into_iter()
+                .find(|envelope| envelope.head.balance_state.h1() == closed_head_h1)
+                .map(|envelope| envelope.head.balance_state)
+        })
+        .unwrap_or_else(|| {
+            die(format!(
+                "late-incoming-binding: none of this host's {} signed head(s) or retained exit \
+                 kits of channel {} has Balance-state H1 {closed_head_h1}. The head the channel \
+                 closed on is missing from {SIGNED_HEAD_ARCHIVE_DIR}/; without it the closed \
+                 head cannot be told apart from a signed head, so nothing is proved.",
+                heads.len(),
+                channel_id.as_u64()
+            ))
+        });
+    let choice = select_late_recipient_head(&closed_head, payee_key_digest, &heads, named_head)
+        .unwrap_or_else(|e| die(e.0));
+    let slot = choice.slot();
+    let recipient = choice.recipient();
+    match &choice {
+        LateRecipientHead::Closed { .. } => eprintln!(
+            "[late-incoming-binding] slot {slot} is in the closed head (v{}): closed-head claim",
+            closed_head.state_version
+        ),
+        LateRecipientHead::Signed { head, .. } => eprintln!(
+            "[late-incoming-binding] the closed head (v{}) has no slot for this payee; opening \
+             signed head {} (v{}), slot {slot}",
+            closed_head.state_version, head.state.digest, head.state.balance_state.state_version
+        ),
+    }
+    // Same identity gate as `claim`: the key this host derives must be the one the opened head's
+    // slot leaf commits.
+    let keys = claim_keys_for_slot(
+        "late-incoming-binding",
+        &st.controlled,
+        choice.balance_state(),
+        slot as u32,
+    );
+    if keys.pk_g() != descriptor.receiver_pk_g {
+        die(format!(
+            "late-incoming-binding: the descriptor names receiver {}, slot {slot}'s identity is {}",
+            descriptor.receiver_pk_g,
+            keys.pk_g()
+        ));
+    }
+
+    eprintln!("[late-incoming-binding] proving the recipient binding (HEAVY)…");
+    let prover = LateRecipientBindingProver::new();
+    let aggregate = match &choice {
+        LateRecipientHead::Closed { .. } => None,
+        LateRecipientHead::Signed { head, .. } => Some(
+            cache_falcon_aggregate(prover.falcon_context(), &head.record, &head.state)
+                .unwrap_or_else(|e| die(format!("Falcon aggregate cache: {e}"))),
+        ),
+    };
+    let artifact = prover
+        .prove(
+            &choice,
+            aggregate.as_ref(),
+            &keys.regev_pk,
+            &keys.regev_sk,
+            keys.pk_g(),
+            close_intent_digest,
+            &descriptor,
+        )
+        .unwrap_or_else(|e| die(format!("late recipient binding: {}", e.0)));
+    write_private_json_at(Path::new(out_path), &artifact);
+    println!(
+        "{}",
+        serde_json::json!({
+            "recipientHead": if artifact.signed_head.is_some() { "signedHead" } else { "closedHead" },
+            "channelId": channel_id.as_u64(),
+            "slot": slot,
+            "recipient": recipient.to_hex(),
+            "headBalanceStateH1": artifact.head_balance_state_h1,
+            "signedHeadDigest": artifact.signed_head.as_ref().map(|head| head.state_digest),
+            "signedHeadMemberSetCommitment":
+                artifact.signed_head.as_ref().map(|head| head.member_set_commitment),
+            "incomingTxHash": artifact.incoming_tx_hash,
+            "artifact": out_path,
+        })
+    );
+}
+
 /// A-3 H-2 §3.5.5 (A34): claim a late inter-channel delta that landed on THIS (now CLOSED) channel
 /// after finalization. Builds the REAL post-close-claim MLE/WHIR proof via `PostCloseClaimProver`
-/// (the receiver decrypts its own delta ciphertext from the persisted source `InterChannelTx`, and
+/// (the receiver verifies the sender's E-2 proof over the persisted source descriptor, only then
+/// proves the decryption of its delta to the descriptor's public amount, and
 /// the circuit proves the tx's inclusion in the finalized settled-tx accumulator), submits
 /// `submitPostCloseClaim(claim, proof)` via the forge step, then pulls the credit
 /// (`claimWithdrawalCredit`). Usage:
@@ -6904,8 +7501,12 @@ fn cmd_post_close_claim(args: &[String]) {
     // source `InterChannelTransferDescriptor` (its `inter_channel_tx` carries the receiver deltas).
     let source_path = std::env::var("POST_CLOSE_SOURCE_TX")
         .unwrap_or_else(|_| "inter_descriptor.json".to_string());
+    // SECURITY (Immunefi #104981): the WHOLE descriptor goes to the builder, not just its
+    // `inter_channel_tx`. The builder takes the claim amount from the descriptor's public amount
+    // and verifies the sender's E-2 proof for (this delta, this amount, this slot's key) before
+    // the slot's secret key touches the delta; a descriptor without a valid E-2 proof is refused
+    // with one fixed error and is never decrypted.
     let source_desc: InterChannelTransferDescriptor = read_json(&source_path);
-    let source_tx: InterChannelTx = source_desc.inter_channel_tx.clone();
 
     // F8: same identity gate as `claim` — the receiver's key must be the one the signed slot leaf
     // commits, or this command refuses instead of proving for the wrong identity.
@@ -6942,7 +7543,7 @@ fn cmd_post_close_claim(args: &[String]) {
             receiver_pk_g,
             recipient,
             close_intent_digest,
-            &source_tx,
+            &source_desc,
             &accumulator,
             incoming_tx_index,
             RegevSecurityLevel::Production,
@@ -7415,9 +8016,10 @@ struct ProofDaPostRoundJournal {
     receipt_block_hash: Option<String>,
     receipt_block_number: Option<u64>,
     finalized_checkpoint: Option<intmax3_zkp::l1_finality::L1FinalizedCheckpoint>,
-    /// Set when the round was signed for `postBlockAndSubmitGuarded`: the rollup head this post
-    /// must extend, read when the round was signed and bound into its calldata. Absent for the
-    /// devnet-only unguarded endpoint (and every journal written before it existed).
+    /// Set when the round was signed for `postBlockAndSubmitWithHeads` (the guarded post plus
+    /// one head digest per sub-block): the rollup head this post must extend, read when the
+    /// round was signed and bound into its calldata. Absent for the devnet-only unguarded
+    /// endpoint (and every journal written before it existed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     guarded_predecessor: Option<GuardedPredecessor>,
     /// The `msg.value` the round was signed with: the bond top-up it needed when signed. Absent in
@@ -7883,9 +8485,56 @@ fn decode_signed_blob_transaction(raw_transaction: &str) -> DecodedBlobTransacti
         .unwrap_or_else(|error| die(format!("parse decoded signed blob transaction: {error}")))
 }
 
-/// `postBlockAndSubmitGuarded` with the predecessor head, or the devnet-only unguarded endpoint.
+const ZERO_HEAD_DIGEST: &str = "0x0000000000000000000000000000000000000000000000000000000000000000";
+
+/// The `headDigests[0]` argument of a one-sub-block post, read from a lifecycle block: the IMCH
+/// digest of the head the sub-block's members N-of-N signed, zero when it names no signer.
+///
+/// SECURITY (Immunefi #104962): the validity circuit seals the chain value of every block that
+/// applies a member signature with this digest, and `IntmaxRollup` seals a posted sub-block only
+/// with the digest it is handed (it refuses a signed sub-block without one). The digest and the
+/// signer slots must therefore agree before anything is signed; a lifecycle written before the
+/// seal existed carries no `head_digest` and cannot be posted.
+fn lifecycle_block_head_digest(block: &serde_json::Value, key_ids: &str, i: usize) -> String {
+    let head_digest = match block.get("head_digest") {
+        None | Some(serde_json::Value::Null) => ZERO_HEAD_DIGEST.to_string(),
+        Some(value) => value
+            .as_str()
+            .unwrap_or_else(|| die(format!("block {i} head_digest is not a string")))
+            .to_string(),
+    };
+    let digits = head_digest
+        .strip_prefix("0x")
+        .unwrap_or_else(|| die(format!("block {i} head_digest is not 0x-prefixed hex")));
+    if digits.len() != 64 || !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        die(format!("block {i} head_digest is not a 32-byte hex word"));
+    }
+    let has_head_digest = digits.bytes().any(|byte| byte != b'0');
+    let names_signer = key_ids
+        .trim_matches(|c| c == '[' || c == ']')
+        .split(',')
+        .any(|key_id| !key_id.trim().is_empty() && key_id.trim() != "0");
+    if has_head_digest != names_signer {
+        die(format!(
+            "block {i} names a signer = {names_signer} but its head_digest is {}: a signed \
+             sub-block is sealed with the digest of the head its members signed (Immunefi \
+             #104962); a lifecycle generated before that seal must be regenerated",
+            if has_head_digest {
+                "nonzero"
+            } else {
+                "absent/zero"
+            }
+        ));
+    }
+    head_digest
+}
+
+/// `postBlockAndSubmitWithHeads` (the guarded post plus one head digest per sub-block) with the
+/// predecessor head, or the devnet-only unguarded endpoint, which carries no head digest and
+/// therefore only ever posts a sub-block that names no signer.
 fn blob_post_call_args(
     sub_block: &str,
+    head_digest: &str,
     proof_hash: &str,
     proof_length: u32,
     state_root: &str,
@@ -7894,20 +8543,29 @@ fn blob_post_call_args(
 ) -> Vec<String> {
     const POST_SIG: &str =
         "postBlockAndSubmit((uint32,uint64,bytes32,uint32[])[],bytes32,uint32,bytes32,bytes32)";
-    const GUARDED_POST_SIG: &str = "postBlockAndSubmitGuarded((uint32,uint64,bytes32,uint32[])[],bytes32,uint32,bytes32,bytes32,uint64,bytes32)";
-    let signature = if guarded_predecessor.is_some() {
-        GUARDED_POST_SIG
-    } else {
-        POST_SIG
+    const HEADS_POST_SIG: &str = "postBlockAndSubmitWithHeads((uint32,uint64,bytes32,uint32[])[],bytes32[],bytes32,uint32,bytes32,bytes32,uint64,bytes32)";
+    let mut args = match guarded_predecessor {
+        Some(_) => vec![
+            HEADS_POST_SIG.to_string(),
+            sub_block.to_string(),
+            format!("[{head_digest}]"),
+        ],
+        None => {
+            if head_digest != ZERO_HEAD_DIGEST {
+                die(
+                    "a sub-block that names a signer must be posted with its head digest \
+                     through postBlockAndSubmitWithHeads (Immunefi #104962)",
+                );
+            }
+            vec![POST_SIG.to_string(), sub_block.to_string()]
+        }
     };
-    let mut args = vec![
-        signature.to_string(),
-        sub_block.to_string(),
+    args.extend([
         proof_hash.to_string(),
         proof_length.to_string(),
         state_root.to_string(),
         pending_pin.to_string(),
-    ];
+    ]);
     if let Some(predecessor) = guarded_predecessor {
         args.push(predecessor.block_number.to_string());
         args.push(predecessor.block_hash_chain.clone());
@@ -7917,6 +8575,7 @@ fn blob_post_call_args(
 
 fn blob_post_calldata(
     sub_block: &str,
+    head_digest: &str,
     proof_hash: &str,
     proof_length: u32,
     state_root: &str,
@@ -7925,6 +8584,7 @@ fn blob_post_calldata(
 ) -> String {
     let args = blob_post_call_args(
         sub_block,
+        head_digest,
         proof_hash,
         proof_length,
         state_root,
@@ -7941,6 +8601,7 @@ fn sign_blob_post(
     signer: &L1Signer,
     rpc: &str,
     sub_block: &str,
+    head_digest: &str,
     proof_da_path: &str,
     proof_hash: &str,
     proof_length: u32,
@@ -7951,6 +8612,7 @@ fn sign_blob_post(
 ) -> (String, String) {
     let intended_calldata = blob_post_calldata(
         sub_block,
+        head_digest,
         proof_hash,
         proof_length,
         state_root,
@@ -7961,6 +8623,7 @@ fn sign_blob_post(
     command.args(["mktx", rollup]);
     command.args(blob_post_call_args(
         sub_block,
+        head_digest,
         proof_hash,
         proof_length,
         state_root,
@@ -9328,6 +9991,12 @@ fn post_block_round(
         .unwrap_or_else(|| die("block tx_tree_root"));
     let key_ids = json_num_array(&block["key_ids"]);
     let sub_block = format!("[({channel_id},{timestamp},{tx_tree_root},{key_ids})]");
+    // Immunefi #104962: a sub-block that names a signer is posted with the digest of the head
+    // its members signed, through the heads endpoint, on every chain: the endpoints without
+    // digests refuse it, and its validity proof was built for the sealed chain value. Only a
+    // sub-block that names no signer may still take the devnet-only unguarded endpoint.
+    let head_digest = lifecycle_block_head_digest(block, &key_ids, i);
+    let guarded = guarded || head_digest != ZERO_HEAD_DIGEST;
     let state_root = lc["final_state_root"]
         .as_str()
         .unwrap_or_else(|| die("final_state_root"));
@@ -9348,6 +10017,7 @@ fn post_block_round(
         }
         let expected_calldata = blob_post_calldata(
             &sub_block,
+            &head_digest,
             proof_hash,
             proof_length,
             state_root,
@@ -9420,6 +10090,7 @@ fn post_block_round(
             signer,
             rpc,
             &sub_block,
+            &head_digest,
             proof_da_path,
             proof_hash,
             proof_length,
@@ -10993,6 +11664,7 @@ fn main() {
         "pw-finalize" => cmd_pw_finalize(&args),
         "cancel-close" => cmd_cancel_close(&args),
         "post-close-claim" => cmd_post_close_claim(&args),
+        "late-incoming-binding" => cmd_late_incoming_binding(&args),
         // SECURITY: the DELIBERATE, acknowledged path for a `cli_state.json` that pre-dates a
         // replay ledger. It replaces the old `#[serde(default)]`, which did the same reset in
         // silence on every load.
@@ -11000,7 +11672,7 @@ fn main() {
         "migrate-state" => cmd_migrate_state(&args),
         _ => {
             eprintln!(
-                "usage: channel_member <setup-backing|init|gen-contribution|gen-send|send|install-exit-kit|cosign|cosign-batch|cosign-burn-send|sign-close-funding|recover-inter-transfers|publish-snapshot|register-token|refresh|deploy-settlement|verify-settlement-binding|inspect-l1-deposit|cosign-l1-deposit-import|pw-finalize|close|settle|withdraw|claim|cancel-close|post-close-claim|precompute-falcon-aggregate|migrate-state|...> ...\n  install-exit-kit <public_backing_envelope.json>: cryptographically verify and fsync a content-addressed signer-independent kit receipt for the exact current head\n  export-close-deployment-manifest <out.json> <rpc_url>: write the public_close_publisher deployment manifest (schema 4) from the ACTIVE settlement binding, re-reading every runtime code hash and all five pinned compact-v2 adapter/core pairs at the activation checkpoint; prints the manifest SHA-256 pin\n  sign-close-funding <proposal.json> <out_state.json>: verify ACTIVE chain/rollup/manager/verifier binding, then permanently reserve and N-of-N sign the exact terminal child without advancing the head\n  verify-settlement-binding <manager> <rpc> <rollup> <verifier>: keyless read-back of the durable ACTIVE binding after participant and finalized-L1 revalidation\n  precompute-falcon-aggregate: prove + persist the current finalized state's reusable Falcon aggregate artifact\n  cosign-partial <payload.json> <out.json>: CLUSTER: run the co-sign gate and sign with THIS host slot(s) only (INTMAX_CLUSTER_SIGN_SLOTS); head not advanced\n  cosign-merge <payload.json> <signatures.json> <out_state.json>: CLUSTER: verify pooled signatures and adopt the N-of-N head, or print complete:false + missing slots (JSON) with exit 3\n  recover-inter-transfers: idempotently roll forward any fsynced two-channel PREPARED journal before accepting another mutation\n  publish-snapshot [out.json]: atomically re-publish the authoritative private snapshot without signing or advancing state\n  migrate-state [--i-understand-this-resets-replay-ledgers] [--i-understand-this-resets-anti-equivocation-ledger]: one-time, EXPLICIT repair of a cli_state.json written before a required security ledger existed\n  multi-token (§N): send/gen-send take [token_slot]; claim takes [token_slot]; inspect-l1-deposit emits the canonical producer request; cosign-l1-deposit-import <slot|auto> <tx_hash> <rpc_url> reads amount/depositor/token_index FROM THE CHAIN; register-token <base_token_index> appends a cosigned registry entry; refresh <slot> [token_slot] re-encrypts a CLI member's own position so it can send again after a homomorphic credit"
+                "usage: channel_member <setup-backing|init|gen-contribution|gen-send|send|install-exit-kit|cosign|cosign-batch|cosign-burn-send|sign-close-funding|recover-inter-transfers|publish-snapshot|register-token|refresh|deploy-settlement|verify-settlement-binding|inspect-l1-deposit|cosign-l1-deposit-import|pw-finalize|close|settle|withdraw|claim|cancel-close|post-close-claim|late-incoming-binding|precompute-falcon-aggregate|migrate-state|...> ...\n  late-incoming-binding <descriptor.json> <close_intent_digest> <finalized_balance_state_h1> <out.json> [signed_head_digest]: prove the recipient binding of a post-close incoming payment under the closed head, or, when the payee has no slot there, under the archived N-of-N signed head it joined on together with that head's proof\n  install-exit-kit <public_backing_envelope.json>: cryptographically verify and fsync a content-addressed signer-independent kit receipt for the exact current head\n  export-close-deployment-manifest <out.json> <rpc_url>: write the public_close_publisher deployment manifest (schema 4) from the ACTIVE settlement binding, re-reading every runtime code hash and all five pinned compact-v2 adapter/core pairs at the activation checkpoint; prints the manifest SHA-256 pin\n  sign-close-funding <proposal.json> <out_state.json>: verify ACTIVE chain/rollup/manager/verifier binding, then permanently reserve and N-of-N sign the exact terminal child without advancing the head\n  verify-settlement-binding <manager> <rpc> <rollup> <verifier>: keyless read-back of the durable ACTIVE binding after participant and finalized-L1 revalidation\n  precompute-falcon-aggregate: prove + persist the current finalized state's reusable Falcon aggregate artifact\n  cosign-partial <payload.json> <out.json>: CLUSTER: run the co-sign gate and sign with THIS host slot(s) only (INTMAX_CLUSTER_SIGN_SLOTS); head not advanced\n  cosign-merge <payload.json> <signatures.json> <out_state.json>: CLUSTER: verify pooled signatures and adopt the N-of-N head, or print complete:false + missing slots (JSON) with exit 3\n  recover-inter-transfers: idempotently roll forward any fsynced two-channel PREPARED journal before accepting another mutation\n  publish-snapshot [out.json]: atomically re-publish the authoritative private snapshot without signing or advancing state\n  migrate-state [--i-understand-this-resets-replay-ledgers] [--i-understand-this-resets-anti-equivocation-ledger]: one-time, EXPLICIT repair of a cli_state.json written before a required security ledger existed\n  multi-token (§N): send/gen-send take [token_slot]; claim takes [token_slot]; inspect-l1-deposit emits the canonical producer request; cosign-l1-deposit-import <slot|auto> <tx_hash> <rpc_url> reads amount/depositor/token_index FROM THE CHAIN; register-token <base_token_index> appends a cosigned registry entry; refresh <slot> [token_slot] re-encrypts a CLI member's own position so it can send again after a homomorphic credit"
             );
             exit(2);
         }
@@ -11384,6 +12056,88 @@ fn create_channel(
     (record, state, members, controlled, delegate_slot)
 }
 
+/// The join gate of the Regev key: `Ok` only when no ACTIVE slot of the signed state already
+/// commits `joiner_key_digest`. A second slot with the same key digest and another exit address
+/// would let the key holder choose where a late incoming payment is paid (Immunefi #105082);
+/// two existing slots that already share the digest are refused as well.
+fn require_unbound_regev_key_for_join(
+    balance_state: &BalanceState,
+    joiner_key_digest: Bytes32,
+) -> Result<(), String> {
+    match active_slot_of_regev_key(balance_state, joiner_key_digest) {
+        Ok(None) => Ok(()),
+        Ok(Some(slot)) => Err(format!(
+            "REFUSING contribution: this Regev public key (digest {joiner_key_digest}) is ALREADY \
+             the key of ACTIVE slot {slot}. One key has one slot and one signed exit address; a \
+             second slot would let the key holder choose where late incoming payments are paid."
+        )),
+        Err(error) => Err(format!("REFUSING contribution: {}", error.0)),
+    }
+}
+
+#[cfg(test)]
+mod join_regev_key_gate_tests {
+    use super::*;
+
+    fn word(value: u32) -> Bytes32 {
+        Bytes32::from_u32_slice(&[value; 8]).unwrap()
+    }
+
+    /// Three co-signers and one delegate; the Regev key digest of slot `i` is `word(0x9e00 + i)`.
+    fn signed_balance_state() -> BalanceState {
+        let active = 4usize;
+        BalanceState {
+            channel_id: intmax3_zkp::common::channel_id::ChannelId::new(7).unwrap(),
+            member_count: 3,
+            delegate_count: 1,
+            enc_balances: BalanceState::pad_enc_balances_token0(&vec![
+                intmax3_zkp::common::balance_state::zero_ciphertext()
+                    .clone();
+                active
+            ]),
+            regev_pk_digests: BalanceState::pad_regev_pk_digests(
+                &(0..active as u32)
+                    .map(|slot| word(0x9e00 + slot))
+                    .collect::<Vec<_>>(),
+            ),
+            recipients: BalanceState::pad_recipients(
+                &(0..active as u32)
+                    .map(|slot| Address::from_u32_slice(&[0x7e57_0000 + slot; 5]).unwrap())
+                    .collect::<Vec<_>>(),
+            ),
+            settled_tx_chain: Bytes32::default(),
+            settled_tx_accumulator_root: Bytes32::default(),
+            state_version: 9,
+            pending_adds: BalanceState::pad_pending_adds_token0(&vec![0u32; active]),
+            token_registry: BalanceState::single_token_registry(0),
+            token_count: 1,
+        }
+    }
+
+    /// Immunefi #105082 hardening: a join whose Regev key digest already belongs to an active
+    /// slot (a co-signer's or a delegate's) is refused; a new key is admitted.
+    #[test]
+    fn a_join_with_a_regev_key_that_already_has_a_slot_is_refused() {
+        let state = signed_balance_state();
+        assert!(require_unbound_regev_key_for_join(&state, word(0xfeed)).is_ok());
+        for slot in 0..4u32 {
+            let refusal = require_unbound_regev_key_for_join(&state, word(0x9e00 + slot))
+                .expect_err("the key of an active slot");
+            assert!(
+                refusal.starts_with("REFUSING contribution")
+                    && refusal.contains(&format!("ACTIVE slot {slot}")),
+                "{refusal}"
+            );
+        }
+        // The padding digest is never a joiner's key.
+        assert!(require_unbound_regev_key_for_join(&state, Bytes32::default()).is_err());
+        // A digest stored past the active slots does not occupy a slot.
+        let mut stale_padding = state.clone();
+        stale_padding.regev_pk_digests.push(word(0xfeed));
+        assert!(require_unbound_regev_key_for_join(&stale_padding, word(0xfeed)).is_ok());
+    }
+}
+
 /// JOIN the existing channel as a NEW delegate, PRESERVING the current state (balances + sends).
 /// The new delegate's slot is added at a ZERO opening balance, `delegate_count` and
 /// `state_version` are bumped, and the members re-sign the new state. Existing delegates'
@@ -11465,6 +12219,15 @@ fn join_delegate(
             ));
         }
     }
+    // SECURITY (Immunefi #105082): a late-incoming claim names its payee by Regev key digest
+    // alone and may open any N-of-N signed head, so a key digest must have at most one slot (one
+    // signed exit address) for the whole life of the channel. Checked against the SIGNED slot
+    // leaves, which are what a claim opens; `build_record` below screens the member list.
+    require_unbound_regev_key_for_join(
+        &prev.snapshot.state.balance_state,
+        Bytes32::from(nd.regev_pk.poseidon_digest()),
+    )
+    .unwrap_or_else(|refusal| die(refusal));
     let delegate_slot = first_delegate_slot();
     let existing = prev
         .snapshot
@@ -19571,8 +20334,10 @@ mod tx_gas_limit_cap_tests {
 
 // Publishes the resident producer's validity candidate: one blob post per producer block (each
 // with that block's own pending-chain checkpoint), then proof-DA attestation and finalization.
-// Off the devnet every post is `postBlockAndSubmitGuarded`, bound to the rollup head it extends,
-// and every round waits for the RPC's finalized head before the next is signed.
+// Off the devnet every post is `postBlockAndSubmitWithHeads`, bound to the rollup head it extends
+// and carrying the head digest of every signed sub-block (Immunefi #104962; on the devnet too for
+// a sub-block that names a signer), and every round waits for the RPC's finalized head before
+// the next is signed.
 fn cmd_publish_wallet_validity(args: &[String]) {
     use intmax3_zkp::validity_prover_service::{ValidityFinalizeArtifact, ValidityPostingArtifact};
     let rpc = args
@@ -19657,7 +20422,7 @@ fn cmd_publish_wallet_validity(args: &[String]) {
     );
     let blocks: Vec<serde_json::Value> = posting.sub_blocks.iter().map(|b| {
         let pin = keccak_hash::keccak([b.deposit_hash_chain.to_bytes_be(), b.channel_reg_hash_chain.to_bytes_be()].concat());
-        serde_json::json!({"channel_id":b.channel_id,"timestamp":b.timestamp,"tx_tree_root":b.tx_tree_root,"key_ids":b.key_ids,"pending_chains_pin":format!("0x{}",hex::encode(pin.0))})
+        serde_json::json!({"channel_id":b.channel_id,"timestamp":b.timestamp,"tx_tree_root":b.tx_tree_root,"key_ids":b.key_ids,"head_digest":b.head_digest.to_hex(),"pending_chains_pin":format!("0x{}",hex::encode(pin.0))})
     }).collect();
     let lc =
         serde_json::json!({"blocks":blocks,"final_state_root":final_artifact.final_state_root});

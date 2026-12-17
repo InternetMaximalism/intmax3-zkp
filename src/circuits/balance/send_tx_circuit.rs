@@ -23,16 +23,17 @@ use crate::{
         },
     },
     common::{
-        balance_state::{settled_tx_chain_push, settled_tx_chain_push_circuit},
+        balance_state::{
+            SettledEntryKind, settled_send_entry, settled_tx_chain_entry_circuit,
+            settled_tx_chain_push, settled_tx_chain_push_circuit,
+        },
         u63::BlockNumberTarget,
     },
-    ethereum_types::{
-        bytes32::{Bytes32, Bytes32Target},
-        u32limb_trait::U32LimbTargetTrait as _,
-    },
+    ethereum_types::{bytes32::Bytes32Target, u32limb_trait::U32LimbTargetTrait as _},
     utils::{
         conversion::ToU64,
         cyclic::add_const_gate,
+        leafable::LeafableTarget as _,
         poseidon_hash_out::PoseidonHashOutTarget,
         serialize::{AllGateSerializer, AllGeneratorSerializer, CircuitSerializationError},
     },
@@ -172,12 +173,15 @@ where
                 prev_balance_pis.private_commitment,
             )
         };
-        // detail2 §C-6/§F-1: fold the outgoing inter-channel transfer's aux_data (= tx leaf
-        // hash) into the chain — only when this send actually settled (spend valid) and the
-        // transfer is inter-channel (aux_data != 0).
-        let aux_data = self.transfer_witness.transfer.aux_data;
-        let new_settled_tx_chain = if spend_pis.is_valid && aux_data != Bytes32::default() {
-            settled_tx_chain_push(prev_balance_pis.settled_tx_chain, aux_data)
+        // detail2 §C-6/§F-1 (Immunefi #105989/#106841): every send that actually settled
+        // (spend valid) pushes one `IMTS` entry — the settled `Tx` hash plus the token and
+        // amount of transfer 0. See the in-circuit twin for why it is no longer gated on
+        // `aux_data != 0`.
+        let new_settled_tx_chain = if spend_pis.is_valid {
+            settled_tx_chain_push(
+                prev_balance_pis.settled_tx_chain,
+                settled_send_entry(&self.tx_settlement.tx, &self.transfer_witness.transfer),
+            )
         } else {
             prev_balance_pis.settled_tx_chain
         };
@@ -278,23 +282,40 @@ impl<const D: usize> SendTxTarget<D> {
             .connect(builder, tx_settlement.tx.transfer_tree_root);
         builder.assert_zero(transfer_witness.transfer_index);
 
-        // detail2 §C-6/§F-1 chain fold of the outgoing transfer's aux_data (= tx leaf hash),
-        // mirroring the block_r / private_commitment spend-validity selection above and
-        // additionally gated on aux_data != 0 (intra-channel / legacy sends chain nothing).
+        // detail2 §C-6/§F-1 chain fold of the settled send, mirroring the block_r /
+        // private_commitment spend-validity selection above.
         //
-        // SECURITY: aux_data is merkle-bound inside the transfer leaf that this circuit just
-        // verified against tx.transfer_tree_root, so the chain PI is a faithful fold of the
-        // leaf the settled tx actually carries. Semantic correctness of
-        // `aux_data == tx_leaf_hash(...)` is enforced off-circuit at co-sign time (threat model
-        // F3-A, multi-layered with §E-2 verification).
-        let aux_data = transfer_witness.transfer.aux_data;
-        let aux_is_zero = aux_data.is_zero::<F, D, Bytes32>(builder);
-        let aux_is_nonzero = builder.not(aux_is_zero);
-        let do_push = builder.and(spend_pis.is_valid, aux_is_nonzero);
+        // SECURITY (Immunefi #105989, #106841): the entry is
+        // `keccak([IMTS, hash(tx), token_index_0, amount_0])`, pushed for EVERY valid spend.
+        // * The `IMTS` kind word means a received transfer (`IMTR`) or a deposit (`IMTD`) can never
+        //   stand in for a send: a head whose send block never reached L1 has no Balance history,
+        //   because only this step — which needs the tx settled in this channel's own send tree —
+        //   produces an `IMTS` entry.
+        // * `hash(tx)` commits the transfer-tree root and the nonce, i.e. all
+        //   `MAX_NUM_TRANSFERS_PER_TX` transfers the spend proof debited (a close-funding tx
+        //   carries one transfer per token), not only the leaf at index 0. `aux_data` (tx leaf,
+        //   IMD2 burn descriptor, close-funding tag) is still bound: it is part of that leaf.
+        // * The former `aux_data != 0` gate is gone, so a valid spend can no longer change the
+        //   asset tree without a chain entry.
+        // `tx` is connected to the spend proof's tx by `TxSettlementTarget`, and the transfer
+        // witness is pinned to index 0 of `tx.transfer_tree_root` above.
+        let send_id_hash = tx_settlement.tx.hash::<F, C, D>(builder);
+        let send_id = Bytes32Target::from_hash_out(builder, send_id_hash);
+        let send_entry = settled_tx_chain_entry_circuit::<F, C, D>(
+            builder,
+            SettledEntryKind::OwnSend,
+            send_id,
+            transfer_witness.transfer.token_index,
+            &transfer_witness.transfer.amount,
+        );
         let pushed_chain =
-            settled_tx_chain_push_circuit::<F, C, D>(builder, prev.settled_tx_chain, aux_data);
-        let new_settled_tx_chain =
-            Bytes32Target::select(builder, do_push, pushed_chain, prev.settled_tx_chain);
+            settled_tx_chain_push_circuit::<F, C, D>(builder, prev.settled_tx_chain, send_entry);
+        let new_settled_tx_chain = Bytes32Target::select(
+            builder,
+            spend_pis.is_valid,
+            pushed_chain,
+            prev.settled_tx_chain,
+        );
 
         let new_pis = BalancePublicInputsTarget {
             channel_id: prev.channel_id.clone(),
@@ -700,10 +721,95 @@ mod tests {
             expected_pis.pis.private_commitment,
             spend_pis.new_private_commitment,
         );
-        // detail2 §C-6/§F-1: a valid spend with a nonzero aux_data folds the outgoing transfer.
+        // detail2 §C-6/§F-1 (Immunefi #105989/#106841): a valid spend folds one `IMTS` entry
+        // over the settled tx hash and transfer 0's token and amount — not the bare `aux_data`.
+        use crate::common::balance_state::{
+            SettledEntryKind, settled_send_entry, settled_send_id, settled_tx_chain_entry,
+        };
+        let entry = settled_send_entry(&tx, &transfers[0]);
         assert_eq!(
             expected_pis.pis.settled_tx_chain,
+            settled_tx_chain_push(prev_settled_tx_chain, entry),
+        );
+        assert_ne!(
+            expected_pis.pis.settled_tx_chain,
             settled_tx_chain_push(prev_settled_tx_chain, outgoing_aux),
+        );
+        // A deposit or a received transfer cannot reproduce the send's entry even if its id
+        // word, token and amount were all equal (#106841: a receipt standing in for a send).
+        for kind in [
+            SettledEntryKind::DepositImport,
+            SettledEntryKind::ReceivedTransfer,
+        ] {
+            assert_ne!(
+                entry,
+                settled_tx_chain_entry(
+                    kind,
+                    settled_send_id(&tx),
+                    transfers[0].token_index,
+                    transfers[0].amount
+                ),
+            );
+        }
+        // The id commits the WHOLE transfer tree, not just the leaf at index 0: the same
+        // transfer 0 with another debit further down the tree is another entry.
+        let mut other_transfers = transfers.clone();
+        other_transfers[MAX_NUM_TRANSFERS_PER_TX - 1].amount += U256::from(1u32);
+        let other_tx = Tx {
+            transfer_tree_root: get_merkle_root_from_leaves(TRANSFER_TREE_HEIGHT, &other_transfers)
+                .unwrap(),
+            nonce: tx.nonce,
+        };
+        assert_ne!(entry, settled_send_entry(&other_tx, &other_transfers[0]));
+        // ... and the nonce.
+        let replayed_tx = Tx {
+            nonce: tx.nonce + 1,
+            ..tx
+        };
+        assert_ne!(entry, settled_send_entry(&replayed_tx, &transfers[0]));
+
+        // The former `aux_data != 0` gate is gone: a valid spend whose transfer 0 carries
+        // `aux_data == 0` still pushes (it used to debit the asset tree with no chain entry).
+        // The native mirror is the function `prove` checks the circuit public inputs against.
+        let mut silent_transfers = transfers.clone();
+        silent_transfers[0].aux_data = Bytes32::default();
+        let silent_tx = Tx {
+            transfer_tree_root: get_merkle_root_from_leaves(
+                TRANSFER_TREE_HEIGHT,
+                &silent_transfers,
+            )
+            .unwrap(),
+            nonce: tx.nonce,
+        };
+        assert_ne!(
+            settled_tx_chain_push(
+                prev_settled_tx_chain,
+                settled_send_entry(&silent_tx, &silent_transfers[0])
+            ),
+            prev_settled_tx_chain,
+        );
+
+        // The circuit refuses the pre-fix fold as this step's chain public input.
+        let mut forged_pis = expected_pis.clone();
+        forged_pis.pis.settled_tx_chain =
+            settled_tx_chain_push(prev_settled_tx_chain, outgoing_aux);
+        let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut pw = PartialWitness::<F>::new();
+            send_tx_circuit
+                .target
+                .set_witness::<F, C, _>(&mut pw, &witness, &forged_pis);
+            send_tx_circuit
+                .public_inputs
+                .set_witness(&mut pw, &forged_pis);
+            send_tx_circuit.data.prove(pw)
+        }));
+        let rejected = match attempt {
+            Err(_) | Ok(Err(_)) => true,
+            Ok(Ok(proof)) => send_tx_circuit.data.verify(proof).is_err(),
+        };
+        assert!(
+            rejected,
+            "SendTx produced the bare aux_data as its chain entry"
         );
     }
 }

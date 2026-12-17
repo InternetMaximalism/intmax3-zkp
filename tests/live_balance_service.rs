@@ -13,7 +13,7 @@ use intmax3_zkp::{
         calculate_recipient_from_user_id, extract_address_from_recipient,
     },
     common::{
-        balance_state::settled_tx_chain_push,
+        balance_state::{settled_deposit_entry, settled_tx_chain_push},
         channel::{ChannelState, token_funds_digest},
         channel_id::ChannelId,
         deposit::Deposit,
@@ -626,7 +626,7 @@ fn run_live_balance_e2e(tail_roundtrip: bool) {
         Address::from_u32_slice(&[0, 0, 0, 0, 1]).expect("exit 1"),
         Address::from_u32_slice(&[0, 0, 0, 0, 2]).expect("exit 2"),
     ];
-    let deposit_chain = settled_tx_chain_push(Bytes32::default(), deposit.nullifier());
+    let deposit_chain = settled_tx_chain_push(Bytes32::default(), settled_deposit_entry(&deposit));
     let genesis = assemble_genesis_state_backed(
         &record,
         &[sender_ciphertext, other_ciphertext],
@@ -1061,8 +1061,10 @@ fn run_live_balance_e2e(tail_roundtrip: bool) {
         Address::from_u32_slice(&[0, 0, 0, 0, 3]).expect("destination exit 1"),
         Address::from_u32_slice(&[0, 0, 0, 0, 4]).expect("destination exit 2"),
     ];
-    let destination_deposit_chain =
-        settled_tx_chain_push(Bytes32::default(), destination_deposit.nullifier());
+    let destination_deposit_chain = settled_tx_chain_push(
+        Bytes32::default(),
+        settled_deposit_entry(&destination_deposit),
+    );
     let destination_genesis = assemble_genesis_state_backed(
         &destination_record,
         &[
@@ -1202,8 +1204,8 @@ fn run_live_balance_e2e(tail_roundtrip: bool) {
             inter
                 .transfer_descriptor
                 .inter_channel_tx
-                .tx_leaf_hash()
-                .expect("tx leaf"),
+                .settled_receive_entry(inter.transfer_descriptor.amount)
+                .expect("receive entry"),
         ),
         "destination base and channel heads fold the incoming transfer exactly once"
     );
@@ -1453,16 +1455,20 @@ fn run_live_balance_e2e(tail_roundtrip: bool) {
     ));
 }
 
-/// Post-close refunds of L1 deposits (G23) through every cursor the materializer can hold:
-/// - a close that falls back across a send (here a burn whose block never reached L1) leaves the
-///   cursor at the pre-send generation, which `retained_prior` keeps;
-/// - a deposit imported locally but never signed (a co-signer went offline) is refunded from its
-///   retained pre-receive generation;
-/// - a second stranded deposit, never received here, is refunded from the first refund's confirmed
-///   continuation, which survives a restart.
+/// Post-close refunds of L1 deposits (G23) from every Balance generation a close can end on.
+/// There is no late cursor (Immunefi #104912, #104915): every late claim starts from this
+/// service's own generation of the CLOSED HEAD, never from the state after another claim.
+/// - a close that falls back across a send (here a burn whose block never reached L1) ends on the
+///   pre-send generation, which `retained_prior` keeps;
+/// - a deposit imported locally but never signed (a co-signer went offline) and a second stranded
+///   deposit, never received here, are both refunded from the SAME start (the generation the first
+///   import replaced), prepared in either order, with nothing adopted in between;
+/// - the start is unchanged by preparing claims and by a restart, and the state after a claim is
+///   refused as a start;
+/// - the service can build its own CloseAssetBacking attestation of that start.
 #[cfg(feature = "authenticated-tail-receive")]
 #[test]
-fn late_deposits_chain_after_close_from_retained_and_continued_cursors() {
+fn late_deposits_after_close_all_start_from_the_closed_head_generation() {
     std::thread::Builder::new()
         .name("late-deposit-chain".into())
         .stack_size(64 * 1024 * 1024)
@@ -1474,6 +1480,7 @@ fn late_deposits_chain_after_close_from_retained_and_continued_cursors() {
 
 #[cfg(feature = "authenticated-tail-receive")]
 fn run_late_deposit_chain() {
+    use intmax3_zkp::live_balance_service::{LateClaimStartCandidate, LateClaimStartSource};
     use plonky2::{
         field::goldilocks_field::GoldilocksField,
         plonk::{config::PoseidonGoldilocksConfig, proof::ProofWithPublicInputs},
@@ -1547,7 +1554,7 @@ fn run_late_deposit_chain() {
         &regev_digests,
         &exits,
         DEPOSIT_AMOUNT,
-        settled_tx_chain_push(Bytes32::default(), deposits[0].nullifier()),
+        settled_tx_chain_push(Bytes32::default(), settled_deposit_entry(&deposits[0])),
         genesis_receipt.extended_state_commitment,
     )
     .expect("backed genesis");
@@ -1580,9 +1587,20 @@ fn run_late_deposit_chain() {
     let close_intent_digest = fresh_root(0xC105E);
     let final_h1 = fresh_root(0xF1);
     let genesis_commitment = commitment_of(&live);
+    let genesis_chain = genesis_snapshot.state.balance_state.settled_tx_chain;
+    assert_eq!(
+        live.late_claim_start_candidates(genesis_chain)
+            .expect("genesis candidates"),
+        vec![LateClaimStartCandidate {
+            commitment: genesis_commitment,
+            balance_generation: 1,
+            source: LateClaimStartSource::Current,
+            names_retained_deposit: false,
+        }]
+    );
 
     // A burn the channel signed and settled locally. Its block is assumed never to reach L1, so
-    // the close falls back to the genesis head and the cursor is the pre-burn generation.
+    // the close falls back to the genesis head, whose Balance generation is the pre-burn one.
     let mut burn = build_burn(&keys, &genesis_snapshot, 0, 10, 1, &mut rng);
     burn.debit_payload.proposed_next_state =
         sign_all(burn.debit_payload.proposed_next_state.clone(), &keys);
@@ -1605,17 +1623,59 @@ fn run_late_deposit_chain() {
     .expect("settle burn");
     let burned_commitment = commitment_of(&live);
     assert_ne!(burned_commitment, genesis_commitment);
+    let burn_chain = burn_state.balance_state.settled_tx_chain;
+    assert_ne!(burn_chain, genesis_chain);
     {
         let circuit = live.late_deposit_circuit();
+        assert_eq!(
+            live.late_claim_start_candidates(genesis_chain)
+                .expect("fallen-back candidates"),
+            vec![LateClaimStartCandidate {
+                commitment: genesis_commitment,
+                balance_generation: 1,
+                source: LateClaimStartSource::RetainedPrior,
+                names_retained_deposit: false,
+            }],
+            "a close that fell back across the burn ends on the retained pre-burn generation"
+        );
         let fallen_back = live
-            .late_deposit_checkpoint(circuit, close_intent_digest, final_h1, genesis_commitment)
+            .late_deposit_checkpoint(
+                circuit,
+                close_intent_digest,
+                final_h1,
+                genesis_chain,
+                genesis_commitment,
+            )
             .expect("a close that fell back across the burn finds its pre-burn generation");
         assert_eq!(fallen_back.checkpoint.commitment(), genesis_commitment);
+        assert_eq!(fallen_back.source, LateClaimStartSource::RetainedPrior);
         assert!(fallen_back.retained_deposit.is_none());
         assert!(
-            live.late_deposit_checkpoint(circuit, close_intent_digest, final_h1, fresh_root(0xBAD))
-                .is_err(),
-            "an unknown cursor is refused"
+            live.late_deposit_checkpoint(
+                circuit,
+                close_intent_digest,
+                final_h1,
+                genesis_chain,
+                fresh_root(0xBAD)
+            )
+            .is_err(),
+            "an unknown start is refused"
+        );
+        assert!(
+            live.late_deposit_checkpoint(
+                circuit,
+                close_intent_digest,
+                final_h1,
+                genesis_chain,
+                burned_commitment
+            )
+            .is_err(),
+            "a generation of another head is not a start of this close"
+        );
+        assert!(
+            live.late_claim_start_candidates(fresh_root(0xBAD))
+                .expect("no candidates")
+                .is_empty()
         );
     }
 
@@ -1634,20 +1694,79 @@ fn run_late_deposit_chain() {
         "deposit #2 waits for #1's binding, which never comes"
     );
 
-    // The channel closes on the burn head (the last signed one): the cursor is the generation
-    // deposit #1's import replaced, which also names that deposit.
+    // The channel closes on the burn head (the last signed one). Its Balance generation is the
+    // one deposit #1's import replaced; it is the ONLY start, for both stranded deposits.
+    let burn_head_starts = vec![LateClaimStartCandidate {
+        commitment: burned_commitment,
+        balance_generation: 2,
+        source: LateClaimStartSource::RetainedPreReceive,
+        names_retained_deposit: true,
+    }];
+    assert_eq!(
+        live.late_claim_start_candidates(burn_chain)
+            .expect("burn-head candidates"),
+        burn_head_starts
+    );
+    // The nullifier covers the block the producer sealed the deposit in.
+    let sealed_in = |deposit: &Deposit, block: u64| Deposit {
+        block_number: BlockNumber::new(block).expect("block"),
+        ..deposit.clone()
+    };
+
+    // Deposit #2 first: it was never received here, so the caller names it and its salt. No
+    // claim of deposit #1 exists yet, let alone a finalized one.
+    let prepared_2 = {
+        let circuit = live.late_deposit_circuit();
+        let start = live
+            .late_deposit_checkpoint(
+                circuit,
+                close_intent_digest,
+                final_h1,
+                burn_chain,
+                burned_commitment,
+            )
+            .expect("start at the closed head's generation");
+        assert_eq!(start.source, LateClaimStartSource::RetainedPreReceive);
+        assert!(live.retained_deposit_salt(&requests[2]).is_none());
+        live.prepare_late_deposit(
+            &start.checkpoint,
+            circuit,
+            &producer,
+            &requests[2],
+            deposit_salt,
+        )
+        .expect("late deposit #2 receipt")
+    };
+    assert_eq!(
+        prepared_2.statement.previous_balance_commitment,
+        burned_commitment
+    );
+    assert_eq!(prepared_2.statement.amount, U256::from(20u64));
+    assert_eq!(
+        prepared_2.statement.deposit_nullifier,
+        sealed_in(&deposits[2], receipt_2.block_number).nullifier()
+    );
+
+    // Deposit #1 from the SAME start, which also names it (request and salt are retained).
     let prepared_1 = {
         let circuit = live.late_deposit_circuit();
-        let cursor = live
-            .late_deposit_checkpoint(circuit, close_intent_digest, final_h1, burned_commitment)
-            .expect("cursor at the pre-receive generation");
-        let kept = cursor
+        let start = live
+            .late_deposit_checkpoint(
+                circuit,
+                close_intent_digest,
+                final_h1,
+                burn_chain,
+                burned_commitment,
+            )
+            .expect("the same start, unchanged by the first receipt");
+        let kept = start
             .retained_deposit
             .clone()
             .expect("the retained generation names deposit #1");
         assert_eq!(kept.request, requests[1]);
+        assert_eq!(live.retained_deposit_salt(&requests[1]), Some(deposit_salt));
         live.prepare_late_deposit(
-            &cursor.checkpoint,
+            &start.checkpoint,
             circuit,
             &producer,
             &kept.request,
@@ -1661,55 +1780,88 @@ fn run_late_deposit_chain() {
     );
     assert_eq!(prepared_1.statement.depositor, depositor);
     assert_eq!(prepared_1.statement.amount, U256::from(30u64));
-    // The nullifier covers the block the producer sealed the deposit in.
-    let sealed_in = |deposit: &Deposit, block: u64| Deposit {
-        block_number: BlockNumber::new(block).expect("block"),
-        ..deposit.clone()
-    };
     assert_eq!(
         prepared_1.statement.deposit_nullifier,
         sealed_in(&deposits[1], receipt_1.block_number).nullifier()
     );
-    let after_1 = prepared_1.statement.next_balance_commitment;
-    assert!(
-        prepared_1.confirmed_checkpoint(fresh_root(0x5)).is_err(),
-        "only the L1-confirmed cursor"
+    assert_ne!(
+        prepared_1.statement.deposit_nullifier, prepared_2.statement.deposit_nullifier,
+        "the L1 nullifier set alone separates the two refunds"
     );
-    let next_1 = prepared_1
-        .confirmed_checkpoint(after_1)
-        .expect("confirmed continuation");
-    live.adopt_late_continuation(next_1.clone())
-        .expect("adopt continuation");
-    live.adopt_late_continuation(next_1)
-        .expect("adoption is idempotent");
 
-    // The continuation is durable: after a restart, deposit #2 (never received here) is refunded
-    // from it with the channel's recipient salt.
+    // The state after a claim is never a start, and preparing claims changed nothing: the
+    // candidates are the same now and after a restart.
+    for after_claim in [
+        prepared_1.statement.next_balance_commitment,
+        prepared_2.statement.next_balance_commitment,
+    ] {
+        assert_ne!(after_claim, burned_commitment);
+        assert!(
+            live.late_deposit_checkpoint(
+                live.late_deposit_circuit(),
+                close_intent_digest,
+                final_h1,
+                burn_chain,
+                after_claim
+            )
+            .is_err(),
+            "a continuation of an earlier claim is refused as a start"
+        );
+    }
+    assert_eq!(
+        live.late_claim_start_candidates(burn_chain)
+            .expect("candidates after preparing"),
+        burn_head_starts
+    );
+
+    // When L1 admits none of the candidates (the close was materialized with someone else's
+    // backing of the same composition), the service attests its own: a CloseAssetBacking proof
+    // of exactly that generation for the finalized composition.
+    let burn_funds_digest = token_funds_digest(
+        &burn_state.balance_state.token_registry,
+        burn_state.balance_state.token_count,
+        &burn_state.channel_fund.amounts,
+    );
+    let backing = live
+        .late_claim_start_backing(&producer, burn_chain, burn_funds_digest, None, None)
+        .expect("own backing of the closed head");
+    assert_eq!(backing.commitment, burned_commitment);
+    assert_eq!(backing.source, LateClaimStartSource::RetainedPreReceive);
+    assert_eq!(backing.backing_public_inputs.channel_id, channel_id);
+    assert_eq!(backing.backing_public_inputs.settled_tx_chain, burn_chain);
+    assert_eq!(
+        backing.backing_public_inputs.token_funds_digest,
+        burn_funds_digest
+    );
+    assert_eq!(
+        backing.backing_public_inputs.balance_state_commitment,
+        burned_commitment
+    );
+    assert!(!backing.compact_proof.is_empty());
+    assert!(
+        live.late_claim_start_backing(&producer, genesis_chain, burn_funds_digest, None, None)
+            .is_err(),
+        "the signed head this service holds is not the genesis composition"
+    );
+    assert!(
+        live.late_claim_start_backing(
+            &producer,
+            burn_chain,
+            burn_funds_digest,
+            Some(prepared_1.statement.next_balance_commitment),
+            None
+        )
+        .is_err(),
+        "a continuation cannot be attested as a start either"
+    );
+
     drop(live);
     let live = LiveBalanceService::open(&balance_path, &producer).expect("restart");
+    assert_eq!(
+        live.late_claim_start_candidates(burn_chain)
+            .expect("candidates after restart"),
+        burn_head_starts
+    );
     assert!(live.retained_deposit_salt(&requests[2]).is_none());
     assert_eq!(live.retained_deposit_salt(&requests[1]), Some(deposit_salt));
-    let prepared_2 = {
-        let circuit = live.late_deposit_circuit();
-        let cursor = live
-            .late_deposit_checkpoint(circuit, close_intent_digest, final_h1, after_1)
-            .expect("cursor at the confirmed continuation");
-        assert_eq!(cursor.checkpoint.commitment(), after_1);
-        assert!(cursor.retained_deposit.is_none());
-        live.prepare_late_deposit(
-            &cursor.checkpoint,
-            circuit,
-            &producer,
-            &requests[2],
-            deposit_salt,
-        )
-        .expect("late deposit #2 receipt")
-    };
-    assert_eq!(prepared_2.statement.previous_balance_commitment, after_1);
-    assert_eq!(prepared_2.statement.amount, U256::from(20u64));
-    assert_eq!(
-        prepared_2.statement.deposit_nullifier,
-        sealed_in(&deposits[2], receipt_2.block_number).nullifier()
-    );
-    assert_ne!(prepared_2.statement.next_balance_commitment, after_1);
 }

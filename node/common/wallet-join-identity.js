@@ -19,6 +19,17 @@ function assertJoinIdentity(snapshot, contribution, deploying) {
     }
     return;
   }
+  // One Regev key has one slot (Immunefi #105082). A post-close incoming payment names its payee
+  // by Regev key and is paid at the exit address signed for that key's slot, so a NEW identity
+  // that brings a key which already has a slot (and so a second exit address for it) is refused.
+  // `channel_member init` enforces this against the signed slot leaves; this is the same refusal,
+  // with a reason, before the CLI runs.
+  const sameRegevKey = (a, b) => !!a && !!b && Array.isArray(a.a) && Array.isArray(a.b)
+    && JSON.stringify([a.a, a.b]) === JSON.stringify([b.a, b.b]);
+  const keyHolder = members.find(member => sameRegevKey(contribution.regevPk, member.regevPk));
+  if (keyHolder) {
+    fail('REGEV_KEY_ALREADY_JOINED', `This encryption key already belongs to slot ${keyHolder.slot} of channel ${channel}. A key joins a channel once; generate a new channel key to join as another participant. Nothing was changed.`);
+  }
   if (!deploying) return;
   const delegates = members.filter(member => member.slot >= snapshot.record.memberCount);
   const sameAddress = delegates.find(member => lower(recipients[member.slot]) === lower(contribution.recipient));

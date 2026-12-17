@@ -16,6 +16,18 @@
 //!    DIRECTLY in-circuit and re-exposes the retired `poseidon_sig::aggregate` statement
 //!    `[message(8), signer_count(1), pk list]` at identical offsets — whose message/count/pk-list
 //!    PIs are bound here exactly as before (all-member unanimity; no threshold relaxation).
+//!
+//! POSTED-HEAD MODE (Immunefi #104962). Item 4 is how the head is authenticated when limbs 65..66
+//! (`snapshot_medium_block_number`, read as the POSTED-HEAD BLOCK NUMBER) are zero. When they are
+//! a nonzero block number `n`, the proof shows items 1-3 only and NO signature: the head is then
+//! authenticated by the verifier, which MUST check that the exposed `final_channel_state_digest`
+//! is the head `IntmaxRollup` recorded for finalized block `n` (`isFinalizedPostedHead`) — the
+//! digest the validity proof showed the registered members N-of-N signed for that block. See the
+//! mode selector in [`ChannelCloseCircuit::new`] for why this exists and why it is sound.
+//!
+//! CONSUMER RULE: a verifier that relies on "a close proof implies the N signatures" must require
+//! limbs 65..66 to be zero. `ChannelSettlementManager._checkCanonicalCloseMetadata` does; it may
+//! accept a nonzero value only together with the posted-head record check.
 
 use plonky2::{
     field::{extension::Extendable, types::Field},
@@ -102,6 +114,10 @@ pub struct ChannelClosePublicInputsTarget {
     pub burn_tx_hash: Bytes32Target,
     pub close_withdrawal_digest: Bytes32Target,
     pub close_intent_digest: Bytes32Target,
+    /// Limbs 65..66. The POSTED-HEAD BLOCK NUMBER (Immunefi #104962; the field keeps its ABI
+    /// name). 0: the head is authenticated by the N member signatures inside this proof. A
+    /// nonzero `n`: the proof carries no signature binding and the verifier must check that
+    /// `final_channel_state_digest` is the head `IntmaxRollup` recorded for finalized block `n`.
     pub snapshot_medium_block_number: U64Target,
     pub final_state_version: U64Target,
     pub final_settled_tx_chain: Bytes32Target,
@@ -443,6 +459,10 @@ where
     /// `IndexedMerkleTree`; padding slots get a dummy (non-inserting) proof. The in-circuit
     /// `conditional_get_new_root` chain asserts each active key's non-membership = distinctness.
     member_insertion_proofs: Vec<IndexedInsertionProofTarget>,
+    /// Immunefi #104962: the member key vector used in POSTED-HEAD mode (length MAX_SIG_CLUSTER,
+    /// 32-bit range-checked limbs, zero for padding). Ignored in signature mode, where the key
+    /// vector is the aggregated proof's verified pk list.
+    posted_head_member_pk_g: Vec<Bytes32Target>,
     /// TEST-ONLY handles on the constructor's internal wires; see [`CloseFaithfulnessProbe`].
     #[cfg(test)]
     pub(crate) probe: CloseFaithfulnessProbe,
@@ -473,6 +493,10 @@ pub(crate) struct CloseFaithfulnessProbe {
     pub recomputed_token_funds_digest: Bytes32Target,
     /// the agg proof's message slice and pk-list slices, :809-812 / :821-826.
     pub agg_message: Bytes32Target,
+    /// the aggregated proof's pk-list PI slices (the key vector of signature mode).
+    pub agg_member_pk_g: Vec<Bytes32Target>,
+    /// the key vector the IMCM keccak and the distinctness chain consume: per slot, the
+    /// aggregated slice in signature mode and the witnessed key in posted-head mode.
     pub member_pk_g_targets: Vec<Bytes32Target>,
     /// the IMCM preimage, :830-841 (domain, member_count, then the 64 selected limbs).
     pub member_set_inputs: Vec<Target>,
@@ -657,18 +681,57 @@ where
         let zero = builder.zero();
         // M-9: every close-metadata field that is not independently authenticated by the signed
         // state has one canonical representation. `close_nonce` is the same checked successor as
-        // `close_freeze_nonce`; the close circuit proves no medium-block snapshot or live L2 burn,
-        // so both fields are explicit zero sentinels. This prevents a holder of one IMCH signature
-        // set from manufacturing arbitrary proof-valid metadata while preserving unilateral close.
+        // `close_freeze_nonce`; the close circuit proves no live L2 burn, so `burn_tx_hash` is an
+        // explicit zero sentinel. This prevents a holder of one IMCH signature set from
+        // manufacturing arbitrary proof-valid metadata while preserving unilateral close. (The
+        // former `snapshot_medium_block_number` zero sentinel is the head-authentication mode
+        // selector below: still not free metadata — zero in signature mode, and in posted-head
+        // mode a block number L1 checks against its posted-head record.)
         public_inputs
             .close_nonce
             .connect(&mut builder, public_inputs.close_freeze_nonce);
-        for limb in public_inputs.snapshot_medium_block_number.to_vec() {
-            builder.connect(limb, zero);
-        }
         for limb in public_inputs.burn_tx_hash.to_vec() {
             builder.connect(limb, zero);
         }
+
+        // ── Head-authentication mode (Immunefi #104962) ─────────────────────────────────────
+        //
+        // THE DEFECT. Once a channel's signed sub-block B is posted, `CloseFundingMaterializer`
+        // refuses every close whose backing has not processed B, so only the post-B head can
+        // close; and this circuit accepted that head only with all N Falcon signatures over it.
+        // Those signatures were private witnesses of the validity proof for B. A co-signer that
+        // signed last, gave the full set to the block producer and kept its own signature from
+        // the other members left them with no closable head: every other balance stayed in
+        // escrow for good.
+        //
+        // THE SECOND MODE. The validity circuit now seals B's block hash with the IMCH digest
+        // its members signed, and `IntmaxRollup` records that digest for B
+        // (`validity::block_hash_chain::posted_head`). Limbs 65..66 of the close statement — a
+        // mandatory-zero sentinel until now — select how the head is authenticated:
+        //   * 0  (signature mode): the N signatures, exactly as before. Every binding to the
+        //     aggregated proof below is conditioned on `by_signatures`, and a conditional equality
+        //     whose condition is 1 IS the old equality, so this mode is unchanged.
+        //   * n != 0 (posted-head mode): the proof does not show signatures. The verifier MUST
+        //     check that `final_channel_state_digest` is the recorded head of finalized block n.
+        //     That record is the digest the validity proof showed the registered member set N-of-N
+        //     signed, and this circuit recomputes `final_channel_state_digest` as the IMCH keccak
+        //     of the close public inputs and witnesses — so equality of the two digests makes every
+        //     close public input the signed head's value (keccak collision resistance), exactly
+        //     what the signatures establish in the other mode.
+        //
+        // SECURITY: the selector is a PUBLIC input, strict-bound on L1 to the close intent, and
+        // the deployed Manager check (`_checkCanonicalCloseMetadata`) refuses a nonzero value
+        // unless it also performs the record check. The circuit does not interpret `n` beyond
+        // "nonzero": which block it names, and that the block is finalized, is L1's check.
+        // Everything that is not a signature binding stays unconditional in BOTH modes: the H1,
+        // IMCH, IMCL, IMCS and token-funds recomputes, `close_freeze_nonce = signed nonce + 1`,
+        // the recursive Balance proof and its channel / settled-chain binding, `member_count >=
+        // 2`, and the key-distinctness chain.
+        let snapshot_limbs = public_inputs.snapshot_medium_block_number.to_vec();
+        let snapshot_hi_is_zero = builder.is_equal(snapshot_limbs[0], zero);
+        let snapshot_lo_is_zero = builder.is_equal(snapshot_limbs[1], zero);
+        let by_signatures = builder.and(snapshot_hi_is_zero, snapshot_lo_is_zero);
+        let by_posted_head = builder.not(by_signatures);
         // Unallocated incoming funds may close: their IMUI leaves remain in signed H1.
         // The aggregate is still authenticated below as part of the signed ChannelState.
         // The circuit cannot tell an IMUI-covered residue from an uncovered one; the only
@@ -853,23 +916,48 @@ where
         //    keccak gadget (which does NOT range-check) is sound without re-checking.
         let agg_proof = add_proof_target_and_verify(agg_vd, &mut builder);
 
+        // The three bindings below are what make the aggregated proof a statement about THIS
+        // close. Each is conditioned on `by_signatures` (Immunefi #104962, see the mode selector
+        // above): in signature mode they are the unconditional equalities they always were; in
+        // posted-head mode the aggregated proof is still verified at the constant key but is not
+        // bound to the close (any valid aggregate satisfies it — typically the N-1 signatures the
+        // honest members hold), and the head is authenticated by L1's posted-head record.
+
         // (f-i) message == recomputed IMCH digest (the same digest the members must sign).
         let agg_message = Bytes32Target::from_slice(
             &agg_proof.public_inputs[FALCON_AGG_MSG_OFFSET..FALCON_AGG_MSG_OFFSET + BYTES32_LEN],
         );
-        agg_message.connect(&mut builder, state_digest);
+        agg_message.conditional_assert_eq(&mut builder, state_digest, by_signatures);
 
         // (f-ii) signer_count == member_count.
-        builder.connect(
+        builder.conditional_assert_eq(
+            by_signatures.target,
             agg_proof.public_inputs[FALCON_AGG_COUNT_OFFSET],
             public_inputs.member_count,
         );
 
-        // (f-iii) the member key vector := the verified pk-list PI slices, slot for slot.
-        let member_pk_g_targets: Vec<Bytes32Target> = (0..MAX_SIG_CLUSTER)
+        // (f-iii) the member key vector. Signature mode: the verified pk-list PI slices, slot for
+        // slot (no re-witnessing). Posted-head mode: a witnessed vector — the prover supplies the
+        // registered keys so `member_set_commitment` equals the commitment L1 strict-binds, but
+        // nothing rests on it there: the signer set was fixed by the validity proof for the
+        // recorded block. The witnessed limbs are range-checked because they feed the IMCM keccak.
+        let agg_member_pk_g: Vec<Bytes32Target> = (0..MAX_SIG_CLUSTER)
             .map(|i| {
                 let start = FALCON_AGG_PK_LIST_OFFSET + i * BYTES32_LEN;
                 Bytes32Target::from_slice(&agg_proof.public_inputs[start..start + BYTES32_LEN])
+            })
+            .collect();
+        let posted_head_member_pk_g: Vec<Bytes32Target> = (0..MAX_SIG_CLUSTER)
+            .map(|_| Bytes32Target::new(&mut builder, true))
+            .collect();
+        let member_pk_g_targets: Vec<Bytes32Target> = (0..MAX_SIG_CLUSTER)
+            .map(|i| {
+                Bytes32Target::select(
+                    &mut builder,
+                    by_posted_head,
+                    posted_head_member_pk_g[i],
+                    agg_member_pk_g[i],
+                )
             })
             .collect();
 
@@ -962,6 +1050,7 @@ where
             close_state_id,
             recomputed_token_funds_digest,
             agg_message,
+            agg_member_pk_g: agg_member_pk_g.clone(),
             member_pk_g_targets: member_pk_g_targets.clone(),
             member_set_inputs: member_set_inputs.clone(),
             distinctness_value,
@@ -988,6 +1077,7 @@ where
             agg_proof,
             active_bits,
             member_insertion_proofs,
+            posted_head_member_pk_g,
             #[cfg(test)]
             probe,
         }
@@ -1093,6 +1183,17 @@ where
             .set_proof_with_pis_target(&self.agg_proof, &witness_value.agg_proof)
             .map_err(|e| ChannelCloseCircuitError::FailedToProve(e.to_string()))?;
 
+        // Immunefi #104962: the posted-head-mode key vector, `member_auth` in slot order and
+        // zero for padding. Unused (and unconstrained beyond its range checks) in signature mode.
+        for (slot, target) in self.posted_head_member_pk_g.iter().enumerate() {
+            let pk_g = witness_value
+                .member_auth
+                .get(slot)
+                .map(|auth| auth.pk_g)
+                .unwrap_or_default();
+            target.set_witness(&mut witness, pk_g);
+        }
+
         // A5 pk_g distinctness witness: build a fresh IndexedMerkleTree and insert each ACTIVE
         // member's pk_g IN SLOT ORDER (the SAME order/values the aggregated proof exposes and the
         // member_set_commitment keccak consumes). `prove_and_insert` proves non-membership of the
@@ -1126,9 +1227,48 @@ where
         Ok(witness)
     }
 
+    /// Signature mode: proves the close with the N member signatures carried by
+    /// `witness_value.agg_proof` (posted-head block number 0).
     pub fn prove(
         &self,
         witness_value: &ChannelCloseFullWitness<F, C, D>,
+    ) -> Result<ProofWithPublicInputs<F, C, D>, ChannelCloseCircuitError> {
+        self.prove_in_mode(witness_value, 0)
+    }
+
+    /// Posted-head mode (Immunefi #104962): proves the close of the head that the channel's
+    /// signed sub-block `posted_head_block_number` authorized, WITHOUT the N signatures.
+    ///
+    /// The proof is accepted on L1 only if `IntmaxRollup.isFinalizedPostedHead(
+    /// posted_head_block_number, final_channel_state_digest)` holds, i.e. the block is finalized
+    /// and the digest posted with it is this head's. This is the exit of a member whose
+    /// co-signer completed the signature set, had the block posted and withheld its own
+    /// signature from the others.
+    ///
+    /// `witness_value.member_auth` must list the channel's registered `pk_g`s in slot order (the
+    /// exposed `member_set_commitment` is still strict-bound on L1). `witness_value.agg_proof`
+    /// may be ANY valid `FalconAggCircuit` proof — the circuit verifies it but, in this mode,
+    /// does not bind it to the close; the aggregate of the signatures the prover does hold, or
+    /// of a single self-signature over any message, is enough.
+    pub fn prove_posted_head(
+        &self,
+        witness_value: &ChannelCloseFullWitness<F, C, D>,
+        posted_head_block_number: u64,
+    ) -> Result<ProofWithPublicInputs<F, C, D>, ChannelCloseCircuitError> {
+        if posted_head_block_number == 0 {
+            return Err(ChannelCloseCircuitError::InvalidMemberAuth(
+                "posted-head mode needs the nonzero number of the block that posted the head; \
+                 block number 0 selects signature mode"
+                    .to_owned(),
+            ));
+        }
+        self.prove_in_mode(witness_value, posted_head_block_number)
+    }
+
+    fn prove_in_mode(
+        &self,
+        witness_value: &ChannelCloseFullWitness<F, C, D>,
+        posted_head_block_number: u64,
     ) -> Result<ProofWithPublicInputs<F, C, D>, ChannelCloseCircuitError> {
         let member_count = witness_value
             .close
@@ -1147,6 +1287,10 @@ where
         let mut public_inputs = witness_value.close.to_public_inputs()?;
         public_inputs.member_set_commitment =
             member_set_commitment_for_auth(&witness_value.member_auth);
+        // Immunefi #104962: limbs 65..66 select the head-authentication mode. The canonical
+        // close intent carries 0 (signature mode); posted-head mode overrides it here, after the
+        // intent/state consistency check above, with the block whose recorded head this is.
+        public_inputs.snapshot_medium_block_number = posted_head_block_number;
 
         // Native mirrors of the in-circuit balance-binding constraints — same checks, earlier
         // and with structured errors (the circuit constraints remain authoritative).
@@ -2487,6 +2631,136 @@ mod tests {
         );
     }
 
+    /// Immunefi #104962 regression (the close-circuit half; port of the report's PoC).
+    ///
+    /// One co-signer (slot N-1) proposes the burn head S_{v+1}, collects the other members'
+    /// signatures, adds its own, hands the full set to the block producer and never sends its
+    /// own signature to anyone else. The block posts, so S_v can no longer be backed, and the
+    /// honest members hold only N-1 signatures over S_{v+1}.
+    ///
+    ///   * BEFORE the fix the close circuit had one way to authenticate a head — all N signatures —
+    ///     so the honest members could not close at all. That statement is still unprovable for
+    ///     them in SIGNATURE mode (first half), which is what keeps signature mode an N-of-N
+    ///     statement.
+    ///   * AFTER the fix they close S_{v+1} in POSTED-HEAD mode with what they hold: the state, its
+    ///     Balance proof, the registered keys and their own partial aggregate. The proof exposes
+    ///     the posted block number in limbs 65..66 and the recomputed IMCH digest, which L1
+    ///     compares with the head recorded for that finalized block.
+    ///   * Posted-head mode drops ONLY the signature bindings: the exposed digest is still the
+    ///     keccak of the close statement (a tampered digest is unprovable), so the record check on
+    ///     L1 pins every other public input.
+    #[cfg_attr(debug_assertions, ignore = "run with --release")]
+    #[test]
+    fn posted_head_mode_closes_a_posted_head_without_the_withheld_signature() {
+        use crate::falcon_sig::{FALCON_N, FalconSignature, agg::FalconAggWitness};
+
+        const N: usize = TEST_ACTIVE_MEMBERS; // 3 co-signers; slot N-1 withholds its signature
+        const POSTED_BLOCK: u64 = 2; // the L1 block that posted the burn head
+        let fx = fixture();
+
+        // S_v: the last head every member holds with all N signatures (h2_tag = 0).
+        let s_v = final_state_n(N, Bytes32::default());
+        // S_{v+1}: the burn head posted in block B. h2_tag = B's tx_tree_root.
+        let mut s_v1 = s_v.clone();
+        s_v1.h2_tag = Bytes32::from_u32_slice(&[0xB0B0, 0xB, 1, 2, 3, 4, 5, 6]).unwrap();
+        s_v1.balance_state.state_version = s_v.balance_state.state_version + 1;
+        s_v1.prev_digest = s_v.digest;
+        let s_v1 = s_v1.with_computed_digest();
+        assert_ne!(s_v1.digest, s_v.digest);
+
+        let sks = close_member_sks(0xc105e, N);
+        let hs: Vec<[u16; FALCON_N]> = sks.iter().map(|k| k.pk_coefficients()).collect();
+        let sig_v1: Vec<FalconSignature> = sks.iter().map(|k| k.sign(s_v1.digest)).collect();
+        // The registered member set: public (it is in the channel registration).
+        let member_auth: Vec<MemberCloseAuth> = sks
+            .iter()
+            .map(|k| MemberCloseAuth { pk_g: k.pk_g() })
+            .collect();
+
+        let mut rng = rand::thread_rng();
+        let balance_proof = fx
+            .balance_processor
+            .prove_initial(ChannelId::new(5).unwrap(), Salt::rand(&mut rng))
+            .expect("initial balance proof");
+
+        // What the honest members hold: sigma_0..sigma_{N-2} over S_{v+1}. They aggregate fine
+        // on their own; the aggregate just says "N-1 signers".
+        let partial: Vec<(&[u16; FALCON_N], &FalconSignature)> =
+            hs.iter().zip(sig_v1.iter()).take(N - 1).collect();
+        let agg_partial = fx
+            .agg
+            .prove(&FalconAggWitness::for_signatures(s_v1.digest, &partial))
+            .expect("the N-1 honest signatures aggregate on their own");
+        let witness = ChannelCloseFullWitness {
+            close: close_witness_for(s_v1.clone()),
+            final_balance_proof: balance_proof,
+            member_auth: member_auth.clone(),
+            agg_proof: agg_partial,
+        };
+
+        // ── signature mode: still N-of-N, still unprovable without the withheld signature ──
+        let by_signatures = catch_unwind(AssertUnwindSafe(|| fx.close_circuit.prove(&witness)));
+        assert!(
+            by_signatures.is_err() || by_signatures.unwrap().is_err(),
+            "signature mode must not close S_(v+1) with N-1 signatures"
+        );
+
+        // ── posted-head mode: the exit the fix adds ──
+        assert!(
+            fx.close_circuit.prove_posted_head(&witness, 0).is_err(),
+            "block number 0 selects signature mode and is refused by the posted-head entry point"
+        );
+        let proof = fx
+            .close_circuit
+            .prove_posted_head(&witness, POSTED_BLOCK)
+            .expect("a member closes the posted head without the withheld signature");
+        fx.close_circuit.data.verify(proof.clone()).unwrap();
+
+        let pis = ChannelClosePublicInputs::from_u64_slice(&proof.public_inputs.to_u64_vec())
+            .expect("close public inputs");
+        assert_eq!(
+            pis.snapshot_medium_block_number, POSTED_BLOCK,
+            "limbs 65..66 expose the posted-head block number: L1 can tell the two modes apart"
+        );
+        assert_eq!(
+            pis.final_channel_state_digest, s_v1.digest,
+            "the exposed digest is the head L1 has on record for the posted block"
+        );
+        assert_eq!(
+            pis.member_set_commitment,
+            member_set_commitment_for_auth(&member_auth),
+            "the exposed member-set commitment is still the registered one"
+        );
+        assert_eq!(pis.final_state_version, s_v1.balance_state.state_version);
+        println!(
+            "[posted-head] close proof for S_(v+1) with {}/{N} signatures: PROVED + VERIFIED \
+             (posted-head block {POSTED_BLOCK})",
+            N - 1
+        );
+
+        // ── posted-head mode drops only the signature bindings ──
+        // A digest other than the IMCH keccak of this close statement is unprovable, so the
+        // statement cannot be attached to some other recorded head.
+        let mut public_inputs = witness.close.to_public_inputs().unwrap();
+        public_inputs.member_set_commitment = member_set_commitment_for_auth(&member_auth);
+        public_inputs.snapshot_medium_block_number = POSTED_BLOCK;
+        // (These are the public inputs `prove_posted_head` just proved; only the digest changes.)
+        let mut tampered = public_inputs.clone();
+        tampered.final_channel_state_digest = s_v.digest;
+        let tampered_pw = fx.close_circuit.fill_witness(&tampered, &witness).unwrap();
+        let forged = catch_unwind(AssertUnwindSafe(|| {
+            fx.close_circuit.data.prove(tampered_pw)
+        }));
+        let forged_rejected = match forged {
+            Err(_) | Ok(Err(_)) => true,
+            Ok(Ok(proof)) => fx.close_circuit.data.verify(proof).is_err(),
+        };
+        assert!(
+            forged_rejected,
+            "posted-head mode must still bind the exposed digest to the close statement"
+        );
+    }
+
     // MOVED (falcon-sig Phase 4): `cross_scheme_signature_blobs_reject_in_both_directions` used
     // to live here, building a REAL legacy `SingleSigCircuit` proof in-process. That circuit —
     // and every other trace of the Goldilocks proof-as-signature scheme — is now DELETED, so
@@ -2773,13 +3047,27 @@ mod tests {
             view.same_slices(&pi.close_nonce.to_vec(), &pi.close_freeze_nonce.to_vec()),
             "close_nonce.connect(close_freeze_nonce)",
         );
-        // Snapshot/burn remain zero; residual incoming is authenticated in IMCH.
+        // Burn remains zero; residual incoming is authenticated in IMCH. Immunefi #104962: the
+        // former snapshot sentinel is the head-authentication mode selector (the posted-head
+        // block number) and is therefore NOT wired to the constant 0 any more. The Lean model's
+        // `zeroSnapshot2` op and its consequences (unconditional aggregate bindings) need the
+        // same revision.
         table.check(
-            "zeroSnapshot2",
-            "close_circuit.rs:621-623",
+            "postedHeadSelector2",
+            "ChannelCloseCircuit::new head-authentication mode",
             "constant",
-            view.all_zero(&pi.snapshot_medium_block_number.to_vec()),
-            "every snapshot limb is connected to the constant 0",
+            pi.snapshot_medium_block_number
+                .to_vec()
+                .iter()
+                .all(|limb| !view.is_zero(*limb)),
+            "the posted-head block number limbs are public inputs, not the constant 0",
+        );
+        table.note(
+            "postedHeadSelector2",
+            "ChannelCloseCircuit::new head-authentication mode",
+            "arith",
+            NOT_STATIC,
+            "by_signatures = and(is_equal(hi, 0), is_equal(lo, 0)); by_posted_head = not(by_signatures)",
         );
         table.check(
             "zeroBurnHash8",
@@ -2913,40 +3201,71 @@ mod tests {
             NOT_STATIC,
             "recursive verification is the pinned-circuit dependency, not a copy constraint",
         );
+        // Immunefi #104962: the three aggregate bindings are conditioned on `by_signatures` (the
+        // posted-head block number being zero), so they are arithmetic constraints now, no longer
+        // copy constraints. That they still bite in signature mode is pinned dynamically by
+        // `channel_close_circuit_rejects_cross_context_agg_message`,
+        // `channel_close_circuit_rejects_undersigned_active_slot` and
+        // `posted_head_mode_closes_a_posted_head_without_the_withheld_signature`.
         table.check(
             "connectAggregateMessage",
-            "close_circuit.rs:809-812",
-            "connect",
-            view.same_slices(&p.agg_message.to_vec(), &p.state_digest.to_vec())
-                && view.same_slices(
-                    &p.agg_message.to_vec(),
-                    &pi.final_channel_state_digest.to_vec(),
-                ),
-            "agg_message.connect(state_digest), transitively the final_channel_state_digest PI",
+            "ChannelCloseCircuit::new (f-i)",
+            "aliasing",
+            p.agg_message.to_vec()
+                == c.agg_proof.public_inputs
+                    [FALCON_AGG_MSG_OFFSET..FALCON_AGG_MSG_OFFSET + BYTES32_LEN]
+                    .to_vec(),
+            "the conditionally bound message IS agg_proof.public_inputs[0..8] (same Targets)",
         );
-        table.check(
+        table.note(
+            "connectAggregateMessage",
+            "ChannelCloseCircuit::new (f-i)",
+            "arith",
+            NOT_STATIC,
+            "conditional_assert_eq(by_signatures, agg_message limb, state_digest limb) x 8",
+        );
+        table.note(
             "connectAggregateCount",
-            "close_circuit.rs:815-818",
-            "connect",
-            view.same(
-                c.agg_proof.public_inputs[FALCON_AGG_COUNT_OFFSET],
-                pi.member_count,
-            ),
-            "agg signer_count is connected to the member_count PI limb",
+            "ChannelCloseCircuit::new (f-ii)",
+            "arith",
+            NOT_STATIC,
+            "conditional_assert_eq(by_signatures, agg signer_count, member_count)",
         );
-        // .sliceAggregateKey slot — :821-826. The Lean op states pure ALIASING: the key vector
-        // IS the verified proof's PI slice. Checked as target IDENTITY, not merely equality.
+        // .sliceAggregateKey slot. The signature-mode key vector IS the verified proof's PI
+        // slice (target IDENTITY, not merely equality); the vector the IMCM keccak and the
+        // distinctness chain consume is `select(by_posted_head, witnessed key, that slice)`.
         let aliased = (0..MAX_SIG_CLUSTER).all(|i| {
             let start = FALCON_AGG_PK_LIST_OFFSET + i * BYTES32_LEN;
-            p.member_pk_g_targets[i].to_vec()
+            p.agg_member_pk_g[i].to_vec()
                 == c.agg_proof.public_inputs[start..start + BYTES32_LEN].to_vec()
         });
         table.check(
             "sliceAggregateKey[0..8)",
-            "close_circuit.rs:821-826",
+            "ChannelCloseCircuit::new (f-iii)",
             "aliasing",
-            p.member_pk_g_targets.len() == MAX_SIG_CLUSTER && aliased,
-            "member key slot i IS agg_proof.public_inputs[9 + 8i .. 17 + 8i] (same Targets)",
+            p.agg_member_pk_g.len() == MAX_SIG_CLUSTER && aliased,
+            "signature-mode key slot i IS agg_proof.public_inputs[9 + 8i .. 17 + 8i] (same Targets)",
+        );
+        table.note(
+            "selectMemberKeyByMode[0..8)",
+            "ChannelCloseCircuit::new (f-iii)",
+            "arith",
+            NOT_STATIC,
+            "select(by_posted_head, posted_head_member_pk_g limb, aggregate pk limb) x 64",
+        );
+        let posted_head_key_limbs: Vec<Target> = c
+            .posted_head_member_pk_g
+            .iter()
+            .flat_map(|k| k.to_vec())
+            .collect();
+        table.check(
+            "checkedPostedHeadKey[0..8)",
+            "ChannelCloseCircuit::new (f-iii)",
+            "range",
+            posted_head_key_limbs.len() == MAX_SIG_CLUSTER * BYTES32_LEN
+                && p.member_pk_g_targets.len() == MAX_SIG_CLUSTER
+                && view.all_range_checked(&posted_head_key_limbs, 32),
+            "the posted-head-mode key limbs feed the IMCM keccak and are 32-bit range-checked",
         );
 
         // .selectImcmKeyWords slot — :836-841 (arithmetic) — but the IMCM preimage LAYOUT is

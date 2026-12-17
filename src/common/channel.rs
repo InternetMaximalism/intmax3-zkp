@@ -6,9 +6,14 @@ use thiserror::Error;
 // share ONE channel identifier type with identical keccak digest semantics.
 pub use crate::common::channel_id::ChannelId;
 use crate::{
+    circuits::balance::common::recipient::calculate_recipient_from_user_id,
     common::{
-        balance_state::{BalanceState, BalanceStateHeader, settled_tx_chain_push, tx_leaf_hash},
+        balance_state::{
+            BalanceState, BalanceStateHeader, settled_receive_entry,
+            settled_send_entry_for_transfers, settled_tx_chain_push, tx_leaf_hash,
+        },
         salt::Salt,
+        transfer::{SettledTransfer, Transfer},
     },
     constants::{
         INTER_CHANNEL_TX_DOMAIN_V5, L1_DEPOSIT_IMPORT_DOMAIN_V2, MAX_CHANNEL_MEMBERS,
@@ -1069,6 +1074,107 @@ impl InterChannelTx {
         ))
     }
 
+    /// The one base-layer `Transfer` this inter-channel tx settles, rebuilt from the descriptor's
+    /// own signed fields and the public `amount` (F-AUX-1): recipient = the UID recipient
+    /// `(destination_channel_id, destination_base_transfer_salt)` (a burn: the ADDRESS_TAG
+    /// receiver word), `aux_data` = the tx leaf (a burn: the IMD2 descriptor).
+    ///
+    /// This is construction only. The wallet gate
+    /// (`wallet_core::canonical_inter_channel_base_transfer`) additionally refuses a burn with
+    /// a non-zero salt or a non-canonical ADDRESS_TAG receiver before using it.
+    pub fn canonical_base_transfer(&self, amount: u64) -> Result<Transfer, ChannelError> {
+        let receiver = match self.receiver_deltas.as_slice() {
+            [receiver] => receiver,
+            other => {
+                return Err(ChannelError::InvalidInterChannelTx(format!(
+                    "F-AUX-1: expected exactly one receiver delta, got {}",
+                    other.len()
+                )));
+            }
+        };
+        let tx_leaf = self.tx_leaf_hash()?;
+        let amount =
+            U256::from_u32_slice(&[0, 0, 0, 0, 0, 0, (amount >> 32) as u32, amount as u32])
+                .expect("8 u32 limbs are a valid U256");
+        let is_burn =
+            self.destination_channel_id.channel_id() == crate::constants::BURN_CHANNEL_ID as u32;
+        let (recipient, aux_data) = if is_burn {
+            (
+                receiver.receiver_pk_g,
+                burn_descriptor(
+                    self.source_channel_id,
+                    self.base_nonce,
+                    tx_leaf,
+                    receiver.receiver_pk_g,
+                    self.token_index,
+                    amount,
+                ),
+            )
+        } else {
+            (
+                calculate_recipient_from_user_id(
+                    self.destination_channel_id,
+                    self.destination_base_transfer_salt,
+                ),
+                tx_leaf,
+            )
+        };
+        Ok(Transfer {
+            recipient,
+            token_index: self.token_index,
+            amount,
+            aux_data,
+        })
+    }
+
+    /// The settled-tx-chain entry the SOURCE channel pushes for this tx (inter-channel send or
+    /// burn): the `IMTS` entry of the base send whose transfer tree holds exactly
+    /// [`Self::canonical_base_transfer`] at index 0, at sender nonce `base_nonce` — the value
+    /// `SendTxCircuit` pushes when that tx settles.
+    ///
+    /// SECURITY (Immunefi #105989, #106841): this replaces the bare tx leaf / IMD2 descriptor.
+    /// Every input is one the source co-signers already check at signing time (the E-2-proved
+    /// `amount`, the IMI5-signed token, nonce, salt and deltas), and the entry is kind-separated
+    /// from the destination's receipt of the same transfer
+    /// ([`Self::settled_receive_entry`]).
+    pub fn settled_send_entry(&self, amount: u64) -> Result<Bytes32, ChannelError> {
+        Ok(settled_send_entry_for_transfers(
+            &[self.canonical_base_transfer(amount)?],
+            self.base_nonce,
+        ))
+    }
+
+    /// The base-layer nullifier of this tx's transfer on the DESTINATION channel:
+    /// `SettledTransfer(canonical transfer, from = source channel, index 0, nonce =
+    /// base_nonce).nullifier()`. This is the value `ReceiveTransferCircuit` inserts into the
+    /// destination's nullifier tree and the receive nullifier `LateIncomingCircuit` exposes to
+    /// L1, so a fund import and a late-incoming claim of one transfer name the same id.
+    pub fn base_receive_nullifier(&self, amount: u64) -> Result<Bytes32, ChannelError> {
+        Ok(self.settled_base_transfer(amount)?.nullifier())
+    }
+
+    fn settled_base_transfer(&self, amount: u64) -> Result<SettledTransfer, ChannelError> {
+        Ok(SettledTransfer::new(
+            self.canonical_base_transfer(amount)?,
+            self.source_channel_id,
+            0,
+            self.base_nonce,
+        ))
+    }
+
+    /// The settled-tx-chain entry the DESTINATION channel pushes when it imports this tx: the
+    /// `IMTR` entry over [`Self::base_receive_nullifier`], the base token and the amount — the
+    /// value `ReceiveTransferCircuit` pushes when the destination's Balance IVC consumes the
+    /// transfer.
+    ///
+    /// SECURITY (Immunefi #105989, #106725, #106841): this replaces the bare tx leaf. The
+    /// destination co-signers can compute it at import time: the source's N-of-N-signed H2
+    /// commits the canonical `TxV2` built from the same transfer and `base_nonce`
+    /// (`verify_canonical_inter_channel_binding`), and the salt and token are IMI5-signed.
+    pub fn settled_receive_entry(&self, amount: u64) -> Result<Bytes32, ChannelError> {
+        Ok(settled_receive_entry(&self.settled_base_transfer(amount)?))
+    }
+
     /// The token-FREE replay/consumed-ledger identity of this tx (TM-16 obligation 1,
     /// MATERIAL): `keccak-fold(ids_without_token, fold(tx_tree_root, tx_leaf))` — byte-identical
     /// to the pre-TM-16 v1 `tx_hash` formula. The A-side spent ledger and the B-side applied
@@ -1096,8 +1202,10 @@ impl InterChannelTx {
 /// `recipient` is the 32-byte ADDRESS_TAG value as it appears in the base Transfer; `amount` is
 /// the full uint256. `source_channel_id` and `base_nonce` are canonical single-u32 limbs, so two
 /// otherwise identical burns from different channels or base-account slots cannot share an
-/// authorization identity. Normal inter-channel sends do not use this descriptor and keep
-/// aux_data zero.
+/// authorization identity. Normal inter-channel sends do not use this descriptor: their
+/// `aux_data` is the tx leaf. Neither value is a settled-tx-chain entry by itself any more; the
+/// chain folds the kind-tagged entry of the base send that carries it
+/// ([`InterChannelTx::settled_send_entry`], Immunefi #105989).
 pub fn burn_descriptor(
     source_channel_id: ChannelId,
     base_nonce: u32,

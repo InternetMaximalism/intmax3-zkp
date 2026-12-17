@@ -28,6 +28,8 @@
 // `cosign-partial` re-runs the full transition gate before this host signs. Pooling here only
 // decides WHEN to attempt the merge and WHOM to ask for missing pieces.
 
+const { postedHeadAwaitingFinalization } = require('./posted-head-close');
+
 const DEFAULT_WARN_MS = 60 * 1000;
 const DEFAULT_HALT_MS = 5 * 60 * 1000;
 const DEFAULT_CLOSE_MS = 24 * 60 * 60 * 1000;
@@ -332,7 +334,16 @@ function createCluster(opts) {
         const result = await onAutoClose(ch, h);
         setHalt(ch, { ...h, closedAt: clock.now(), close: result === undefined ? true : result });
       } catch (e) {
-        log.error(`[cluster] channel ${ch}: auto-close failed (will retry): ${e.message || e}`);
+        // Immunefi #104962: the channel's newest signed post carries a head whose block is not
+        // finalized yet, so nothing is closable right now. That is a wait, not a failure: the
+        // next tick retries, and the close goes through once the rollup finalizes the block (or
+        // removes it at the finalize deadline).
+        const waiting = postedHeadAwaitingFinalization(e);
+        if (waiting) {
+          log.error(`[cluster] channel ${ch}: auto-close waits for rollup block ${waiting.postedBlock} to finalize (latest finalized ${waiting.latestFinalizedBlock}); retrying`);
+        } else {
+          log.error(`[cluster] channel ${ch}: auto-close failed (will retry): ${e.message || e}`);
+        }
       }
     }
   }

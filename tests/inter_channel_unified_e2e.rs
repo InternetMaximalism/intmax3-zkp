@@ -416,9 +416,23 @@ fn unified_inter_channel_transfer_e2e() {
                 a_genesis.balance_state.enc_balances[1][0].clone(),
                 a_genesis.balance_state.enc_balances[2][0].clone(),
             ]),
+            // The IMTS entry of the CANONICAL base send of the descriptor below (UID recipient
+            // of the destination channel 7, zero salt, base nonce 0) — Immunefi #105989 /
+            // #106841: never the bare tx leaf.
             settled_tx_chain: settled_tx_chain_push(
                 a_genesis.balance_state.settled_tx_chain,
-                tx_leaf,
+                intmax3_zkp::common::balance_state::settled_send_entry_for_transfers(
+                    &[intmax3_zkp::common::transfer::Transfer {
+                        recipient: intmax3_zkp::circuits::balance::common::recipient::calculate_recipient_from_user_id(
+                            ChannelId::new(7).unwrap(),
+                            intmax3_zkp::common::salt::Salt::default(),
+                        ),
+                        token_index: 0,
+                        amount: u256(AMT),
+                        aux_data: tx_leaf,
+                    }],
+                    0,
+                ),
             ),
             state_version: 1,
             ..a_genesis.balance_state.clone()

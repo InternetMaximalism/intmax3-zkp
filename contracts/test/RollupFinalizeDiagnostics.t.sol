@@ -7,6 +7,7 @@ import {IntmaxRollup} from "../src/IntmaxRollup.sol";
 import {BlobKZGVerifierExt} from "../src/BlobKZGVerifier.sol";
 import {TestProofDaVerifier} from "./helpers/ProofDaTestHelper.sol";
 import {MockPinnedMleVerifierV2} from "./helpers/MockPinnedMleVerifierV2.sol";
+import {PostedHeads} from "./helpers/PostedHeads.sol";
 
 /// @title M-8 — `finalize()` must not fail silently.
 ///
@@ -107,9 +108,17 @@ contract RollupFinalizeDiagnosticsTest is Test {
 
         id = r.nextSubmissionId();
         bytes32 pin = r.pendingChainsPin();
+        PostedHeads.Head memory postHead1 = PostedHeads.read(r);
         vm.prank(poster);
-        r.postBlockAndSubmit{value: 1 ether}(
-            batch, keccak256(abi.encodePacked("proof", channelId)), 1024, stateRoot, pin
+        r.postBlockAndSubmitWithHeads{value: 1 ether}(
+            batch,
+            PostedHeads.mock(batch),
+            keccak256(abi.encodePacked("proof", channelId)),
+            1024,
+            stateRoot,
+            pin,
+            postHead1.number,
+            postHead1.chain
         );
     }
 

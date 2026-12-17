@@ -24,7 +24,7 @@ use intmax3_zkp::{
     circuits::witness::block_witness_generator::BlockTxV2Witness,
     close_funding::build_close_funding_proposal,
     common::{
-        balance_state::{settled_tx_chain_push, tx_leaf_hash},
+        balance_state::{settled_send_entry_for_transfers, settled_tx_chain_push, tx_leaf_hash},
         channel::{
             ChannelProofEnvelope, ChannelState, InterChannelTx, MemberSignature,
             MerkleInclusionProof, ProofBackend, ReceiverBalanceDelta, SignedSmallBlock,
@@ -160,8 +160,12 @@ fn next_descriptor(
     signed_state.epoch = previous.epoch + 1;
     signed_state.small_block_number = previous.small_block_number + 1;
     signed_state.balance_state.state_version = previous.balance_state.state_version + 1;
-    signed_state.balance_state.settled_tx_chain =
-        settled_tx_chain_push(previous.balance_state.settled_tx_chain, tx_leaf);
+    // The channel head folds the IMTS entry of the base send (Immunefi #105989), not the bare
+    // tx leaf.
+    signed_state.balance_state.settled_tx_chain = settled_tx_chain_push(
+        previous.balance_state.settled_tx_chain,
+        settled_send_entry_for_transfers(std::slice::from_ref(&transfer), base_nonce),
+    );
     signed_state.h2_tag = tx_tree_root;
     signed_state.prev_digest = previous.digest;
     signed_state.digest = Bytes32::default();

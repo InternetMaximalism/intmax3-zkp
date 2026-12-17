@@ -113,6 +113,160 @@ pub const SIGNED_HEAD_EXIT_MATERIALIZED_EVENT: &str =
 pub const SIGNED_HEAD_BACKING_ATTESTED_EVENT: &str =
     "SignedHeadBackingAttested(uint32,address,bytes32,bytes32,uint64,bytes32)";
 
+/// `ChannelSettlementManager.MIN_CLOSE_RESPONSE_SECS`: the cancel delay is
+/// `min(MIN_CLOSE_RESPONSE_SECS, challengePeriod / 2)` after the era's first close intent.
+pub const MIN_CLOSE_RESPONSE_SECS: u64 = 3_600;
+/// `ChannelSettlementManager.CLOSE_THAW_SECS`: after a cancel no close can be requested for
+/// `min(CLOSE_THAW_SECS, challengePeriod)`; the block producer posts the withheld block in it.
+pub const CLOSE_THAW_SECS: u64 = 21_600;
+
+/// The Manager state the close/cancel timing rules read, at one L1 block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CloseTimingView {
+    /// Timestamp of the L1 block every other field was read at.
+    pub block_timestamp: u64,
+    /// `closeThawUntil()`: zero before the first cancel.
+    pub close_thaw_until: u64,
+    /// `closeChallengeHorizon()`: the era's first intent time plus `2 * challengePeriod` while a
+    /// close intent is pending, zero otherwise.
+    pub close_challenge_horizon: u64,
+    /// The immutable `challengePeriod()`.
+    pub challenge_period: u64,
+    /// `cancelledCloseIntent(pendingClose.closeIntentDigest)`.
+    pub pending_close_cancelled_once: bool,
+}
+
+/// A close or cancel transaction the Manager would revert for a TIMING reason. Client-side
+/// mirror of `ChannelThawing(uint64)`, `CancelTooEarly(uint64)` and `CloseAlreadyCancelledOnce()`
+/// (Immunefi #105667, #104920, #104992), so a client names the exact time to come back at (or
+/// that it never should) instead of signing a transaction that reverts and retrying it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloseTimingRefusal {
+    /// `requestClose*` reverts until `thaw_until`: a cancel thawed the channel so that the block
+    /// the cancelled freeze withheld can post.
+    ChannelThawing { thaw_until: u64, observed_at: u64 },
+    /// `cancelClose` reverts until `not_before`: a close cannot be cancelled before anyone had
+    /// time to answer it with a newer backed state.
+    CancelTooEarly { not_before: u64, observed_at: u64 },
+    /// `cancelClose` of this close-intent digest can never be admitted again: it has had its one
+    /// cancel. It stays replaceable by a strictly newer BACKED state (`submitCloseIntent`).
+    CloseAlreadyCancelledOnce,
+}
+
+impl CloseTimingRefusal {
+    /// The Solidity error name.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::ChannelThawing { .. } => "ChannelThawing",
+            Self::CancelTooEarly { .. } => "CancelTooEarly",
+            Self::CloseAlreadyCancelledOnce => "CloseAlreadyCancelledOnce",
+        }
+    }
+
+    /// The first L1 timestamp at which the same transaction is admitted; `None` when waiting
+    /// cannot help and the transaction must not be retried.
+    pub fn retry_at(&self) -> Option<u64> {
+        match *self {
+            Self::ChannelThawing { thaw_until, .. } => Some(thaw_until),
+            Self::CancelTooEarly { not_before, .. } => Some(not_before),
+            Self::CloseAlreadyCancelledOnce => None,
+        }
+    }
+
+    /// One-line machine-readable form: `{"code", "retryAt", "observedAt", "waitSecs"}` with
+    /// `retryAt` / `waitSecs` null when the refusal is permanent.
+    pub fn to_json(&self) -> Value {
+        let observed_at = match *self {
+            Self::ChannelThawing { observed_at, .. } | Self::CancelTooEarly { observed_at, .. } => {
+                Some(observed_at)
+            }
+            Self::CloseAlreadyCancelledOnce => None,
+        };
+        serde_json::json!({
+            "code": self.code(),
+            "retryAt": self.retry_at(),
+            "observedAt": observed_at,
+            "waitSecs": self.retry_at().zip(observed_at).map(|(at, now)| at.saturating_sub(now)),
+        })
+    }
+}
+
+impl std::fmt::Display for CloseTimingRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            Self::ChannelThawing {
+                thaw_until,
+                observed_at,
+            } => write!(
+                f,
+                "ChannelThawing({thaw_until}): a cancel thawed this channel so the block the \
+                 cancelled freeze withheld can post; no close can be requested before L1 time \
+                 {thaw_until} ({} s after the observed L1 time {observed_at}). Request the close \
+                 at or after that time; do not retry before it",
+                thaw_until.saturating_sub(observed_at)
+            ),
+            Self::CancelTooEarly {
+                not_before,
+                observed_at,
+            } => write!(
+                f,
+                "CancelTooEarly({not_before}): the pending close cannot be cancelled before L1 \
+                 time {not_before} ({} s after the observed L1 time {observed_at}). Until then a \
+                 newer BACKED state replaces it directly (submitCloseIntent); cancel at or after \
+                 that time only if the newer head is still not backable",
+                not_before.saturating_sub(observed_at)
+            ),
+            Self::CloseAlreadyCancelledOnce => write!(
+                f,
+                "CloseAlreadyCancelledOnce(): the pending close has already been cancelled once \
+                 and can never be cancelled again. It can only be replaced by a strictly newer \
+                 backed state (submitCloseIntent) before its challenge deadline; do not retry the \
+                 cancel"
+            ),
+        }
+    }
+}
+
+impl CloseTimingView {
+    /// Mirror of `_requestClose`: `block.timestamp < closeThawUntil` reverts `ChannelThawing`.
+    /// The transaction is mined after the observed block, so "admitted at the observed time"
+    /// implies "admitted when mined".
+    pub fn close_request_refusal(&self) -> Option<CloseTimingRefusal> {
+        (self.block_timestamp < self.close_thaw_until).then_some(
+            CloseTimingRefusal::ChannelThawing {
+                thaw_until: self.close_thaw_until,
+                observed_at: self.block_timestamp,
+            },
+        )
+    }
+
+    /// Mirror of the Manager's `notBefore`: the era's first intent time
+    /// (`closeChallengeHorizon - 2 * challengePeriod`) plus
+    /// `min(MIN_CLOSE_RESPONSE_SECS, challengePeriod / 2)`. `None` while no close intent is
+    /// pending (the horizon is zero), when there is nothing to cancel.
+    pub fn cancel_not_before(&self) -> Option<u64> {
+        if self.close_challenge_horizon == 0 {
+            return None;
+        }
+        self.close_challenge_horizon
+            .checked_sub(self.challenge_period.checked_mul(2)?)?
+            .checked_add((self.challenge_period / 2).min(MIN_CLOSE_RESPONSE_SECS))
+    }
+
+    /// Mirror of the timing checks of `cancelClose`. The permanent refusal is reported first: a
+    /// close that has had its one cancel is not worth waiting for.
+    pub fn cancel_close_refusal(&self) -> Option<CloseTimingRefusal> {
+        if self.pending_close_cancelled_once {
+            return Some(CloseTimingRefusal::CloseAlreadyCancelledOnce);
+        }
+        let not_before = self.cancel_not_before()?;
+        (self.block_timestamp < not_before).then_some(CloseTimingRefusal::CancelTooEarly {
+            not_before,
+            observed_at: self.block_timestamp,
+        })
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum PublicClosePublisherError {
     #[error("invalid public-close configuration: {0}")]
@@ -704,6 +858,10 @@ pub struct ObservedDeployment {
     pub materialized_channel_exit: String,
     pub rollup_latest_finalized_block_number: u64,
     pub backing_root_finalized: bool,
+    /// `IntmaxRollup.isFinalizedPostedHead(snapshotMediumBlockNumber, finalChannelStateDigest)`
+    /// for a posted-head close (Immunefi #104962); `false`, and not read, for a signature-mode
+    /// close (posted-head block number 0).
+    pub posted_head_finalized: bool,
     /// The signed fund root and the backing proof root may differ; the Manager requires both.
     pub channel_fund_root_finalized: bool,
     pub close_mle: ObservedMleVerifier,
@@ -771,9 +929,28 @@ pub struct ManagerObservation {
     pub close_request_generation: u64,
     pub close_requested_at: u64,
     pub close_challenge_horizon: u64,
+    /// `closeThawUntil()` (Immunefi #105667): no close can be requested before it.
+    pub close_thaw_until: u64,
+    /// `cancelledCloseIntent(pending.closeIntentDigest)` (Immunefi #104992): the pending close
+    /// has had its one cancel. False when no close is pending.
+    pub pending_close_cancelled_once: bool,
     pub block_timestamp: u64,
     pub pending: Option<ObservedPendingClose>,
     pub finalized: Option<ObservedFinalizedClose>,
+}
+
+impl ManagerObservation {
+    /// The close/cancel timing rules as of this observation. `challenge_period` is the Manager's
+    /// immutable (`ObservedDeployment::challenge_period`).
+    pub fn close_timing(&self, challenge_period: u64) -> CloseTimingView {
+        CloseTimingView {
+            block_timestamp: self.block_timestamp,
+            close_thaw_until: self.close_thaw_until,
+            close_challenge_horizon: self.close_challenge_horizon,
+            challenge_period,
+            pending_close_cancelled_once: self.pending_close_cancelled_once,
+        }
+    }
 }
 
 /// Narrow L1 interface used by the deterministic state machine. The production implementation is
@@ -1864,8 +2041,13 @@ fn compare_close_public_inputs(
     {
         return Err(fail("proof-bound field vector"));
     }
+    // Immunefi #104962: `snapshot_medium_block_number` is the close proof's head-authentication
+    // mode (limbs 65..66), bound to the proof just above. Zero is signature mode. Nonzero is
+    // posted-head mode: the proof shows NO member signature and is admitted only while L1 holds
+    // a finalized record of exactly this head for exactly that block, which
+    // `validate_deployment_observation` requires (`posted_head_finalized`) before any intent is
+    // signed. It is no longer refused here.
     if descriptor.close_nonce != descriptor.close_freeze_nonce
-        || descriptor.snapshot_medium_block_number != 0
         || burn_tx_hash != format!("0x{}", "00".repeat(32))
     {
         return Err(PublicClosePublisherError::Bundle(
@@ -2782,6 +2964,20 @@ fn validate_deployment_observation(
             observed.backing_root_finalized,
             observed.channel_fund_root_finalized,
             prepared.backing_public_inputs.anchor_block_number.as_u64(),
+            observed.rollup_latest_finalized_block_number
+        )));
+    }
+    // SECURITY (Immunefi #104962): a posted-head close proof carries no member signature. The
+    // only thing that makes its head an authorized one is L1's finalized record of the digest
+    // the posted block's N-of-N signatures covered. Refuse to act on such a bundle unless that
+    // record was observed at this checkpoint; the Manager enforces the same rule at admission
+    // (`_checkCanonicalCloseMetadata`), so this only keeps the publisher from signing an intent
+    // that must revert, or from treating an unrecorded head as closable.
+    if prepared.expected.snapshot_medium_block_number != 0 && !observed.posted_head_finalized {
+        return Err(PublicClosePublisherError::Evidence(format!(
+            "posted-head close: rollup has no finalized record of head {} for posted block {} (latestFinalized={})",
+            prepared.expected.final_channel_state_digest,
+            prepared.expected.snapshot_medium_block_number,
             observed.rollup_latest_finalized_block_number
         )));
     }
@@ -4498,16 +4694,16 @@ fn validate_manager_for_submit(
                     .into(),
             ));
         }
-        let response = deployment.challenge_period.min(3_600);
-        let absolute_end = manager
-            .close_challenge_horizon
-            .checked_add(response)
-            .ok_or_else(|| {
-                PublicClosePublisherError::Evidence("close response horizon overflow".into())
-            })?;
-        if manager.block_timestamp > absolute_end {
+        // Mirror of `ChannelSettlementManager.submitCloseIntent` (Immunefi #104922): the pending
+        // close's own `challengeDeadline` is the ONLY admission bound for a strictly newer
+        // replacement. The former fixed `closeChallengeHorizon + min(challengePeriod, 3600)` end
+        // is gone on-chain (it left a rung landing there a zero-second response window), so a
+        // check against it here would refuse a replacement the Manager admits. Every admitted
+        // replacement gets `challengeDeadline >= now + min(challengePeriod, 3600)`.
+        if manager.block_timestamp > pending.challenge_deadline {
             return Err(PublicClosePublisherError::Conflict(format!(
-                "newer public artifact arrived after the bounded replacement tail {absolute_end}"
+                "newer public artifact arrived after the pending close's challenge deadline {}",
+                pending.challenge_deadline
             )));
         }
         return Ok(None);
@@ -7633,6 +7829,32 @@ impl ClosePublisherBackend for CastCloseBackend {
                 )?[0],
                 "rollup.isFinalizedStateRoot",
             )?,
+            // Immunefi #104962: read only for a posted-head close (nonzero block number).
+            posted_head_finalized: if prepared.expected.snapshot_medium_block_number == 0 {
+                false
+            } else {
+                let block_kind = AbiKind::Uint(64);
+                let digest_kind = AbiKind::FixedBytes(32);
+                let posted_block =
+                    Value::String(prepared.expected.snapshot_medium_block_number.to_string());
+                let digest = Value::String(prepared.expected.final_channel_state_digest.clone());
+                let calldata = encode_function(
+                    "isFinalizedPostedHead",
+                    &[
+                        (&block_kind, &posted_block, "postedBlockNumber"),
+                        (&digest_kind, &digest, "digest"),
+                    ],
+                )
+                .map_err(PublicClosePublisherError::Evidence)?;
+                word_bool(
+                    &decode_words(
+                        &self.call_raw(&manifest.rollup, &calldata, block_number)?,
+                        1,
+                        "rollup.isFinalizedPostedHead",
+                    )?[0],
+                    "rollup.isFinalizedPostedHead",
+                )?
+            },
             channel_fund_root_finalized: word_bool(
                 &decode_words(
                     &self.one_bytes32(
@@ -7707,9 +7929,31 @@ impl ClosePublisherBackend for CastCloseBackend {
             8,
             "manager.closeChallengeHorizon",
         )?;
+        let close_thaw_until = word_uint(
+            &self.one_word(manager, "closeThawUntil()", block_number)?,
+            8,
+            "manager.closeThawUntil",
+        )?;
         let raw_pending = self.noarg(manager, "getPendingClose()", block_number)?;
         let words = decode_words(&raw_pending, 37, "getPendingClose")?;
         let active = word_bool(&words[0], "pendingClose.active")?;
+        let pending_close_cancelled_once = if active {
+            // Word 6 of `getPendingClose()` is `closeIntentDigest` (decoded again below).
+            let raw = self.one_bytes32(
+                manager,
+                "cancelledCloseIntent",
+                &word_bytes32(&words[6]),
+                block_number,
+            )?;
+            let word: [u8; 32] = raw.try_into().map_err(|_| {
+                PublicClosePublisherError::Evidence(
+                    "cancelledCloseIntent(bytes32) did not return one ABI word".into(),
+                )
+            })?;
+            word_bool(&word, "manager.cancelledCloseIntent")?
+        } else {
+            false
+        };
         let pending = if active {
             let mut cursor = 1usize;
             let next_u64 = |cursor: &mut usize, what: &str| -> Result<u64> {
@@ -7871,6 +8115,8 @@ impl ClosePublisherBackend for CastCloseBackend {
             close_request_generation,
             close_requested_at,
             close_challenge_horizon,
+            close_thaw_until,
+            pending_close_cancelled_once,
             block_timestamp: block.timestamp,
             pending,
             finalized,
@@ -8174,6 +8420,20 @@ fn check_readiness_with_backend<B: ClosePublisherBackend>(
         return Err(PublicClosePublisherError::Conflict(
             "exact signed-head close proof does not target the next live freeze nonce".into(),
         ));
+    }
+    // Immunefi #105667: after a cancel the Manager refuses every close request until
+    // `closeThawUntil` (`ChannelThawing`), so that the block the cancelled freeze withheld can
+    // post. A participant that asks for readiness inside the thaw must not sign a request: it
+    // would revert, and re-freezing ahead of that block is exactly what the thaw forbids. The
+    // refusal names the L1 time to come back at. The durable block's timestamp trails the head,
+    // so this is conservative: readiness is never reported before the Manager admits the request.
+    if let Some(refusal) = manager
+        .close_timing(observed.challenge_period)
+        .close_request_refusal()
+    {
+        return Err(PublicClosePublisherError::Conflict(format!(
+            "close readiness: {refusal}"
+        )));
     }
     Ok(PublicCloseReadiness {
         schema_version: 1,
@@ -8718,6 +8978,8 @@ mod tests {
             close_request_generation: 1,
             close_requested_at: 100,
             close_challenge_horizon: 2_000,
+            close_thaw_until: 0,
+            pending_close_cancelled_once: false,
             block_timestamp: timestamp,
             pending: None,
             finalized: None,
@@ -8731,6 +8993,8 @@ mod tests {
             close_request_generation: 1,
             close_requested_at: 100,
             close_challenge_horizon: 2_000,
+            close_thaw_until: 0,
+            pending_close_cancelled_once: false,
             block_timestamp: timestamp,
             pending: Some(ObservedPendingClose {
                 active: true,
@@ -8766,6 +9030,8 @@ mod tests {
             close_request_generation: 1,
             close_requested_at: 0,
             close_challenge_horizon: 0,
+            close_thaw_until: 0,
+            pending_close_cancelled_once: false,
             block_timestamp: timestamp,
             pending: None,
             finalized: Some(ObservedFinalizedClose {
@@ -8843,6 +9109,7 @@ mod tests {
                 .anchor_block_number
                 .as_u64(),
             backing_root_finalized: true,
+            posted_head_finalized: false,
             channel_fund_root_finalized: true,
             close_mle: observed_mle(mle_pins[0]),
             withdrawal_claim_mle: observed_mle(mle_pins[1]),
@@ -9531,6 +9798,171 @@ mod tests {
         }
     }
 
+    /// Immunefi #105667: the Manager refuses every close request until `closeThawUntil` after a
+    /// cancel. Readiness is what a participant checks before signing `requestCloseAsParticipant`,
+    /// so it must refuse inside the thaw, name the exact L1 time, and pass from that time on.
+    #[test]
+    fn readiness_is_refused_inside_the_close_thaw_with_the_exact_time() {
+        let fixture = fixture("readiness-thaw");
+        let config = readiness_config(&fixture);
+        let mut backend = active_readiness_backend(&fixture);
+        let now = backend
+            .managers
+            .get(&backend.head)
+            .expect("manager")
+            .block_timestamp;
+        let thaw_until = now + 21_600;
+        backend
+            .managers
+            .get_mut(&backend.head)
+            .expect("manager")
+            .close_thaw_until = thaw_until;
+        let error = check_readiness_with_backend(&config, &mut backend)
+            .expect_err("no close request is admitted inside the thaw");
+        assert!(
+            matches!(&error, PublicClosePublisherError::Conflict(message)
+                if message.contains(&format!("ChannelThawing({thaw_until})"))
+                    && message.contains("21600 s after")),
+            "{error}"
+        );
+        assert_eq!(backend.sign_count, 0);
+        assert!(backend.publish_attempts.is_empty());
+
+        // `_requestClose` admits `block.timestamp == closeThawUntil`.
+        backend
+            .managers
+            .get_mut(&backend.head)
+            .expect("manager")
+            .close_thaw_until = now;
+        assert!(
+            check_readiness_with_backend(&config, &mut backend)
+                .expect("ready once the thaw is over")
+                .ready
+        );
+    }
+
+    /// Mirror of `ChannelSettlementManager._requestClose` / `cancelClose` (Immunefi #105667,
+    /// #104920, #104992): thaw after a cancel, cancel delay anchored at the era's FIRST intent,
+    /// one cancel per close.
+    #[test]
+    fn close_timing_mirrors_the_manager_thaw_cancel_delay_and_single_cancel() {
+        let period = 86_400u64;
+        let first_intent_at = 1_000_000u64;
+        let view = |block_timestamp: u64| CloseTimingView {
+            block_timestamp,
+            close_thaw_until: 0,
+            close_challenge_horizon: first_intent_at + 2 * period,
+            challenge_period: period,
+            pending_close_cancelled_once: false,
+        };
+
+        // T2: `notBefore = firstIntent + min(MIN_CLOSE_RESPONSE_SECS, challengePeriod / 2)`.
+        let not_before = first_intent_at + MIN_CLOSE_RESPONSE_SECS;
+        assert_eq!(view(first_intent_at).cancel_not_before(), Some(not_before));
+        let early = view(first_intent_at + 10)
+            .cancel_close_refusal()
+            .expect("a cancel in the first hour is refused");
+        assert_eq!(
+            early,
+            CloseTimingRefusal::CancelTooEarly {
+                not_before,
+                observed_at: first_intent_at + 10
+            }
+        );
+        assert_eq!(early.retry_at(), Some(not_before));
+        assert_eq!(
+            early.to_json(),
+            serde_json::json!({
+                "code": "CancelTooEarly",
+                "retryAt": not_before,
+                "observedAt": first_intent_at + 10,
+                "waitSecs": MIN_CLOSE_RESPONSE_SECS - 10,
+            })
+        );
+        assert!(
+            early
+                .to_string()
+                .contains(&format!("CancelTooEarly({not_before})"))
+        );
+        assert_eq!(
+            view(not_before - 1).cancel_close_refusal(),
+            Some(CloseTimingRefusal::CancelTooEarly {
+                not_before,
+                observed_at: not_before - 1
+            })
+        );
+        assert_eq!(view(not_before).cancel_close_refusal(), None);
+
+        // The devnet's 1 s challenge period gives delay 0: a cancel is admitted at once.
+        let devnet = CloseTimingView {
+            block_timestamp: first_intent_at,
+            close_thaw_until: 0,
+            close_challenge_horizon: first_intent_at + 2,
+            challenge_period: 1,
+            pending_close_cancelled_once: false,
+        };
+        assert_eq!(devnet.cancel_not_before(), Some(first_intent_at));
+        assert_eq!(devnet.cancel_close_refusal(), None);
+        // A short non-devnet-like period halves: delay = challengePeriod / 2.
+        let short = CloseTimingView {
+            challenge_period: 600,
+            close_challenge_horizon: first_intent_at + 1_200,
+            ..devnet
+        };
+        assert_eq!(short.cancel_not_before(), Some(first_intent_at + 300));
+
+        // No intent pending: nothing to cancel, so no timing refusal to report.
+        let no_intent = CloseTimingView {
+            close_challenge_horizon: 0,
+            ..view(first_intent_at)
+        };
+        assert_eq!(no_intent.cancel_not_before(), None);
+        assert_eq!(no_intent.cancel_close_refusal(), None);
+
+        // T3: permanent, reported before the (curable) delay, and never retried.
+        let cancelled = CloseTimingView {
+            pending_close_cancelled_once: true,
+            ..view(first_intent_at + 10)
+        };
+        let never = cancelled.cancel_close_refusal().expect("second cancel");
+        assert_eq!(never, CloseTimingRefusal::CloseAlreadyCancelledOnce);
+        assert_eq!(never.retry_at(), None);
+        assert_eq!(
+            never.to_json(),
+            serde_json::json!({
+                "code": "CloseAlreadyCancelledOnce",
+                "retryAt": null,
+                "observedAt": null,
+                "waitSecs": null,
+            })
+        );
+
+        // T1: the request is refused strictly before `closeThawUntil`, admitted at it.
+        let thaw_until = 2_000_000u64;
+        let thawing = |block_timestamp: u64| CloseTimingView {
+            block_timestamp,
+            close_thaw_until: thaw_until,
+            close_challenge_horizon: 0,
+            challenge_period: period,
+            pending_close_cancelled_once: false,
+        };
+        assert_eq!(
+            thawing(thaw_until - CLOSE_THAW_SECS).close_request_refusal(),
+            Some(CloseTimingRefusal::ChannelThawing {
+                thaw_until,
+                observed_at: thaw_until - CLOSE_THAW_SECS
+            })
+        );
+        assert_eq!(
+            thawing(thaw_until - 1)
+                .close_request_refusal()
+                .and_then(|refusal| refusal.retry_at()),
+            Some(thaw_until)
+        );
+        assert_eq!(thawing(thaw_until).close_request_refusal(), None);
+        assert_eq!(view(first_intent_at).close_request_refusal(), None);
+    }
+
     #[test]
     fn readiness_keeps_the_independent_head_and_manifest_pins() {
         let fixture = fixture("readiness-authority");
@@ -9579,6 +10011,42 @@ mod tests {
                 .to_string()
                 .contains("zero closeRequestGeneration")
         );
+    }
+
+    /// Immunefi #104922: the Manager admits a strictly newer replacement for as long as the
+    /// pending close is inside its own `challengeDeadline`. The former fixed
+    /// `closeChallengeHorizon + min(challengePeriod, 3600)` end no longer exists on-chain, so the
+    /// publisher must neither refuse a replacement past it nor allow one past the deadline.
+    #[test]
+    fn replacement_admission_follows_only_the_pending_challenge_deadline() {
+        let fixture = fixture("replacement-pending-deadline");
+        let deployment = observed_deployment(&fixture);
+        let newer = &fixture.prepared.expected;
+        let mut older = newer.clone();
+        older.final_state_version -= 1;
+        older.close_intent_digest = repeated(0xd7);
+        older.final_channel_state_digest = repeated(0xd8);
+
+        // `pending` reports `closeChallengeHorizon == 2_000`; the removed rule ended at 5_600.
+        let in_window = pending(&older, 9_000, 9_000);
+        assert_eq!(
+            validate_manager_for_submit(&in_window, &deployment, newer)
+                .expect("a strictly newer close is admitted up to the pending deadline"),
+            None
+        );
+
+        let past_deadline = pending(&older, 9_001, 9_000);
+        let error = validate_manager_for_submit(&past_deadline, &deployment, newer)
+            .expect_err("nothing is admitted after the pending deadline");
+        assert!(
+            matches!(&error, PublicClosePublisherError::Conflict(message)
+                if message.contains("pending close's challenge deadline 9000")),
+            "{error}"
+        );
+
+        // Inside the horizon the rule is unchanged: still bounded by the pending deadline.
+        let early_past_deadline = pending(&older, 1_101, 1_100);
+        assert!(validate_manager_for_submit(&early_past_deadline, &deployment, newer).is_err());
     }
 
     #[test]
@@ -10286,6 +10754,8 @@ mod tests {
                 close_request_generation: 1,
                 close_requested_at: 0,
                 close_challenge_horizon: 0,
+                close_thaw_until: 0,
+                pending_close_cancelled_once: false,
                 block_timestamp: cancelled_block.timestamp,
                 pending: None,
                 finalized: None,
@@ -11662,6 +12132,36 @@ mod tests {
             validate_deployment_observation(&fixture.deployment, &observed, &fixture.prepared)
                 .unwrap_err();
         assert!(error.to_string().contains("cancel-close MLE"));
+    }
+
+    /// Immunefi #104962: a posted-head close (nonzero posted-head block number) is acted on
+    /// only when L1's finalized record of that head was observed; a signature-mode close never
+    /// reads the record.
+    #[test]
+    fn posted_head_close_requires_the_finalized_l1_record() {
+        let mut fixture = fixture("posted-head-record");
+        let observed = observed_deployment(&fixture);
+        assert!(!observed.posted_head_finalized);
+        // Signature mode: the record is irrelevant.
+        assert_eq!(fixture.prepared.expected.snapshot_medium_block_number, 0);
+        validate_deployment_observation(&fixture.deployment, &observed, &fixture.prepared)
+            .expect("signature-mode close does not need a posted-head record");
+
+        // Posted-head mode without the record: refused.
+        fixture.prepared.expected.snapshot_medium_block_number = 7;
+        let error =
+            validate_deployment_observation(&fixture.deployment, &observed, &fixture.prepared)
+                .unwrap_err();
+        assert!(
+            error.to_string().contains("no finalized record of head"),
+            "unexpected error: {error}"
+        );
+
+        // ... and with it: accepted.
+        let mut recorded = observed.clone();
+        recorded.posted_head_finalized = true;
+        validate_deployment_observation(&fixture.deployment, &recorded, &fixture.prepared)
+            .expect("a finalized posted-head record admits the posted-head close");
     }
 
     #[test]

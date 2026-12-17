@@ -527,22 +527,41 @@ fn burn_send_base_chain_matches_channel() {
         intmax3_zkp::ethereum_types::u256::U256::from(amount),
     );
 
-    // The CHANNEL layer pushed the descriptor into settled_tx_chain.
+    // The CHANNEL layer pushed the IMTS entry of the burn's base send into settled_tx_chain
+    // (Immunefi #105989); the IMD2 descriptor is that send's `aux_data`.
     let genesis_chain = a.snapshot.state.balance_state.settled_tx_chain;
-    let expected_channel_chain = settled_tx_chain_push(genesis_chain, aux);
+    let burn_transfer = intmax3_zkp::wallet_core::canonical_inter_channel_base_transfer(
+        &desc.inter_channel_tx,
+        amount,
+    )
+    .expect("canonical burn transfer");
+    assert_eq!(burn_transfer.aux_data, aux);
+    let send_entry = intmax3_zkp::common::balance_state::settled_send_entry_for_transfers(
+        std::slice::from_ref(&burn_transfer),
+        desc.inter_channel_tx.base_nonce,
+    );
+    let expected_channel_chain = settled_tx_chain_push(genesis_chain, send_entry);
     assert_eq!(
         next.balance_state.settled_tx_chain, expected_channel_chain,
-        "channel settled_tx_chain must be push(genesis, IMD2 descriptor)"
+        "channel settled_tx_chain must be push(genesis, IMTS entry of the burn send)"
     );
 
-    // The BASE layer pushes settled_tx_chain by transfer.aux_data (send_tx_circuit.rs:290-297).
-    let base_chain = settled_tx_chain_push(genesis_chain, aux);
+    // The BASE layer pushes the same entry: `SendTxCircuit` folds
+    // `settled_send_entry(tx, transfer 0)` for the settled tx.
+    let burn_tx = intmax3_zkp::common::tx::Tx {
+        transfer_tree_root: desc.tx_v2.transfer_tree_root,
+        nonce: desc.tx_v2.nonce,
+    };
+    let base_chain = settled_tx_chain_push(
+        genesis_chain,
+        intmax3_zkp::common::balance_state::settled_send_entry(&burn_tx, &burn_transfer),
+    );
 
-    // GAP1 RESOLVED: both chains agree — the base push(genesis, tx_leaf) == channel push(genesis,
-    // tx_leaf).
+    // GAP1 RESOLVED: both chains agree — the base push(genesis, IMTS entry) == channel
+    // push(genesis, IMTS entry).
     assert_eq!(
         base_chain, next.balance_state.settled_tx_chain,
-        "GAP1: base settled_tx_chain must match channel settled_tx_chain (same IMD2 descriptor)"
+        "GAP1: base settled_tx_chain must match channel settled_tx_chain (same IMTS entry)"
     );
 
     // Sanity: a zero aux_data (the pre-fix bug) would NOT match.

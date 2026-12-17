@@ -15,6 +15,7 @@ import {
     ReentrantHookERC20,
     SenderFeeERC20
 } from "./tokens/TestTokens.sol";
+import {PostedHeads} from "./helpers/PostedHeads.sol";
 
 /// @title Multi-token L1 escrow adversarial suite (multitoken Phase 3, detail2 §N-7).
 /// @notice Covers the TM-1/TM-4/TM-10 obligations on `IntmaxRollup`: set-once token registry,
@@ -114,8 +115,15 @@ contract MultiTokenEscrowTest is Test {
             probeBlobs[0] = keccak256("mt_blob_probe");
             vm.blobhashes(probeBlobs);
             vm.deal(address(this), address(this).balance + 1 ether);
-            rollup.postBlockAndSubmit{value: 1 ether}(
-                batch0, keccak256("probe"), 1, finalizedRoot, rollup.pendingChainsPin()
+            rollup.postBlockAndSubmitWithHeads{value: 1 ether}(
+                batch0,
+                PostedHeads.mock(batch0),
+                keccak256("probe"),
+                1,
+                finalizedRoot,
+                rollup.pendingChainsPin(),
+                rollup.blockNumber(),
+                rollup.blockHashChain()
             );
             vpis.finalBlockNumber = rollup.blockNumber();
             vpis.finalBlockChain = rollup.blockHashChain();
@@ -138,8 +146,15 @@ contract MultiTokenEscrowTest is Test {
         blobs[0] = keccak256("mt_blob");
         vm.blobhashes(blobs);
         vm.deal(address(this), 10 ether);
-        rollup.postBlockAndSubmit{value: 1 ether}(
-            batch0, keccak256("proof"), 1, finalizedRoot, rollup.pendingChainsPin()
+        rollup.postBlockAndSubmitWithHeads{value: 1 ether}(
+            batch0,
+            PostedHeads.mock(batch0),
+            keccak256("proof"),
+            1,
+            finalizedRoot,
+            rollup.pendingChainsPin(),
+            rollup.blockNumber(),
+            rollup.blockHashChain()
         );
         assertTrue(rollup.finalize(0, finalizedRoot, vpis, mleProof), "finalize must succeed");
     }

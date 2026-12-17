@@ -39,6 +39,25 @@
 //! 5. DECRYPTION STAGE 2 (over-claim CLOSED for post-close): `amount` is bound in-circuit to the
 //!    plaintext of the receiver-delta ciphertext via `decryption_core` + the IMRC ct-digest
 //!    binding, under the now-H1-bound receiver key. After this, `amount` is NO LONGER a free PI.
+//! 6. THE LATE BINDING DOES NOT DECRYPT (Immunefi #104981). [`PostCloseClaimCircuit::
+//!    new_late_binding`] is the recipient binding `LateIncomingCircuit` composes with a real
+//!    post-close `ReceiveTransfer`. A payment first received after the close was never imported, so
+//!    no co-signer of the receiving channel verified the E-2 proof of its receiver delta: the delta
+//!    is sender-chosen bytes. Item 5 over such a delta made "a proof exists for the public base
+//!    amount" a predicate on the receiver's secret key, which L1 published claim by claim (`c1 =
+//!    2·x^m`, `c2[0] = Δ/2 ± 1` reads one key coefficient per 1-unit transfer). The late variant
+//!    therefore replaces items 2's inclusion and 5 by:
+//!      * the tx-leaf recompute with the receiver-delta DIGEST as a plain witness (the leaf is
+//!        exposed and `LateIncomingCircuit` connects it to the base transfer's `aux_data`), and
+//!      * the KEY BINDING alone (`decryption_gadget::key_binding_core`): the claimant knows the
+//!        secret behind the key the opened slot leaf commits and the receiver wing names.
+//!    Its `amount` PI is then a declared value with no constraint in this circuit;
+//!    `LateIncomingCircuit` connects it to the amount of the finalized base transfer, which is
+//!    public. No constraint and no witness of the late binding depends on the delta's content, so
+//!    whether a late payment can be claimed is a function of public data and of the claimant
+//!    holding the slot key — never of what the sender put in the delta. The residual claim
+//!    (`new`) keeps item 5: its delta was imported by the receiving channel's co-signers, who
+//!    verify E-2 before they sign the import, and its amount has no other public anchor.
 
 use plonky2::{
     field::{extension::Extendable, types::Field},
@@ -60,8 +79,9 @@ use thiserror::Error;
 use crate::{
     circuits::channel::{
         decryption_gadget::{
-            DecryptionCoreInputs, DecryptionCoreTargets, build_decryption_core_witness,
-            decryption_core, fill_decryption_core, regev_ct_digest_gadget,
+            DecryptionCoreInputs, DecryptionCoreTargets, KeyBindingTargets,
+            build_decryption_core_witness, build_key_binding_witness, decryption_core,
+            fill_decryption_core, fill_key_binding, key_binding_core, regev_ct_digest_gadget,
             regev_pk_poseidon_digest_gadget,
         },
         h1_gadget::{balance_slot_leaf_hash_circuit, recompute_h1},
@@ -207,7 +227,8 @@ pub struct PostCloseClaimFullWitness {
     /// `source_tx.sender_delta_ct.digest()` — tx_leaf sender wing digest.
     pub sender_delta_digest: Bytes32,
     /// `source_tx.receiver_deltas[0].amount.digest()` — tx_leaf receiver wing digest (== claimed
-    /// ct digest, bound to the witnessed (c1, c2) below).
+    /// ct digest, bound to the witnessed (c1, c2) below). The late binding uses this digest only
+    /// (Immunefi #104981).
     pub receiver_delta_digest: Bytes32,
     /// `source_tx.signed_small_block.message.tx_tree_root` (= H2) — inter_channel_tx_hash input.
     pub tx_tree_root: Bytes32,
@@ -253,9 +274,20 @@ pub struct PostCloseClaimFullWitness {
     // --- Decryption Stage 2: receiver Regev pk (a, b) + the delta ct (c1, c2) + secret s. ---
     pub regev_a: Vec<u32>,
     pub regev_b: Vec<u32>,
+    /// The receiver delta. The residual claim decrypts it; the LATE binding never reads these two
+    /// fields (Immunefi #104981: an unverified delta must not meet the secret key), so a late
+    /// witness may leave them empty.
     pub delta_c1: Vec<u32>,
     pub delta_c2: Vec<u32>,
     pub regev_s: Vec<i8>,
+}
+
+/// How the claimant is tied to the key of the opened slot leaf.
+enum ClaimantBindingTargets {
+    /// Residual claim: key binding + decryption of the co-signer-imported delta (item 5).
+    Decryption(DecryptionCoreTargets),
+    /// Late binding: key binding alone; no ciphertext enters the circuit (item 6).
+    KeyOnly(KeyBindingTargets),
 }
 
 pub struct PostCloseClaimCircuit<F, C, const D: usize>
@@ -294,12 +326,12 @@ where
     slot_pending_adds: [Target; MAX_CHANNEL_TOKENS],
     /// Height-`BALANCE_SLOT_TREE_HEIGHT` inclusion proof of the receiver's slot leaf.
     slot_inclusion: IncrementalMerkleProofTarget<PoseidonHashOutTarget>,
-    // Decryption Stage 2 handles.
+    // Decryption Stage 2 handles. `delta_c1` / `delta_c2` are empty in the late binding.
     regev_a: Vec<Target>,
     regev_b: Vec<Target>,
     delta_c1: Vec<Target>,
     delta_c2: Vec<Target>,
-    dec_core: DecryptionCoreTargets,
+    claimant: ClaimantBindingTargets,
     /// TEST-ONLY handles on the constructor's internal wires; see
     /// [`PostCloseClaimFaithfulnessProbe`].
     #[cfg(test)]
@@ -350,8 +382,13 @@ where
         Self::build(false)
     }
 
-    /// Recipient/delta binding only, for composition with a real late ReceiveTransfer proof.
+    /// Recipient binding only, for composition with a real late ReceiveTransfer proof.
     /// Version 3 plus tx_leaf (66 PIs) cannot be submitted to the residual-claim verifier.
+    ///
+    /// SECURITY (Immunefi #104981): this variant proves the key binding and the tx-leaf receiver
+    /// wing, and NOTHING about the receiver delta beyond its digest — see module docs, item 6.
+    /// Its `amount` PI is unconstrained here; the only circuit that may consume this proof is
+    /// `LateIncomingCircuit`, which connects it to the public amount of the base transfer.
     pub fn new_late_binding() -> Self {
         Self::build(true)
     }
@@ -526,8 +563,17 @@ where
         // ── Decryption Stage 2 (closes post-close over-claim): bind amount to the delta plaintext.
         // (`regev_a` / `regev_b` / `pk_digest` were allocated above, where the tx-leaf receiver
         // wing consumes the digest.)
-        let delta_c1: Vec<Target> = (0..REGEV_N).map(|_| builder.add_virtual_target()).collect();
-        let delta_c2: Vec<Target> = (0..REGEV_N).map(|_| builder.add_virtual_target()).collect();
+        // SECURITY (Immunefi #104981): the late binding allocates NO ciphertext targets — the
+        // delta of a payment first received after the close carries no verified E-2 proof and
+        // must not enter a relation with the secret key.
+        let (delta_c1, delta_c2): (Vec<Target>, Vec<Target>) = if late {
+            (Vec::new(), Vec::new())
+        } else {
+            (
+                (0..REGEV_N).map(|_| builder.add_virtual_target()).collect(),
+                (0..REGEV_N).map(|_| builder.add_virtual_target()).collect(),
+            )
+        };
 
         // (pk binding, MUST-FIX #1) poseidon_digest(a, b) is a FIELD of the receiver's slot leaf,
         // which MUST be included at `receiver_member_index` in the H1-committed slot-tree root —
@@ -558,25 +604,53 @@ where
             slot_tree_root,
         );
 
-        // (ct binding) IMRC_digest(c1, c2) == the signed receiver-delta ct digest; AND the receiver
-        // delta digest is the tx_leaf receiver wing input — so the SAME ciphertext is anchored in
-        // the tx_hash (hence the accumulator) and decrypted.
-        let ct_digest = regev_ct_digest_gadget::<F, C, D>(&mut builder, &delta_c1, &delta_c2);
-        ct_digest.connect(&mut builder, receiver_delta_digest);
+        // (`ct_digest` and the amount limbs are read back by the test-only probe.)
+        #[cfg_attr(not(test), allow(unused_variables))]
+        let (claimant, ct_digest, amount_lo, amount_hi) = if late {
+            // SECURITY (Immunefi #104981): KEY BINDING ONLY. The claimant proves knowledge of the
+            // secret behind the `(a, b)` whose digest is the opened slot leaf's key field and the
+            // receiver wing's key limb — the same authentication the decryption core's relation
+            // (1) gives the residual claim — and the circuit computes nothing from the delta:
+            // `receiver_delta_digest` stays the plain witness the tx-leaf recompute hashes, and
+            // the `amount` PI is left for `LateIncomingCircuit` to connect to the base transfer's
+            // public amount. With a decryption here, a sender-chosen delta would decide whether
+            // this proof exists as a function of the secret key.
+            let key_binding = key_binding_core(&mut builder, &regev_a, &regev_b);
+            let amount_pi = public_inputs.amount.to_vec(); // [hi, lo]
+            (
+                ClaimantBindingTargets::KeyOnly(key_binding),
+                receiver_delta_digest,
+                amount_pi[1],
+                amount_pi[0],
+            )
+        } else {
+            // (ct binding) IMRC_digest(c1, c2) == the signed receiver-delta ct digest; AND the
+            // receiver delta digest is the tx_leaf receiver wing input — so the SAME ciphertext
+            // is anchored in the tx_hash (hence the accumulator) and decrypted.
+            let ct_digest = regev_ct_digest_gadget::<F, C, D>(&mut builder, &delta_c1, &delta_c2);
+            ct_digest.connect(&mut builder, receiver_delta_digest);
 
-        // (decryption + amount binding) bind the claim's U64 amount to the decrypted plaintext.
-        let dec_inputs = DecryptionCoreInputs {
-            a: &regev_a,
-            b: &regev_b,
-            c1: &delta_c1,
-            c2: &delta_c2,
+            // (decryption + amount binding) bind the claim's U64 amount to the decrypted
+            // plaintext.
+            let dec_inputs = DecryptionCoreInputs {
+                a: &regev_a,
+                b: &regev_b,
+                c1: &delta_c1,
+                c2: &delta_c2,
+            };
+            let (dec_core, amount_limbs) = decryption_core(&mut builder, &dec_inputs, true);
+            let (amount_lo, amount_hi) =
+                amount_limbs.expect("expose_amount = true yields amount limbs");
+            let amount_pi = public_inputs.amount.to_vec(); // [hi, lo]
+            builder.connect(amount_pi[0], amount_hi);
+            builder.connect(amount_pi[1], amount_lo);
+            (
+                ClaimantBindingTargets::Decryption(dec_core),
+                ct_digest,
+                amount_lo,
+                amount_hi,
+            )
         };
-        let (dec_core, amount_limbs) = decryption_core(&mut builder, &dec_inputs, true);
-        let (amount_lo, amount_hi) =
-            amount_limbs.expect("expose_amount = true yields amount limbs");
-        let amount_pi = public_inputs.amount.to_vec(); // [hi, lo]
-        builder.connect(amount_pi[0], amount_hi);
-        builder.connect(amount_pi[1], amount_lo);
 
         // ── (4) HAZARD #8: derive shared_native_nullifier in-circuit and bind to the PI. ──
         let nullifier_domain = builder.constant(F::from_canonical_u32(POST_CLOSE_NULLIFIER_DOMAIN));
@@ -643,7 +717,7 @@ where
             regev_b,
             delta_c1,
             delta_c2,
-            dec_core,
+            claimant,
             #[cfg(test)]
             probe,
         }
@@ -746,22 +820,44 @@ where
         };
         set_poly(&mut witness, &self.regev_a, &witness_value.regev_a);
         set_poly(&mut witness, &self.regev_b, &witness_value.regev_b);
-        set_poly(&mut witness, &self.delta_c1, &witness_value.delta_c1);
-        set_poly(&mut witness, &self.delta_c2, &witness_value.delta_c2);
-        let core_w = build_decryption_core_witness(
-            &witness_value.regev_a,
-            &witness_value.regev_b,
-            &witness_value.delta_c1,
-            &witness_value.delta_c2,
-            &witness_value.regev_s,
-        )
-        .map_err(|()| {
-            PostCloseClaimCircuitError::FailedToProve(
-                "decryption-core witness build failed (inconsistent pk/sk/ct or out-of-budget noise)"
-                    .to_string(),
-            )
-        })?;
-        fill_decryption_core::<F, D, _>(&mut witness, &self.dec_core, &core_w);
+        match &self.claimant {
+            ClaimantBindingTargets::Decryption(dec_core) => {
+                set_poly(&mut witness, &self.delta_c1, &witness_value.delta_c1);
+                set_poly(&mut witness, &self.delta_c2, &witness_value.delta_c2);
+                let core_w = build_decryption_core_witness(
+                    &witness_value.regev_a,
+                    &witness_value.regev_b,
+                    &witness_value.delta_c1,
+                    &witness_value.delta_c2,
+                    &witness_value.regev_s,
+                )
+                .map_err(|()| {
+                    PostCloseClaimCircuitError::FailedToProve(
+                        "decryption-core witness build failed (inconsistent pk/sk/ct or out-of-budget noise)"
+                            .to_string(),
+                    )
+                })?;
+                fill_decryption_core::<F, D, _>(&mut witness, dec_core, &core_w);
+            }
+            // SECURITY (Immunefi #104981): the late binding's only secret-key computation is
+            // `b − a·s` over the claimant's OWN public key. `delta_c1` / `delta_c2` are not read:
+            // the witness, and hence whether this proof exists, cannot depend on the delta.
+            ClaimantBindingTargets::KeyOnly(key_binding) => {
+                let key_w = build_key_binding_witness(
+                    &witness_value.regev_a,
+                    &witness_value.regev_b,
+                    &witness_value.regev_s,
+                )
+                .map_err(|()| {
+                    PostCloseClaimCircuitError::FailedToProve(
+                        "key-binding witness build failed (the secret is not the key behind the \
+                         witnessed public key)"
+                            .to_string(),
+                    )
+                })?;
+                fill_key_binding::<F, D, _>(&mut witness, key_binding, &key_w);
+            }
+        }
 
         Ok(witness)
     }
@@ -854,6 +950,12 @@ pub mod test_fixture {
         CIRCUIT.get_or_init(PostCloseClaimCircuit::<F, C, D>::new)
     }
 
+    /// The late-incoming recipient binding (`new_late_binding`, 66 PIs).
+    pub fn late_binding_circuit() -> &'static PostCloseClaimCircuit<F, C, D> {
+        static CIRCUIT: OnceLock<PostCloseClaimCircuit<F, C, D>> = OnceLock::new();
+        CIRCUIT.get_or_init(PostCloseClaimCircuit::<F, C, D>::new_late_binding)
+    }
+
     fn pubkey_hash(seed: u32) -> Bytes32 {
         Bytes32::from_u32_slice(&[
             seed,
@@ -910,6 +1012,64 @@ pub mod test_fixture {
             .map(|i| ((delta * message[i] as u64 + noise(i, 3)) % q) as u32)
             .collect();
         RegevCiphertext { c1, c2 }
+    }
+
+    /// Immunefi #104981: the report's probe "delta" for key coefficient `t`. Not an encryption:
+    /// `c1 = 2·x^m` with `m = (n − t) mod n`, `c2[0] = Δ/2 + off`, every other coefficient 0, so
+    /// `c2 − c1·s` is `Δ/2 + off − 2·sgn·s[t]` at coefficient 0 (`sgn = +1` for `t = 0`, else
+    /// `−1`) and in `{0, ±2}` elsewhere. It decodes to 1 exactly when `sgn·s[t] <= 0`
+    /// (`off = +1`) or `sgn·s[t] == −1` (`off = −1`), and to 0 otherwise.
+    pub fn key_probe_delta(t: usize, off: i64) -> RegevCiphertext {
+        let half_delta = (REGEV_Q >> crate::regev::REGEV_PLAIN_BITS) as i64 / 2;
+        let mut c1 = vec![0u32; REGEV_N];
+        c1[(REGEV_N - t) % REGEV_N] = 2;
+        let mut c2 = vec![0u32; REGEV_N];
+        c2[0] = (half_delta + off) as u32;
+        RegevCiphertext { c1, c2 }
+    }
+
+    /// `base` with its receiver delta replaced by `ct`, the claim amount set to `amount`, and
+    /// every value that commits to the delta recomputed (receiver wing digest, tx hash, per-tx
+    /// nullifier). Returns the witness and the `tx_leaf` the sender signs.
+    pub fn with_receiver_delta(
+        base: &PostCloseClaimFullWitness,
+        ct: &RegevCiphertext,
+        amount: u64,
+    ) -> (PostCloseClaimFullWitness, Bytes32) {
+        let mut w = base.clone();
+        w.delta_c1 = ct.c1.clone();
+        w.delta_c2 = ct.c2.clone();
+        w.receiver_delta_digest = ct.digest();
+        let key_digest = Bytes32::from(
+            crate::regev::RegevPk {
+                a: base.regev_a.clone(),
+                b: base.regev_b.clone(),
+            }
+            .poseidon_digest(),
+        );
+        let tx_leaf = tx_leaf_hash(
+            base.source_pk_g,
+            base.sender_delta_digest,
+            base.public_inputs.receiver_pk_g,
+            key_digest,
+            ct.digest(),
+        );
+        let tx_hash = inter_channel_tx_hash(
+            ChannelId::new(base.source_channel_id as u64).unwrap(),
+            base.public_inputs.receiver_channel_id,
+            base.public_inputs.token_index,
+            base.tx_tree_root,
+            tx_leaf,
+        );
+        w.public_inputs.incoming_tx_hash = tx_hash;
+        w.public_inputs.shared_native_nullifier =
+            PostCloseIncomingClaim::derive_shared_native_nullifier(
+                base.public_inputs.close_intent_digest,
+                tx_hash,
+                base.public_inputs.receiver_pk_g,
+            );
+        w.public_inputs.amount = amount;
+        (w, tx_leaf)
     }
 
     /// `cross_slot_attack = false`: the honest receiver (slot 0) claims its own delta.
@@ -1176,6 +1336,86 @@ mod tests {
         // TM-16: the token PI (limb 56) is the descriptor's base token, proven from the anchor.
         assert_eq!(actual[56], FIXTURE_TOKEN_INDEX as u64);
         assert_eq!(actual[57], 2);
+    }
+
+    /// Immunefi #104981: the late binding is built without a single ciphertext target and
+    /// without the decryption core — structurally, no relation between the receiver delta and
+    /// the secret key exists in it. Builds the circuit only (no proof).
+    #[cfg_attr(debug_assertions, ignore = "run with --release")]
+    #[test]
+    fn late_binding_circuit_has_no_ciphertext_and_no_decryption() {
+        let circuit = late_binding_circuit();
+        assert_eq!(circuit.data.common.num_public_inputs, 66);
+        assert!(circuit.delta_c1.is_empty() && circuit.delta_c2.is_empty());
+        assert!(matches!(
+            circuit.claimant,
+            super::ClaimantBindingTargets::KeyOnly(_)
+        ));
+        println!(
+            "late binding: degree 2^{}",
+            circuit.data.common.degree_bits()
+        );
+    }
+
+    /// Immunefi #104981 (port of the report's `b_real_late_binding_proofs`): a late payment whose
+    /// receiver delta is a key probe, not an encryption. With the decryption in the late binding
+    /// a 1-unit claim proved exactly when the probed coefficient satisfied the probe's predicate,
+    /// so L1 published one predicate on the secret key per transfer. The late binding now proves
+    /// the key binding only: the claim proves for a probe that decodes to 1 AND for one that
+    /// decodes to 0, from a witness that does not contain the delta, and still only for the
+    /// holder of the slot key. HEAVY (builds the late-binding circuit, two proofs).
+    #[cfg_attr(debug_assertions, ignore = "run with --release")]
+    #[test]
+    fn late_binding_proves_for_any_delta_and_only_for_the_key_holder() {
+        use crate::{
+            ethereum_types::u32limb_trait::U32LimbTrait as _,
+            regev::{REGEV_N, RegevSk, decrypt_amount},
+        };
+        let base = build_full_witness();
+        let sk = RegevSk {
+            s: base.regev_s.clone(),
+        };
+        let t_zero = (1..REGEV_N).find(|&t| sk.s[t] == 0).unwrap();
+        let t_minus = (1..REGEV_N).find(|&t| sk.s[t] == -1).unwrap();
+        let circuit = late_binding_circuit();
+
+        // Query A (off = +1) on s[t] = 0 decodes to 1; on s[t] = -1 (sgn·s = +1) it decodes to 0.
+        // Before the fix the first proved and the second had no proof.
+        for (t, decodes_to) in [(t_zero, 1u64), (t_minus, 0u64)] {
+            let ct = key_probe_delta(t, 1);
+            assert_eq!(
+                decrypt_amount(&sk, &ct).unwrap(),
+                decodes_to,
+                "the probe separates the two coefficients under the receiver's key"
+            );
+            let (mut witness, tx_leaf) = with_receiver_delta(&base, &ct, 1);
+            // The late binding reads no ciphertext: the witness carries the digest only.
+            witness.delta_c1.clear();
+            witness.delta_c2.clear();
+            let proof = circuit
+                .prove(&witness)
+                .expect("a late claim must not depend on the delta's content");
+            circuit.data.verify(proof.clone()).unwrap();
+            let pis: Vec<u64> = proof
+                .public_inputs
+                .iter()
+                .map(|f| f.to_canonical_u64())
+                .collect();
+            assert_eq!(pis[57], 3, "statement version 3 (late lane)");
+            assert_eq!((pis[38], pis[39]), (0, 1), "declared amount (hi, lo)");
+            let leaf: Vec<u64> = tx_leaf.to_u32_vec().iter().map(|&x| x as u64).collect();
+            assert_eq!(
+                &pis[58..66],
+                &leaf[..],
+                "tx_leaf PI = the leaf the sender signed"
+            );
+        }
+
+        // The key binding still authenticates the claimant: another secret has no witness.
+        let (mut stranger, _) = with_receiver_delta(&base, &key_probe_delta(t_zero, 1), 1);
+        stranger.regev_s = build_full_witness_with(true).regev_s;
+        assert_ne!(stranger.regev_s, base.regev_s);
+        assert!(circuit.fill_witness(&stranger).is_err());
     }
 
     /// Negative (pass-3 H1, 2026-10-16): the delta is addressed to slot 0's identity
