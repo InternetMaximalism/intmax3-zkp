@@ -91,3 +91,44 @@ Operational lesson recorded: the whole lib suite in one process reaches 37 GB RS
 4. N > 2 MMCS schedule binding in the vendored Merkle library (no production instantiation).
 5. Documentation: the submodule's security addendum (128-bit profile), stale code comments listed
    in detail3 Appendix A, Lean manifests.
+6. Inter-channel credit and the source block (known issue added 2026-12-18 as "dead
+   inter-channel credit"; FIXED the same day by owner decision, follows KI-01..KI-14 of the bounty
+   rules). Before: a destination sig-cluster signed an inter-channel credit when the source's
+   debit was signed, not when the source's block was on L1. If the block was then never posted
+   (the source channel froze and exited on an older head first, or the block producer withheld
+   it), the credited head and every head signed on top of it had no backing proof and the
+   destination had to close on its pre-credit head.
+   Now: the destination's import signatures are released only once the destination's own signer
+   reads on L1 that the source block is posted with that debit head
+   (`IntmaxRollup.postedHeadDigest(n) == head digest`, `n <= blockNumber()`), in addition to the
+   checks introduced earlier that day (source registered on L1 with the presented sig-cluster,
+   source debit kit verified and anchored by the destination, debit funded) and to the N-of-N
+   check of the source head (`admit_credit_source`,
+   `wallet_core::verify_inter_channel_credit_source_posted`, `doc/docs/pre-sign-exit-kit.md`,
+   `doc/design_spec.md` §2.13). This is the one sanctioned exception to "no signature waits for a
+   block post"; the source's debit, in-channel sends, deposit imports and burns stay immediate.
+   The transfer is two commands (`cosign-inter-transfer` on the source, `cosign-inter-credit` on
+   the destination); until the second one succeeds nothing of the destination changes, so a
+   source block that never posts leaves the destination untouched and unblocked. The payee holds
+   the source's N-of-N signed debit; if the destination closes before importing, the
+   late-incoming lane pays it. No circuit, signed digest or proof fixture changed.
+   What remains: "posted" is not "finalized". A block that is posted and later removed because its
+   batch never finalizes takes its `postedHeadDigest` with it; a destination that imported in
+   that window holds a credited head without backing for that one payment and closes on its
+   pre-credit head. Posting a block that cannot be finalized is a block producer fault (the
+   posting bond is forfeited), not something a source sig-cluster can cause on its own. Waiting
+   for finality instead of the post was not chosen (owner decision). The state-format change
+   described before (a separate "pending incoming" commitment in the signed head) would remove
+   this remainder as well and is not planned.
+   Cost: the payee can spend an inter-channel payment after the block producer's post (minutes
+   on a public chain) instead of at once.
+7. Exit-kit anchor, residual trust (added 2026-12-18). A signer accepts a pre-sign exit kit only
+   if its backing root is a finalized Rollup state or a state of a producer journal the signer
+   replays itself and has tied to the Rollup (finalized state, posted block hash chain, recorded
+   deposit / registration chains). The part of that journal above the Rollup's posted head cannot
+   be confirmed by L1 without a wait. A block producer that posts a different order than it
+   journaled, or a journal handed over by a party that hides a second successor signed by a
+   colluding sig-cluster, defeats the anchor for that part. Each signer host must therefore
+   replay the journal of its own balance service or a replica obtained from the block producer.
+   Removing the assumption needs the Balance IVC to verify a validity proof in
+   `UpdatePublicState` (new Balance verifying key, heavier steps).

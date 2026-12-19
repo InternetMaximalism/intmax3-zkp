@@ -47,7 +47,8 @@ use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
 use crate::{
-    ethereum_types::bytes32::Bytes32,
+    common::channel::deployment_digest,
+    ethereum_types::{address::Address, bytes32::Bytes32, u32limb_trait::U32LimbTrait as _},
     l1_finality::{ANVIL_CHAIN_ID, L1FinalitySource, L1FinalizedCheckpoint},
     l1_signer_reservation::{self, SignerReservation},
     proof_da::{
@@ -1122,14 +1123,22 @@ fn validated_compact_mle_v2_fixture(
 /// The block hash chain after `block`, exactly as `IntmaxRollup._postBlock` computes it when the
 /// sub-block is posted through `postBlockAndSubmitWithHeads` and as the validity circuit proves
 /// it (`posted_head::posted_block_hash_chain`): the plain block hash, sealed with the head digest
-/// when the sub-block names a signer.
+/// and the Rollup's deployment digest when the sub-block names a signer.
 ///
 /// SECURITY (Immunefi #104962): the two-way rule is L1's `HeadDigestMismatch`. A signed
 /// sub-block without its digest, or a digest on a sub-block nobody signed, is refused here before
 /// anything is signed, instead of predicting a chain the rollup would never reach.
+///
+/// SECURITY (hunt-2 T1-7): `deployment` is `deployment_digest(envelope chain id, envelope
+/// Rollup)`, i.e. what `IntmaxRollup.deploymentDigest` is for the Rollup this publisher posts to
+/// (the RPC's chain id is checked against the envelope's before anything is sent). The validity
+/// proof sealed with the deployment word inside the head its members signed; if that head was
+/// signed for another deployment the two chains differ and the envelope is refused here, before
+/// a post that could never be finalized.
 fn posted_block_hash(
     previous: &str,
     block: &PostingSubBlock,
+    deployment: Bytes32,
 ) -> std::result::Result<String, String> {
     let head_digest = decode_hex(
         &Value::String(block.head_digest.clone()),
@@ -1148,7 +1157,8 @@ fn posted_block_hash(
     if !has_head_digest {
         return Ok(block_hash);
     }
-    // keccak256("IMPH" || blockHash || headDigest), 68 bytes: IntmaxRollup._sealPostedHead.
+    // keccak256("IMPH" || blockHash || headDigest || deploymentDigest), 100 bytes:
+    // IntmaxRollup._sealPostedHead.
     let mut material = POSTED_HEAD_SEAL_DOMAIN.to_vec();
     material.extend(decode_hex(
         &Value::String(block_hash),
@@ -1156,6 +1166,8 @@ fn posted_block_hash(
         "block hash",
     )?);
     material.extend(head_digest);
+    material.extend(deployment.to_bytes_be());
+    debug_assert_eq!(material.len(), 100);
     Ok(keccak_hex(&material))
 }
 
@@ -1438,8 +1450,13 @@ fn prepare_envelope(bytes: &[u8]) -> Result<PreparedEnvelope> {
             "ValidityPublicInputs block span/final commitment differs from candidate".into(),
         ));
     }
-    let predicted_final_block_chain = posted_block_hash(&initial_block_chain, final_block)
-        .map_err(|error| fail(format!("predict posted block hash chain: {error}")))?;
+    // hunt-2 T1-7: the Rollup seals a signed sub-block with its own deployment digest.
+    let rollup_address =
+        Address::from_hex(&rollup).map_err(|error| fail(format!("rollup address: {error}")))?;
+    let deployment = deployment_digest(envelope.chain_id, rollup_address);
+    let predicted_final_block_chain =
+        posted_block_hash(&initial_block_chain, final_block, deployment)
+            .map_err(|error| fail(format!("predict posted block hash chain: {error}")))?;
     if !same_hex(&final_block_chain, &predicted_final_block_chain) {
         return Err(fail(format!(
             "ValidityPublicInputs final block chain differs from the guarded post; expected {predicted_final_block_chain}"
@@ -5895,12 +5912,21 @@ process.stdout.write(calldata);
         // The unsealed `_computeBlockHash` value (golden unchanged by Immunefi #104962).
         const PLAIN: &str = "0x0b597d4488d0ffe1db2e92c58d3f76ba40eaa9e403b14f0e6e01da52304c0bf1";
         assert_eq!(plain_posted_block_hash(&word(0x31), &block).unwrap(), PLAIN);
-        // A sub-block that names a signer is sealed with its head digest:
-        // keccak256("IMPH" || PLAIN || 0x77..77), computed independently with `cast keccak`.
-        let sealed = posted_block_hash(&word(0x31), &block).unwrap();
+        // A sub-block that names a signer is sealed with its head digest and the Rollup's
+        // deployment digest: keccak256("IMPH" || PLAIN || 0x77..77 || D), computed independently
+        // with `cast keccak` for D = deployment_digest(31337, _) ...
+        let devnet = crate::common::channel::devnet_deployment();
+        let sealed = posted_block_hash(&word(0x31), &block, devnet).unwrap();
         assert_eq!(
             sealed,
-            "0x9723520490f9ba3b82659198f9eec0af25a206ca9854299c13f8f6f11821efa0"
+            "0xa76b3ef5fc43cab5bde220e2d0d1776494a2c1e4de64d2871dc0841f744a406c"
+        );
+        // ... and for D = deployment_digest(1, 0x1111…1111): another Rollup, another chain value
+        // for the same sub-block and the same signed head (hunt-2 T1-7).
+        let chain_1 = deployment_digest(1, Address::from_u32_slice(&[0x1111_1111; 5]).unwrap());
+        assert_eq!(
+            posted_block_hash(&word(0x31), &block, chain_1).unwrap(),
+            "0x53f04b9f43d6d6e8714d78b547d6cd0b035b6b0acd14a1ab2ad39dc431cc90d3"
         );
         // ... and that is the native mirror every other component uses.
         use crate::ethereum_types::u32limb_trait::U32LimbTrait as _;
@@ -5913,6 +5939,7 @@ process.stdout.write(calldata);
             crate::circuits::validity::block_hash_chain::posted_head::seal_posted_head(
                 bytes32(PLAIN),
                 bytes32(&word(0x77)),
+                devnet,
             )
         );
 
@@ -5923,7 +5950,7 @@ process.stdout.write(calldata);
             ..block.clone()
         };
         assert_eq!(
-            posted_block_hash(&word(0x31), &unsigned).unwrap(),
+            posted_block_hash(&word(0x31), &unsigned, devnet).unwrap(),
             plain_posted_block_hash(&word(0x31), &unsigned).unwrap()
         );
         // The two-way rule (L1 `HeadDigestMismatch`).
@@ -5931,12 +5958,12 @@ process.stdout.write(calldata);
             head_digest: word(0x00),
             ..block.clone()
         };
-        assert!(posted_block_hash(&word(0x31), &missing).is_err());
+        assert!(posted_block_hash(&word(0x31), &missing, devnet).is_err());
         let spurious = PostingSubBlock {
             head_digest: word(0x77),
             ..unsigned
         };
-        assert!(posted_block_hash(&word(0x31), &spurious).is_err());
+        assert!(posted_block_hash(&word(0x31), &spurious, devnet).is_err());
     }
 
     #[test]

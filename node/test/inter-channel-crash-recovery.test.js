@@ -7,11 +7,22 @@ const os = require('node:os');
 const path = require('node:path');
 const Module = require('node:module');
 
+// Inter-channel transfers run in TWO phases since 2026-12-18 (hunt-2 T1-5): the send signs and
+// commits the SOURCE debit and returns; the DESTINATION imports the credit later, once its own
+// signer reads on L1 that the source block is posted (`cosign-inter-credit`, exit status 3 while
+// it is not). The CLI, the producer and the balance service are mocked here; what is under test
+// is the orchestration: what runs when, what is durable, what resumes after a crash.
+
+const TX = `0x${'ab'.repeat(32)}`;
+const TX2 = `0x${'cd'.repeat(32)}`;
+const stem = (tx) => tx.slice(2).toLowerCase();
+
 function harness() {
   const work = fs.mkdtempSync(path.join(os.tmpdir(), 'intmax-inter-route-'));
   const handlers = new Map();
-  const calls = { cli: 0, post: 0, settle: 0, sync: 0, artifact: 0, receive: 0, install: 0 };
+  const calls = { cli: 0, credit: 0, post: 0, settle: 0, sync: 0, artifact: 0, receive: 0, install: 0 };
   const flushed = [];
+  const events = [];
   const router = { post(route, handler) { handlers.set(route, handler); } };
   const wc = (ch, name) => path.join(work, `ch${ch}`, name);
   const readJson = file => JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -20,28 +31,86 @@ function harness() {
     fs.writeFileSync(file, JSON.stringify(value));
   };
   const stableRequestId = (_kind, body) => `inter:${JSON.stringify(body)}`;
+  const packagePath = (tx) => wc(8, path.join('pending_inter_credits', `${stem(tx)}.json`));
+  const handoffPath = (tx) => wc(8, path.join('pending_inter_credits', `${stem(tx)}.handoff.json`));
+  // What the destination-side CLI leaves once it applied a credit.
+  const destinationApplied = (tx) => ({
+    aHead: { channelId: 7, digest: `after-${stem(tx).slice(0, 2)}` },
+    bFundImportState: { channelId: 8, digest: 'dest-import' },
+    bBundleApplyState: { channelId: 8, digest: 'dest-apply' },
+    bSnapshot: { channelId: 8, digest: 'dest' },
+  });
 
   const cliMock = {
     wc,
     readJson,
     writeJson,
     refuseNext: null, // set to an Error to make the next signing command fail before it commits
-    cli(ch, args) {
+    // What the destination's signer reads on L1: is the source block posted?
+    posted: false,
+    creditRefusals: {}, // tx stem -> Error: a refusal of that credit that is NOT "not posted yet"
+    cli(ch, args, env) {
       if (args[0] === 'recover-inter-transfers') { calls.recover = (calls.recover || 0) + 1; return; }
+      if (args[0] === 'cosign-inter-credit') {
+        // Phase 2, in the DESTINATION's directory, with the signer's own journal for anchoring.
+        assert.equal(ch, 8);
+        assert.ok(flushed.includes(8), 'the destination flushes its own pending work before it signs a credit');
+        assert.match(args[1], /^pending_inter_credits\/[0-9a-f]{64}\.json$/);
+        assert.ok(args.includes('--source-block=1'), 'the producer receipt names the block for the L1 read');
+        assert.equal(env && env.INTMAX_SIGNER_PRODUCER_JOURNAL, 'journal.json');
+        calls.credit += 1;
+        events.push('credit');
+        const refusal = cliMock.creditRefusals[path.basename(args[1], '.json')];
+        if (refusal) throw refusal;
+        if (!cliMock.posted) {
+          throw Object.assign(new Error('Command failed'), {
+            status: 3,
+            stderr: 'inter-channel credit not applied yet (nothing signed, nothing written): CREDIT SOURCE NOT POSTED: the Rollup records no signed head for block 1',
+          });
+        }
+        const file = wc(8, args[1]);
+        const pkg = readJson(file);
+        fs.rmSync(file);
+        writeJson(wc(8, 'incoming_inter_transfer.json'), destinationApplied(pkg.txHash));
+        writeJson(wc(8, 'incoming_inter_transfer_recovery.json'), {
+          sourceChannelId: 7, producerRequestId: pkg.producerRequestId,
+          debitPayload: pkg.debitPayload, descriptor: pkg.descriptor,
+        });
+        return;
+      }
       if (cliMock.refuseNext && args[0] === 'cosign-inter-transfer') { const e = cliMock.refuseNext; cliMock.refuseNext = null; calls.cli += 1; throw e; }
+      assert.equal(args[0], 'cosign-inter-transfer');
       assert.ok(flushed.includes(8), 'destination WAL/head recovery precedes cross-channel signing');
       assert.equal(ch, 7);
-      assert.ok(args.some(a => a.startsWith('--producer-request-id=')),
-        'the native destination sidecar retains the exact producer request identity');
+      const requestFlag = args.find(a => a.startsWith('--producer-request-id='));
+      assert.ok(requestFlag, 'the package for the destination retains the exact producer request identity');
       calls.cli += 1;
-      const result = {
-        aHead: { channelId: 7, digest: 'after' },
-        bFundImportState: { channelId: 8, digest: 'dest-import' },
-        bBundleApplyState: { channelId: 8, digest: 'dest-apply' },
-        bSnapshot: { channelId: 8, digest: 'dest' },
+      events.push('debit');
+      // Phase 1: the source is signed and committed; the destination gets a PACKAGE, nothing else.
+      const descriptor = readJson(wc(7, 'inter_descriptor.json'));
+      const debitPayload = readJson(wc(7, 'inter_debit_payload.json'));
+      const pendingCredit = {
+        txHash: descriptor.txHash, sourceChannelId: 7, destinationChannelId: 8,
+        producerRequestId: requestFlag.slice('--producer-request-id='.length),
+        descriptor, debitPayload,
+        sourceHead: { channelId: 7, digest: debitPayload.proposedNextState.digest },
       };
-      writeJson(wc(7, 'inter_transfer.json'), result);
-      writeJson(wc(8, 'incoming_inter_transfer.json'), result);
+      writeJson(wc(7, 'inter_transfer.json'), { aHead: pendingCredit.sourceHead, pendingCredit });
+      writeJson(packagePath(descriptor.txHash), pendingCredit);
+    },
+  };
+
+  // The source's validity publication: started by the send, and started again by every import
+  // attempt that finds the source block not posted. api/lib/inter-channel-send.js requires
+  // wallet-l1 lazily, at call time, after `Module._load` below is restored, so the stand-in goes
+  // into the module cache (this file runs in its own process; each harness installs its own).
+  const publishCalls = [];
+  const walletL1Path = path.resolve(__dirname, '../../api/lib/wallet-l1.js');
+  require.cache[walletL1Path] = {
+    id: walletL1Path, filename: walletL1Path, loaded: true,
+    exports: {
+      publishLater: (ch, why) => { publishCalls.push({ ch, why }); return Promise.resolve(null); },
+      publishPending: () => null,
     },
   };
 
@@ -49,20 +118,39 @@ function harness() {
   Module._load = function mockedLoad(request, parent, isMain) {
     if (request === 'express') return { Router: () => router };
     if (request === '../lib/lock') return { withLocks: (_channels, fn) => Promise.resolve().then(fn) };
-    if (request === '../lib/producer-head' || request === './producer-head') return { flushPublishedHead: async ch => { flushed.push(ch); return null; } };
+    if (request === '../lib/producer-head' || request === './producer-head') {
+      return {
+        flushPublishedHead: async ch => {
+          flushed.push(ch);
+          events.push(`flush:${ch}`);
+          // The destination's flush is what finishes a signed credit (live receive + exit kit),
+          // from the recovery sidecar the CLI wrote (`recoverIncomingHead`).
+          if (ch === 8 && fs.existsSync(wc(8, 'incoming_inter_transfer.json')) && !flushPublishedHeadState.received) {
+            if (flushPublishedHeadState.failReceive) throw new Error('daemon down');
+            assert.ok(fs.existsSync(wc(8, 'incoming_inter_transfer_recovery.json')));
+            flushPublishedHeadState.received = true;
+            calls.receive += 1;
+            calls.install += 1;
+          }
+          return null;
+        },
+      };
+    }
     if (request === '../lib/exit-kit' || request === './exit-kit') {
-      // The pre-sign exit-kit wrapper is one CLI signing round from the route's point of view;
-      // the destination's kit install happens exactly once per completed transfer.
+      // The pre-sign exit-kit wrapper is one CLI signing round from the route's point of view.
       return {
         cliWithPreparedExitKit: async (ch, args, env) => cliMock.cli(ch, args, env),
         acknowledgePreparedExitKit: () => {},
         debitRequestId: (id) => `${id}:exit-kit`,
+        signerJournalEnv: () => ({ INTMAX_SIGNER_PRODUCER_JOURNAL: 'journal.json' }),
         OPERATION_FILE: 'exit_kit_operation.json',
         installHeadExitKit: async (channelId) => {
-          // Source (7) after its debit settles, destination (8) after its credit lands.
+          // The send installs only the SOURCE's kit; the destination's is installed by its own
+          // flush. A direct destination install happens only for a legacy (pre-split) result.
           assert.ok(channelId === 7 || channelId === 8, `unexpected kit install for channel ${channelId}`);
           calls.install += 1;
           if (channelId === 7) calls.installSource = (calls.installSource || 0) + 1;
+          else calls.installDestinationDirect = (calls.installDestinationDirect || 0) + 1;
         },
       };
     }
@@ -73,14 +161,16 @@ function harness() {
         authoritativeBaseNonceEnv: async () => ({ INTMAX_LIVE_BASE_NONCE: '0' }),
         postInterChannel: async (_state, _debit, _descriptor, requestId) => {
           calls.post += 1;
+          events.push('post');
           return { requestId, blockNumber: 1 };
         },
         syncOffchainHeads: async () => { calls.sync += 1; return { ok: true }; },
         liveSettleInterChannel: async () => { calls.settle += 1; return { baseNonce: 1 }; },
         liveAbandonPreparedExitKit: async (_ch, requestId) => { calls.abandon = (calls.abandon || 0) + 1; calls.abandoned = requestId; },
         liveSendArtifact: async () => { calls.artifact += 1; return { proof: 'source' }; },
+        // Reached only for a result an older build left behind (both destination states signed).
         liveReceiveInterChannel: async (channelId, body) => {
-          calls.receive += 1;
+          calls.legacyReceive = (calls.legacyReceive || 0) + 1;
           assert.equal(channelId, 8);
           assert.equal(body.fundImportState.digest, 'dest-import');
           assert.equal(body.destinationSnapshot.digest, 'dest');
@@ -90,10 +180,11 @@ function harness() {
     }
     return originalLoad.call(this, request, parent, isMain);
   };
+  const flushPublishedHeadState = { received: false, failReceive: false };
   let lib = null;
   try {
     const routePath = path.resolve(__dirname, '../../api/routes/inter-channel.js');
-    // The route now delegates to api/lib/inter-channel-send.js. Clear BOTH from the module cache so
+    // The route delegates to api/lib/inter-channel-send.js. Clear BOTH from the module cache so
     // re-requiring the route re-runs the shared module's requires under THIS harness's Module._load
     // mock — otherwise the cached shared module keeps the previous harness's mocked wc/producer and
     // reads a stale (empty) work dir.
@@ -106,141 +197,263 @@ function harness() {
     Module._load = originalLoad;
   }
 
-  const body = {
-    debitPayload: { proposedNextState: { digest: 'after' } },
+  const bodyFor = (digest, txHash) => ({
+    debitPayload: { proposedNextState: { digest } },
     transferDescriptor: {
       destinationChannelId: 8,
+      recipientSlot: 1,
+      txHash,
       interChannelTx: { tokenIndex: 0, baseNonce: 0 },
     },
     tokenIndex: 0,
-  };
-  const requestId = stableRequestId('inter', {
-    ch: 7, debitPayload: body.debitPayload, transferDescriptor: body.transferDescriptor,
   });
+  const body = bodyFor('after', TX);
+  const requestIdOf = (b) => stableRequestId('inter', {
+    ch: 7, debitPayload: b.debitPayload, transferDescriptor: b.transferDescriptor,
+  });
+  const requestId = requestIdOf(body);
 
-  async function invoke(requestBody = body) {
+  // Let the send's un-awaited "after the publication" hook (an immediate phase 2 attempt) run.
+  const settle = async () => { for (let i = 0; i < 8; i += 1) await new Promise(resolve => setImmediate(resolve)); };
+
+  async function call(route, ch, requestBody) {
     const response = {
       statusCode: 200,
       body: null,
       status(code) { this.statusCode = code; return this; },
       json(value) { this.body = value; return this; },
     };
-    handlers.get('/send')({ params: { ch: '7' }, body: requestBody }, response);
-    await new Promise(resolve => setImmediate(resolve));
+    handlers.get(route)({ params: { ch: String(ch) }, body: requestBody }, response);
+    await settle();
     return response;
   }
+  const invoke = (requestBody = body) => call('/send', 7, requestBody);
+  const receive = () => call('/receive', 8, {});
 
-  return { work, calls, wc, writeJson, body, requestId, invoke, lib, cliMock };
+  // What a crash between `cosign-inter-transfer` and the daemon phases leaves behind.
+  function signedButNotAdmitted(b = body) {
+    writeJson(wc(7, 'inter_operation.json'), { producerRequestId: requestIdOf(b), status: 'prepared', createdAt: 1 });
+    writeJson(wc(7, 'inter_debit_payload.json'), b.debitPayload);
+    writeJson(wc(7, 'inter_descriptor.json'), b.transferDescriptor);
+    const pendingCredit = {
+      txHash: b.transferDescriptor.txHash, sourceChannelId: 7, destinationChannelId: 8,
+      producerRequestId: requestIdOf(b), descriptor: b.transferDescriptor, debitPayload: b.debitPayload,
+      sourceHead: { channelId: 7, digest: b.debitPayload.proposedNextState.digest },
+    };
+    writeJson(wc(7, 'inter_transfer.json'), { aHead: pendingCredit.sourceHead, pendingCredit });
+    writeJson(packagePath(b.transferDescriptor.txHash), pendingCredit);
+  }
+
+  return {
+    work, calls, publishCalls, events, flushed, wc, writeJson, readJson, body, bodyFor, requestId, requestIdOf,
+    invoke, receive, lib, cliMock, packagePath, handoffPath, signedButNotAdmitted,
+    flushPublishedHeadState,
+  };
 }
 
-test('completed inter-channel HTTP retries return the journaled response without re-signing', async t => {
-  const h = harness();
-  t.after(() => fs.rmSync(h.work, { recursive: true, force: true }));
+const cleanup = (t, h) => t.after(() => fs.rmSync(h.work, { recursive: true, force: true }));
+
+test('the send returns once the source debit is durable and its block is admitted; the credit is pending', async t => {
+  const h = harness(); cleanup(t, h);
+  const sent = await h.invoke();
+  assert.equal(sent.statusCode, 200);
+  assert.equal(sent.body.sourceHead.digest, 'after');
+  assert.equal(sent.body.destSnapshot, null, 'no destination state exists at send time');
+  assert.deepEqual(
+    { status: sent.body.credit.status, destination: sent.body.credit.destinationChannelId, tx: sent.body.credit.txHash, block: sent.body.credit.sourceBlockNumber },
+    { status: 'pending', destination: 8, tx: TX, block: 1 },
+  );
+  assert.equal(sent.body.blockReceipt.blockNumber, 1);
+  // Source side: signed once, admitted, settled, its kit installed. Nothing of the destination
+  // was synced, received or installed, and no destination artifact exists.
+  assert.deepEqual([h.calls.cli, h.calls.post, h.calls.settle, h.calls.installSource], [1, 1, 1, 1]);
+  assert.deepEqual([h.calls.sync, h.calls.receive, h.calls.legacyReceive || 0, h.calls.installDestinationDirect || 0], [0, 0, 0, 0]);
+  assert.equal(fs.existsSync(h.wc(8, 'incoming_inter_transfer.json')), false);
+  assert.equal(fs.existsSync(h.wc(8, 'incoming_inter_transfer_recovery.json')), false);
+  assert.equal(h.readJson(h.wc(7, 'inter_operation.json')).status, 'completed');
+  assert.equal(h.lib.pendingInterTransfer(7), null, 'the source channel has nothing pending');
+  // The destination holds everything phase 2 needs: the package and the handoff.
+  const handoff = h.readJson(h.handoffPath(TX));
+  assert.deepEqual(
+    { source: handoff.sourceChannelId, request: handoff.producerRequestId, block: handoff.blockReceipt.blockNumber, slot: handoff.recipientSlot },
+    { source: 7, request: h.requestId, block: 1, slot: 1 },
+  );
+  // The send's own "after the publication" attempt found the block not posted and left it there.
+  assert.equal(h.calls.credit, 1);
+  const [pending] = h.lib.pendingInterCredits(8);
+  assert.deepEqual(
+    { tx: pending.txHash, status: pending.status, source: pending.sourceChannelId, slot: pending.recipientSlot },
+    { tx: TX, status: 'awaiting_post', source: 7, slot: 1 },
+  );
+  assert.ok(h.events.indexOf('post') < h.events.indexOf('credit'), 'the block is admitted before any import attempt');
+});
+
+test('the credit is retried while the source block is not posted, then imported; a retry of the send re-signs nothing', async t => {
+  const h = harness(); cleanup(t, h);
   const first = await h.invoke();
-  assert.equal(first.statusCode, 200);
-  assert.deepEqual(h.calls, { cli: 1, post: 1, settle: 1, sync: 1, artifact: 1, receive: 1, install: 2, installSource: 1 });
-  const second = await h.invoke();
-  assert.equal(second.statusCode, 200);
-  assert.deepEqual(second.body, first.body);
-  assert.deepEqual(h.calls, { cli: 1, post: 1, settle: 1, sync: 1, artifact: 1, receive: 1, install: 2, installSource: 1 });
+  assert.equal(first.body.credit.status, 'pending');
+  // Not posted: every attempt is refused by the destination's signer and changes nothing.
+  for (let i = 0; i < 2; i += 1) {
+    const r = await h.receive();
+    assert.equal(r.statusCode, 200);
+    assert.deepEqual(r.body.results.map(x => x.status), ['awaiting_post']);
+    assert.match(r.body.results[0].reason, /CREDIT SOURCE NOT POSTED/);
+    assert.deepEqual(r.body.pending.map(x => x.status), ['awaiting_post']);
+  }
+  assert.equal(h.calls.credit, 3);
+  assert.ok(fs.existsSync(h.packagePath(TX)) && fs.existsSync(h.handoffPath(TX)));
+  assert.equal(h.readJson(h.handoffPath(TX)).lastStatus, 'awaiting_post');
+  assert.equal(h.calls.receive, 0);
+  // A source that is not served from this working tree is not this host's to publish.
+  const publishedBefore = h.publishCalls.length;
+  assert.ok(h.publishCalls.every(p => p.ch === 7 && p.why === 'inter-channel debit'), JSON.stringify(h.publishCalls));
+  // The source IS served here: an attempt that finds the block not posted starts the source's
+  // publication again (the one started by the send may have failed or died with a restart).
+  h.writeJson(h.wc(7, 'cli_state.json'), {});
+  assert.deepEqual((await h.receive()).body.results.map(x => x.status), ['awaiting_post']);
+  assert.deepEqual(h.publishCalls.slice(publishedBefore), [{ ch: 7, why: 'an inter-channel credit that waits for this block' }]);
+  fs.rmSync(h.wc(7, 'cli_state.json'));
+  h.calls.credit -= 1; // the extra attempt above
+
+  // Posted: the destination signs, its flush finishes the live receive and the exit kit.
+  h.cliMock.posted = true;
+  const imported = await h.receive();
+  assert.deepEqual(imported.body.results.map(x => x.status), ['imported']);
+  assert.deepEqual(imported.body.pending, []);
+  assert.equal(h.calls.credit, 4);
+  assert.equal(h.calls.receive, 1);
+  assert.equal(fs.existsSync(h.packagePath(TX)), false);
+  assert.equal(fs.existsSync(h.handoffPath(TX)), false);
+  assert.deepEqual(h.events.slice(-3), ['flush:8', 'credit', 'flush:8'], 'flush, sign the credit, flush again to finish it');
+  assert.equal(h.readJson(h.wc(8, 'incoming_inter_transfer_recovery.json')).producerRequestId, h.requestId);
+
+  // Idempotent afterwards: nothing left to import, and an identical HTTP retry of the send
+  // returns the journaled response with the CURRENT credit status, without signing again.
+  assert.deepEqual((await h.receive()).body.results, []);
+  const retry = await h.invoke();
+  assert.equal(retry.statusCode, 200);
+  assert.equal(retry.body.credit.status, 'imported');
+  assert.deepEqual({ ...retry.body, credit: null }, { ...first.body, credit: null });
+  assert.deepEqual([h.calls.cli, h.calls.post, h.calls.settle, h.calls.credit], [1, 1, 1, 4]);
 });
 
-test('a signed prepared operation resumes producer admission and live settlement', async t => {
-  const h = harness();
-  t.after(() => fs.rmSync(h.work, { recursive: true, force: true }));
-  h.writeJson(h.wc(7, 'inter_operation.json'), {
-    producerRequestId: h.requestId, status: 'prepared', createdAt: 1,
-  });
-  h.writeJson(h.wc(7, 'inter_debit_payload.json'), h.body.debitPayload);
-  h.writeJson(h.wc(7, 'inter_descriptor.json'), h.body.transferDescriptor);
-  h.writeJson(h.wc(7, 'inter_transfer.json'), {
-    aHead: { channelId: 7, digest: 'after' },
-    bFundImportState: { channelId: 8, digest: 'dest-import' },
-    bBundleApplyState: { channelId: 8, digest: 'dest-apply' },
-    bSnapshot: { channelId: 8, digest: 'dest' },
-  });
-  const response = await h.invoke();
-  assert.equal(response.statusCode, 200);
-  assert.deepEqual(h.calls, { cli: 0, post: 1, settle: 1, sync: 1, artifact: 1, receive: 1, install: 2, installSource: 1 });
-  assert.equal(JSON.parse(fs.readFileSync(h.wc(7, 'inter_operation.json'))).status, 'completed');
+test('the source channel is not blocked: it sends again while its first credit is still pending', async t => {
+  const h = harness(); cleanup(t, h);
+  assert.equal((await h.invoke()).statusCode, 200);
+  const second = await h.invoke(h.bodyFor('after-2', TX2));
+  assert.equal(second.statusCode, 200, 'no 409 behind a credit that waits for L1');
+  assert.equal(second.body.sourceHead.digest, 'after-2');
+  assert.equal(h.calls.cli, 2);
+  assert.deepEqual(h.lib.pendingInterCredits(8).map(c => c.status), ['awaiting_post', 'awaiting_post']);
+  assert.deepEqual(h.lib.pendingInterCredits(8).map(c => c.txHash).sort(), [TX, TX2].sort());
+  // Both import, oldest first, once posted.
+  h.cliMock.posted = true;
+  h.flushPublishedHeadState.received = false;
+  const r = await h.lib.completePendingInterCredits(8);
+  assert.deepEqual(r.map(x => x.status), ['imported', 'imported']);
+  assert.deepEqual(h.lib.pendingInterCredits(8), []);
 });
 
-test('a different request cannot overwrite a prepared signed operation', async t => {
-  const h = harness();
-  t.after(() => fs.rmSync(h.work, { recursive: true, force: true }));
-  h.writeJson(h.wc(7, 'inter_operation.json'), {
-    producerRequestId: 'inter:different', status: 'prepared', createdAt: 1,
-  });
-  const response = await h.invoke();
-  assert.equal(response.statusCode, 409);
-  assert.deepEqual(h.calls, { cli: 0, post: 0, settle: 0, sync: 0, artifact: 0, receive: 0, install: 0 });
-});
-
-test('successful source recovery archives the exact missing legacy destination sidecar', async t => {
-  const h = harness();
-  t.after(() => fs.rmSync(h.work, { recursive: true, force: true }));
-  const first = await h.invoke();
-  assert.equal(first.statusCode, 200);
-  const sidecarPath = h.wc(8, 'incoming_inter_transfer_recovery.json');
-  assert.deepEqual(JSON.parse(fs.readFileSync(sidecarPath)), {
-    sourceChannelId: 7, producerRequestId: h.requestId,
-    debitPayload: h.body.debitPayload, descriptor: h.body.transferDescriptor,
-  });
-  // A completed pre-sidecar source operation must still finish this one-time migration on retry.
-  fs.rmSync(sidecarPath);
-  const recovered = await h.invoke();
-  assert.equal(recovered.statusCode, 200);
-  assert.deepEqual(recovered.body, first.body);
-  assert.equal(h.calls.cli, 1, 'source retry does not request another channel signature');
-  assert.equal(h.calls.receive, 2);
-  assert.equal(h.calls.install, 4, 'source + destination kit per landed transfer');
-  assert.equal(JSON.parse(fs.readFileSync(sidecarPath)).producerRequestId, h.requestId);
+test('crash after the destination signed: the next attempt finishes the receive without signing again', async t => {
+  const h = harness(); cleanup(t, h);
   await h.invoke();
-  assert.equal(h.calls.receive, 2, 'subsequent HTTP retry uses the completed operation');
+  h.cliMock.posted = true;
+  // The daemon is down when the destination's flush runs: the credit is signed and committed
+  // (package gone), the handoff stays.
+  h.flushPublishedHeadState.failReceive = true;
+  await assert.rejects(h.lib.completePendingInterCredits(8), /daemon down/);
+  const credits = h.calls.credit;
+  assert.equal(fs.existsSync(h.packagePath(TX)), false);
+  assert.ok(fs.existsSync(h.handoffPath(TX)));
+  assert.deepEqual(h.lib.pendingInterCredits(8).map(c => c.status), ['importing']);
+  // Restart: no second signature, only the receive.
+  h.flushPublishedHeadState.failReceive = false;
+  const r = await h.lib.completePendingInterCredits(8);
+  assert.deepEqual(r.map(x => x.status), ['imported']);
+  assert.equal(h.calls.credit, credits, 'the credit is not signed twice');
+  assert.equal(h.calls.receive, 1);
+  assert.equal(fs.existsSync(h.handoffPath(TX)), false);
 });
 
-// ---- sender-independent completion (the sender walks away after the debit is signed) ----------
-
-test('nothing pending: resume is a no-op that touches nothing', async t => {
-  const h = harness();
-  t.after(() => fs.rmSync(h.work, { recursive: true, force: true }));
-  assert.equal(h.lib.pendingInterTransfer(7), null);
-  assert.equal(await h.lib.resumePendingInterTransfer(7), null);
-  assert.deepEqual([h.calls.cli, h.calls.post, h.calls.receive], [0, 0, 0]);
+test('a package that vanished without being applied is never reported imported', async t => {
+  const h = harness(); cleanup(t, h);
+  await h.invoke();
+  fs.rmSync(h.packagePath(TX)); // removed by hand: the destination never signed this credit
+  const credits = h.calls.credit;
+  const r = await h.lib.completePendingInterCredits(8);
+  assert.deepEqual(r.map(x => x.status), ['package_missing']);
+  assert.equal(h.calls.credit, credits, 'nothing is signed');
+  assert.equal(h.calls.receive, 0);
+  assert.ok(fs.existsSync(h.handoffPath(TX)), 'the handoff is kept so the loss stays visible');
+  assert.equal(h.readJson(h.handoffPath(TX)).lastStatus, 'package_missing');
 });
 
-test('sender vanishes after the signed commit: the relay resumes from the retained request alone', async t => {
-  const h = harness();
-  t.after(() => fs.rmSync(h.work, { recursive: true, force: true }));
-  // What a crash between `cosign-inter-transfer` and the daemon phases leaves behind — no client.
-  h.writeJson(h.wc(7, 'inter_operation.json'), { producerRequestId: h.requestId, status: 'prepared', createdAt: 1 });
-  h.writeJson(h.wc(7, 'inter_debit_payload.json'), h.body.debitPayload);
-  h.writeJson(h.wc(7, 'inter_descriptor.json'), h.body.transferDescriptor);
-  h.writeJson(h.wc(7, 'inter_transfer.json'), {
-    aHead: { channelId: 7, digest: 'after' },
-    bFundImportState: { channelId: 8, digest: 'dest-import' },
-    bBundleApplyState: { channelId: 8, digest: 'dest-apply' },
-    bSnapshot: { channelId: 8, digest: 'dest' },
-  });
+test('a credit the destination refuses for another reason is reported and kept, and does not hold the next one', async t => {
+  const h = harness(); cleanup(t, h);
+  await h.invoke();
+  await h.invoke(h.bodyFor('after-2', TX2));
+  // The first package is refused by the destination's signer (not a "not posted yet").
+  h.cliMock.creditRefusals[TX.slice(2)] = Object.assign(new Error('Command failed'), { status: 1, stderr: 'error: inter-channel credit REFUSED: CREDIT SOURCE: sig-cluster commitment differs' });
+  h.cliMock.posted = true;
+  const r = await h.receive();
+  assert.equal(r.statusCode, 200);
+  const byTx = Object.fromEntries(r.body.results.map(x => [x.txHash, x]));
+  assert.equal(byTx[TX].status, 'refused');
+  assert.match(byTx[TX].reason, /REFUSED/);
+  assert.equal(byTx[TX2].status, 'imported', 'the credit behind a refused one is still imported');
+  assert.ok(fs.existsSync(h.packagePath(TX)) && fs.existsSync(h.handoffPath(TX)), 'the refused credit is kept');
+  assert.equal(h.readJson(h.handoffPath(TX)).lastStatus, 'refused');
+  assert.deepEqual(r.body.pending.map(x => x.txHash), [TX]);
+  assert.equal(h.calls.receive, 1);
+});
+
+test('the source side crashed before the handoff: the destination waits, the resumed send hands over', async t => {
+  const h = harness(); cleanup(t, h);
+  h.signedButNotAdmitted();
+  // The package exists (the CLI wrote it with the source commit) but the block is not admitted.
+  assert.deepEqual(h.lib.pendingInterCredits(8).map(c => c.status), ['awaiting_source']);
+  assert.deepEqual((await h.lib.completePendingInterCredits(8)).map(x => x.status), ['awaiting_source']);
+  assert.equal(h.calls.credit, 0, 'no import is attempted before the source block is admitted');
+
   const pending = h.lib.pendingInterTransfer(7);
   assert.equal(pending.destination, 8);
   assert.equal(pending.signed, true);
   const r = await h.lib.resumePendingInterTransfer(7);
   assert.equal(r.status, 200);
   assert.equal(r.body.sourceHead.digest, 'after');
-  assert.deepEqual([h.calls.cli, h.calls.post, h.calls.settle, h.calls.receive, h.calls.install], [0, 1, 1, 1, 2],
-    'no re-signing; producer admission, live settle, destination receive run once; the SOURCE kit and the destination kit are each archived once');
-  assert.equal(h.calls.installSource, 1, 'the source head gets its signed-head kit after the debit settles');
-  assert.equal(JSON.parse(fs.readFileSync(h.wc(7, 'inter_operation.json'))).status, 'completed');
+  assert.equal(r.body.credit.status, 'pending');
+  assert.deepEqual([h.calls.cli, h.calls.post, h.calls.settle, h.calls.installSource, h.calls.receive], [0, 1, 1, 1, 0],
+    'no re-signing; producer admission, live settle and the SOURCE kit run once; nothing of the destination');
+  assert.equal(h.readJson(h.wc(7, 'inter_operation.json')).status, 'completed');
+  assert.equal(h.readJson(h.handoffPath(TX)).producerRequestId, h.requestId);
   assert.equal(h.lib.pendingInterTransfer(7), null);
   // A later resume is idempotent (journaled response, no daemon calls).
   assert.equal(await h.lib.resumePendingInterTransfer(7), null);
-  assert.equal(h.calls.receive, 1);
+  assert.equal(h.calls.post, 1);
+});
+
+test('a different request cannot overwrite a prepared signed operation', async t => {
+  const h = harness(); cleanup(t, h);
+  h.writeJson(h.wc(7, 'inter_operation.json'), {
+    producerRequestId: 'inter:different', status: 'prepared', createdAt: 1,
+  });
+  const response = await h.invoke();
+  assert.equal(response.statusCode, 409);
+  assert.deepEqual(h.calls, { cli: 0, credit: 0, post: 0, settle: 0, sync: 0, artifact: 0, receive: 0, install: 0 });
+});
+
+test('nothing pending: resume and import are no-ops that touch nothing', async t => {
+  const h = harness(); cleanup(t, h);
+  assert.equal(h.lib.pendingInterTransfer(7), null);
+  assert.equal(await h.lib.resumePendingInterTransfer(7), null);
+  assert.deepEqual(h.lib.pendingInterCredits(8), []);
+  assert.deepEqual(await h.lib.completePendingInterCredits(8), []);
+  assert.deepEqual([h.calls.cli, h.calls.credit, h.calls.post, h.calls.receive], [0, 0, 0, 0]);
+  assert.deepEqual(h.flushed, []);
 });
 
 test('signing command died with its PREPARED journal retained: resume rolls the CLI forward, then finishes', async t => {
-  const h = harness();
-  t.after(() => fs.rmSync(h.work, { recursive: true, force: true }));
+  const h = harness(); cleanup(t, h);
   h.writeJson(h.wc(7, 'inter_operation.json'), { producerRequestId: h.requestId, status: 'prepared', createdAt: 1 });
   h.writeJson(h.wc(7, 'inter_debit_payload.json'), h.body.debitPayload);
   h.writeJson(h.wc(7, 'inter_descriptor.json'), h.body.transferDescriptor);
@@ -249,43 +462,31 @@ test('signing command died with its PREPARED journal retained: resume rolls the 
   const r = await h.lib.resumePendingInterTransfer(7);
   assert.equal(r.status, 200);
   assert.equal(h.calls.recover, 1, 'recover-inter-transfers runs before re-signing');
-  assert.deepEqual([h.calls.cli, h.calls.post, h.calls.receive, h.calls.install], [1, 1, 1, 2]);
-  assert.equal(JSON.parse(fs.readFileSync(h.wc(7, 'inter_operation.json'))).status, 'completed');
+  assert.deepEqual([h.calls.cli, h.calls.post, h.calls.receive, h.calls.installSource], [1, 1, 0, 1]);
+  assert.equal(h.readJson(h.wc(7, 'inter_operation.json')).status, 'completed');
+  assert.ok(fs.existsSync(h.handoffPath(TX)));
 });
 
-test('a new sender after an abandoned transfer: resume first, then the new transfer proceeds (no 409)', async t => {
-  const h = harness();
-  t.after(() => fs.rmSync(h.work, { recursive: true, force: true }));
-  h.writeJson(h.wc(7, 'inter_operation.json'), { producerRequestId: h.requestId, status: 'prepared', createdAt: 1 });
-  h.writeJson(h.wc(7, 'inter_debit_payload.json'), h.body.debitPayload);
-  h.writeJson(h.wc(7, 'inter_descriptor.json'), h.body.transferDescriptor);
-  h.writeJson(h.wc(7, 'inter_transfer.json'), {
-    aHead: { channelId: 7, digest: 'after' },
-    bFundImportState: { channelId: 8, digest: 'dest-import' },
-    bBundleApplyState: { channelId: 8, digest: 'dest-apply' },
-    bSnapshot: { channelId: 8, digest: 'dest' },
-  });
-  const other = {
-    ...h.body,
-    debitPayload: { proposedNextState: { digest: 'after-2' } },
-  };
-  // Without the resume the different request is refused.
+test('a new sender while the previous one is still being signed: resume first, then the new transfer proceeds (no 409)', async t => {
+  const h = harness(); cleanup(t, h);
+  h.signedButNotAdmitted();
+  const other = h.bodyFor('after-2', TX2);
+  // While the first transfer's source phase is unfinished, a different request is refused.
   const blocked = await h.invoke(other);
   assert.equal(blocked.statusCode, 409);
-  // The relay's pre-send hook: land the abandoned one, then the new one goes through.
+  // The pre-send hook: finish the abandoned SOURCE phase, then the new one goes through. The
+  // first credit still waits for L1 and does not hold the source.
   assert.equal((await h.lib.resumePendingInterTransfer(7)).status, 200);
   const ok = await h.invoke(other);
   assert.equal(ok.statusCode, 200);
-  assert.equal(ok.body.sourceHead.digest, 'after');
+  assert.equal(ok.body.sourceHead.digest, 'after-2');
   assert.equal(h.calls.cli, 1, 'only the new transfer is signed');
-  // The landed transfer's daemon phases are replayed idempotently once more before the new one
-  // (the pre-existing crash-window flush keyed by request id), then the new transfer lands.
-  assert.equal(h.calls.receive, 3, 'the abandoned transfer landed, was re-flushed idempotently, and the new one landed');
+  assert.equal(h.calls.receive, 0);
+  assert.deepEqual(h.lib.pendingInterCredits(8).map(c => c.txHash).sort(), [TX, TX2].sort());
 });
 
 test('a signing refusal before the source commits leaves nothing pending: staged kit abandoned, 409, the next transfer proceeds', async t => {
-  const h = harness();
-  t.after(() => fs.rmSync(h.work, { recursive: true, force: true }));
+  const h = harness(); cleanup(t, h);
   h.writeJson(h.wc(7, 'exit_kit_operation.json'), { schemaVersion: 1, status: 'signing' });
   h.cliMock.refuseNext = Object.assign(new Error('Command failed\nerror: insufficient balance'), { stderr: 'error: insufficient balance', status: 1 });
   const refused = await h.invoke(h.body);
@@ -295,7 +496,49 @@ test('a signing refusal before the source commits leaves nothing pending: staged
   assert.equal(fs.existsSync(h.wc(7, 'inter_operation.json')), false, 'no prepared journal survives a refusal');
   assert.equal(fs.existsSync(h.wc(7, 'exit_kit_operation.json')), false, 'no pre-sign operation survives a refusal');
   assert.equal(h.lib.pendingInterTransfer(7), null);
+  assert.deepEqual(h.lib.pendingInterCredits(8), [], 'a refused transfer hands the destination nothing');
   // A different transfer from the same channel is not blocked by the refused one.
-  const ok = await h.invoke({ ...h.body, debitPayload: { proposedNextState: { digest: 'after-2' } } });
+  const ok = await h.invoke(h.bodyFor('after-2', TX2));
   assert.equal(ok.statusCode, 200);
+});
+
+// ---- transfers an older build left behind (both destination states already signed) -----------
+
+const legacyResult = () => ({
+  aHead: { channelId: 7, digest: 'after' },
+  bFundImportState: { channelId: 8, digest: 'dest-import' },
+  bBundleApplyState: { channelId: 8, digest: 'dest-apply' },
+  bSnapshot: { channelId: 8, digest: 'dest' },
+});
+
+test('a prepared operation signed by the single-command build still finishes its destination receive', async t => {
+  const h = harness(); cleanup(t, h);
+  h.writeJson(h.wc(7, 'inter_operation.json'), {
+    producerRequestId: h.requestId, status: 'prepared', createdAt: 1,
+  });
+  h.writeJson(h.wc(7, 'inter_debit_payload.json'), h.body.debitPayload);
+  h.writeJson(h.wc(7, 'inter_descriptor.json'), h.body.transferDescriptor);
+  h.writeJson(h.wc(7, 'inter_transfer.json'), legacyResult());
+  h.writeJson(h.wc(8, 'incoming_inter_transfer.json'), legacyResult());
+  const response = await h.invoke();
+  assert.equal(response.statusCode, 200);
+  assert.equal(response.body.destSnapshot.digest, 'dest');
+  assert.equal(response.body.credit, undefined, 'a legacy transfer has no pending credit');
+  assert.deepEqual([h.calls.cli, h.calls.post, h.calls.settle, h.calls.sync, h.calls.artifact, h.calls.legacyReceive], [0, 1, 1, 1, 1, 1]);
+  assert.equal(h.readJson(h.wc(7, 'inter_operation.json')).status, 'completed');
+  // The destination sidecar of the legacy flow is archived from the verified source transfer.
+  assert.deepEqual(h.readJson(h.wc(8, 'incoming_inter_transfer_recovery.json')), {
+    sourceChannelId: 7, producerRequestId: h.requestId,
+    debitPayload: h.body.debitPayload, descriptor: h.body.transferDescriptor,
+  });
+  // A completed pre-sidecar source operation still finishes this one-time migration on retry.
+  fs.rmSync(h.wc(8, 'incoming_inter_transfer_recovery.json'));
+  const recovered = await h.invoke();
+  assert.equal(recovered.statusCode, 200);
+  assert.deepEqual(recovered.body, response.body);
+  assert.equal(h.calls.cli, 0, 'source retry does not request another channel signature');
+  assert.equal(h.calls.legacyReceive, 2);
+  assert.equal(h.readJson(h.wc(8, 'incoming_inter_transfer_recovery.json')).producerRequestId, h.requestId);
+  await h.invoke();
+  assert.equal(h.calls.legacyReceive, 2, 'subsequent HTTP retry uses the completed operation');
 });

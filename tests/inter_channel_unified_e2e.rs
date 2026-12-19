@@ -329,6 +329,7 @@ fn unified_inter_channel_transfer_e2e() {
         .map(|k| Bytes32::from(k.regev_pk.poseidon_digest()))
         .collect();
     let mut a_genesis = assemble_genesis_state_backed(
+        intmax3_zkp::common::channel::devnet_deployment(),
         &a_record,
         &a_cts,
         &a_regev_pk_digests,

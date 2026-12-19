@@ -108,6 +108,9 @@
       <span class="copy-hint" id="copyHint">copied!</span>
     </div>
     <div class="addr-meta" id="balMeta" style="color:var(--muted);font-size:13px"></div>
+    <!-- Inter-channel transfers on their way into this channel: the channel imports a credit only
+         after the sender's block is posted on L1, so a received transfer is PENDING for a while. -->
+    <div class="addr-meta hidden" id="incomingPending" style="color:var(--muted);font-size:13px"></div>
     <button id="btnRefresh" disabled>Refresh</button>
     <!-- Testnet faucet: hidden unless the relay says it is enabled. One drip per account; the
          relay decides the amount, the token and the eligibility — this button only asks. -->
@@ -390,6 +393,7 @@ const ZERO_ADDRESS_20 = '0x0000000000000000000000000000000000000000';
 const ZERO_B32 = '0x0000000000000000000000000000000000000000000000000000000000000000';
 
 const DEPOSIT_SELECTOR = '0x48b8027b';   // deposit(bytes32,uint32,uint256,bytes32)
+const DEPOSIT_FEE_SELECTOR = '0x67a52793'; // depositFee()
 const APPROVE_SELECTOR = '0x095ea7b3';   // approve(address,uint256)
 const ALLOWANCE_SELECTOR = '0xdd62ed3e'; // allowance(address,address)
 
@@ -652,6 +656,22 @@ function encodeDepositCall(recipient, tokenIndex, amount, auxData) {
   const amountHex = padHex(amt.toString(16), 32);
   const auxHex = padHex(auxData, 32);
   return DEPOSIT_SELECTOR + recipientHex + tokenHex + amountHex + auxHex;
+}
+
+/**
+ * `IntmaxRollup.depositFee()`: the non-refundable native fee every deposit pays on top of its
+ * amount (wei). Read from the chain through the user's own wallet provider (`provider`), never
+ * from the relay.
+ * A rollup deployed before the fee existed has no such getter and charges nothing: 0. A wrong
+ * read cannot overpay silently: the contract takes exactly `amount + fee` or reverts.
+ */
+async function readDepositFee(provider, rollup) {
+  if (!HEX20_RE.test(String(rollup))) throw new Error('rollup is not a 20-byte address');
+  try {
+    const out = await provider.request({
+      method: 'eth_call', params: [{ to: rollup, data: DEPOSIT_FEE_SELECTOR }, 'latest'] });
+    return /^0x[0-9a-fA-F]{64}$/.test(String(out)) ? BigInt(out) : 0n;
+  } catch (_) { return 0n; }
 }
 
 /** ERC-20 `approve(spender, amount)`. `spender` is ALWAYS the rollup — never a token-list value. */
@@ -1847,11 +1867,16 @@ async function sendDepositViaWallet(amountBase, token, infoPromise = fetchDeposi
   }
 
   const data = encodeDepositCall(info.depositRecipient, token.tokenIndex, amountBase, ZERO_B32);
-  // NON-NATIVE ⇒ value MUST be zero. Passed explicitly; the contract's
-  // `NonEthDepositMustNotCarryEth` is the second line of defence, not the first.
-  const value = token.tokenIndex === NATIVE_TOKEN_INDEX ? '0x' + BigInt(amountBase).toString(16) : '0x0';
+  // msg.value is EXACTLY the rollup's non-refundable deposit fee, plus the amount on the native
+  // lane only. NON-NATIVE ⇒ nothing but the fee; the contract's `NonEthDepositMustNotCarryEth` /
+  // `EthDepositValueMismatch` are the second line of defence, not the first.
+  const depositFee = await readDepositFee(walletProvider, info.rollup);
+  _depositFee = depositFee;
+  const value = '0x' + (depositFee
+    + (token.tokenIndex === NATIVE_TOKEN_INDEX ? BigInt(amountBase) : 0n)).toString(16);
   log('DEPOSIT: ' + shown + ' (' + amountBase + ' base units, token #' + token.tokenIndex
-    + ') → rollup ' + info.rollup + ', value ' + value, 'zk');
+    + ') → rollup ' + info.rollup + ', value ' + value
+    + ' (includes the non-refundable deposit fee of ' + fmtUnits(depositFee.toString(), 18) + ' ETH)', 'zk');
   const context = {chainId:info.chainId,rollup:info.rollup.toLowerCase(),account:walletAccount.toLowerCase()};
   const saved = await walletTransactions.send(walletProvider, (await depositJournalKey()),
     {from:walletAccount,to:info.rollup,value,data}, context,
@@ -2281,7 +2306,33 @@ async function pollBalanceOnce() {
   } catch (e) { /* transient (mid-write / offline) — next tick retries */ }
   finally { _polling = false; }
 }
-function startBalancePolling() { if (!_pollTimer) _pollTimer = setInterval(pollBalanceOnce, 4000); }
+// ---- Incoming inter-channel transfers, pending until imported --------------------------------
+// The relay lists (no amounts) the credits addressed to this channel that the channel has not
+// imported yet. Shown as PENDING: they are not in the balance above and cannot be spent until the
+// sender's block is posted on L1 and the channel imports them; the balance poll then picks the
+// new head up. Checked every 5th poll tick (~20 s); a failure simply leaves the last line.
+let _pendingTick = 0;
+function renderIncomingPending(credits, mySlot) {
+  const el = $('incomingPending');
+  const mine = credits.filter((c) => c.recipientSlot === mySlot);
+  const others = credits.length - mine.length;
+  if (credits.length === 0) { el.classList.add('hidden'); el.textContent = ''; return; }
+  const parts = [];
+  if (mine.length) parts.push(mine.length + ' incoming transfer' + (mine.length > 1 ? 's' : '') + ' to you pending');
+  if (others) parts.push(others + ' to other members');
+  // textContent only — never innerHTML.
+  el.textContent = parts.join(', ') + ' — credited after the sender\'s block is posted on L1';
+  el.classList.remove('hidden');
+}
+async function pollIncomingPendingOnce() {
+  if ((_pendingTick++ % 5) !== 0 || mySeenVersion == null) return;
+  try {
+    const info = JSON.parse(await api('/api/inter/pending', null, 'GET'));
+    const slot = Number.isInteger(mySlot) ? mySlot : null;
+    renderIncomingPending(Array.isArray(info.incomingCredits) ? info.incomingCredits : [], slot);
+  } catch (e) { /* transient — next tick retries */ }
+}
+function startBalancePolling() { if (!_pollTimer) _pollTimer = setInterval(() => { pollBalanceOnce(); pollIncomingPendingOnce(); }, 4000); }
 function stopBalancePolling() { if (_pollTimer) { clearInterval(_pollTimer); _pollTimer = null; } }
 
 function showJoined() {
@@ -2897,7 +2948,7 @@ async function attemptInterChannelSend(toCh, to, amountBase) {
     baseNonce: baseHead.nonce,
   }));
   log('  ZKP generated · transfer encrypted', 'zk');
-  log('  relay co-signing debit + credit atomically...');
+  log('  co-signing the debit (the recipient channel imports the credit after the block is posted on L1)...');
   sendPhase = 'Waiting for co-sign';
   const info = await fetchDeploymentInfo();
   const pending = {version:1, channel:myChannel ?? activeCh, chainId:info.chainId, rollup:info.rollup,
@@ -2921,6 +2972,11 @@ async function resumeInterSend(pending) {
   const transfer = JSON.parse(sendTxt);
   // The relay (api/lib/inter-channel-send.js) answers with `sourceHead`; older builds said `aHead`.
   if (!(transfer.sourceHead || transfer.aHead)) throw new Error('Transfer completion is incomplete; retry Send.');
+  // The debit is final now. The recipient's channel imports the credit only after this block is
+  // posted on L1 (minutes), so the recipient sees it as pending until then.
+  if (transfer.credit && transfer.credit.status === 'pending') {
+    log('  sent — the recipient channel ' + transfer.credit.destinationChannelId + ' credits it after the block is posted on L1 (pending until then)', 'ok');
+  }
   // Adopt our own slot view of the new head (WASM verifies it; a pending debit commits there).
   const report = await importMyView();
   await walletOutbox.clear((await sendOutboxKey()));
@@ -3042,10 +3098,13 @@ $('btnSend').onclick = guard('send', async () => {
 // authoritative `#<tokenIndex>`.
 let depositTokenOptions = [];
 let _depositInfo = null; // cached /api/deposit-info, for showing the spender before signing
+let _depositFee = null;  // cached `depositFee()` of that rollup (wei, BigInt); null = not read yet
 
 async function refreshDepositInfoCache() {
   try { _depositInfo = await fetchDepositInfo(); }
   catch (e) { _depositInfo = null; }
+  try { _depositFee = _depositInfo && walletProvider ? await readDepositFee(walletProvider, _depositInfo.rollup) : null; }
+  catch (e) { _depositFee = null; }
   return _depositInfo;
 }
 
@@ -3098,8 +3157,10 @@ function renderDepositPreview() {
   } else {
     lines.push('token contract: ' + t.address);
     lines.push('approve spender: ' + (rollup ? rollup + '  (the rollup)' : 'loading…'));
-    lines.push('msg.value: 0');
+    lines.push('msg.value: the deposit fee only');
   }
+  lines.push('deposit fee (non-refundable, on top of the amount): '
+    + (_depositFee === null ? 'read from the rollup when you deposit' : fmtUnits(_depositFee.toString(), 18) + ' ETH'));
   el.textContent = lines.join('\n');
 }
 

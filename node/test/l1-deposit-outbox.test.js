@@ -48,6 +48,32 @@ test('deposit adapter pins exact native/ERC20 economics and finalizes only the m
   assert.equal(finalized, 1);
 });
 
+test('deposit adapter adds the rollup deposit fee to msg.value on both lanes', async () => {
+  const iface = new Interface(DEPOSIT_ABI);
+  const sent = [];
+  const calls = [];
+  const outbox = { async send(tx) { sent.push(tx); return { transactionHash: hash('88') }; } };
+  const provider = { async call(request) {
+    calls.push(request);
+    return iface.encodeFunctionResult('depositFee', [1000n]);
+  } };
+  const sender = makeDepositSender({ chainId: 31337, signer: { address: address('11') }, provider, outbox });
+  const intent = { actionId: 'deposit:fee', rollup: address('44'), depositRecipient: hash('55'),
+    tokenIndex: 0, amount: '9' };
+  await sender.send(intent);
+  assert.equal(sent[0].value, 1009n);
+  assert.equal(iface.parseTransaction(sent[0]).args.amount, 9n);
+  await sender.send({ ...intent, tokenIndex: 5 });
+  assert.equal(sent[1].value, 1000n);
+  assert.equal(calls[0].to.toLowerCase(), address('44'));
+  assert.equal(calls[0].data, iface.encodeFunctionData('depositFee', []));
+  // A rollup without the getter (deployed before the fee existed) charges nothing.
+  const legacy = makeDepositSender({ chainId: 31337, signer: { address: address('11') },
+    provider: { async call() { throw new Error('execution reverted'); } }, outbox });
+  await legacy.send(intent);
+  assert.equal(sent[2].value, 9n);
+});
+
 test('cast mktx --json returns the raw offline type-2 transaction expected by the outbox', t => {
   const binary = process.env.CAST_BIN || 'cast';
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'intmax-offline-mktx-'));

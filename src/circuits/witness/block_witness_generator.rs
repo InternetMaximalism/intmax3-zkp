@@ -7,7 +7,8 @@ use crate::{
         validity::block_hash_chain::{
             block_hash_chain_processor::BlockHashChainProcessorWitness,
             channel_state_message::ChannelStateMessageFields,
-            ext_public_state::ExtendedPublicState, posted_head::posted_block_hash_chain,
+            ext_public_state::ExtendedPublicState,
+            posted_head::{PostedHead, posted_block_hash_chain},
             update_channel_tree::channel_leaf_member_root,
         },
     },
@@ -558,7 +559,8 @@ pub struct BlockWitnessGenerator {
     /// equal the final `bp_sig_chain` (decision D3, small-block N-of-N Phase 4).
     pub bp_sig_events: Vec<BpSigEvent>,
     /// The head every signing block authorized: block number => IMCH digest
-    /// (`ChannelState::signing_digest()`) of the channel state its members N-of-N signed. One
+    /// (`ChannelState::signing_digest()`) of the channel state its members N-of-N signed, with
+    /// the deployment word of that state (hunt-2 T1-7; the seal covers both). One
     /// entry per block that transitions a channel leaf; no entry for a block that applies no
     /// member signature (registration, deposit-only and padding blocks). On a registered channel
     /// the entry is the digest of that block's `bp_sig_events` entry. The balance-only path of
@@ -570,7 +572,12 @@ pub struct BlockWitnessGenerator {
     /// sub-block through `IntmaxRollup.postBlockAndSubmitWithHeads`. `IntmaxRollup` seals with
     /// the calldata it is given and the validity circuit with the digest it recomputes, so a
     /// producer that posts anything but this value gets a batch no validity proof can finalize.
-    pub posted_head_digests: HashMap<BlockNumber, Bytes32>,
+    ///
+    /// SECURITY (hunt-2 T1-7): the deployment word is NOT posted. `IntmaxRollup` seals with its
+    /// own immutable `deploymentDigest`; the circuit, and this mirror, seal with the word inside
+    /// the signed head. A head signed for another Rollup therefore yields a chain this Rollup
+    /// never reaches, and the block cannot be finalized there.
+    pub posted_heads: HashMap<BlockNumber, PostedHead>,
     /// B-2: the `state_commitment_root` (= post-debit `BalanceState::h1()`, detail2 §C-7) to bind
     /// in the NEXT updating block's IMSB message, so the bp signs the genuine `hash(H1',
     /// tx_tree_root)` channelStateSig (structural atomicity D-3) instead of `hash(H1'=0,
@@ -600,6 +607,19 @@ pub struct BlockWitnessGenerator {
     /// exact block BEFORE it releases its signature. A generator that folded an unsigned event
     /// can never prove a validity span: `build_agg_sig_list_proof` refuses it.
     pub unsigned_staging: bool,
+    /// The deployment word of the head a block is projected to when NO co-signed state was
+    /// staged for it (the pre-Phase-6 projection below, where this generator signs locally
+    /// with the members' keys). Defaults to the local devnet digest, which is what the fixture
+    /// generators and forge tests need; a caller that posts such a block to a Rollup on another
+    /// chain (`wallet_core::build_channel_withdrawal` for the CLI `withdraw`) sets it to that
+    /// Rollup's `deployment_digest(chain id, rollup)`.
+    ///
+    /// SECURITY (hunt-2 T1-7): the validity circuit seals a signing block with this word and
+    /// `IntmaxRollup` seals with its own digest, so a wrong value here cannot be finalized on
+    /// the Rollup (fail closed); it can never make a head of another deployment acceptable.
+    /// A staged co-signed state (`next_channel_cosign`) always supersedes it with the word the
+    /// members actually signed.
+    pub unsigned_projection_deployment: Bytes32,
 }
 
 /// A wallet's co-signed channel state and the N real member cosignatures over its IMCH digest —
@@ -634,10 +654,11 @@ impl BlockWitnessGenerator {
             channel_registrations: Vec::new(),
             block_chain_witness: HashMap::new(),
             bp_sig_events: Vec::new(),
-            posted_head_digests: HashMap::new(),
+            posted_heads: HashMap::new(),
             next_imsb_state_commitment_root: None,
             next_channel_cosign: None,
             unsigned_staging: false,
+            unsigned_projection_deployment: crate::common::channel::devnet_deployment(),
         }
     }
 
@@ -1482,6 +1503,11 @@ impl BlockWitnessGenerator {
                     ChannelStateMessageFields::from_channel_state(&bundle.state)
                 }
                 // Pre-Phase-6 projection, kept because the checked-in fixture generators drive it.
+                //
+                // hunt-2 T1-7: this projection has no co-signed state to take a deployment from,
+                // so it names `unsigned_projection_deployment`: the local devnet digest unless
+                // the caller configured the Rollup it posts to. With a wrong word the seal
+                // differs from the Rollup's and the block cannot be finalized there.
                 None => ChannelStateMessageFields {
                     epoch: 0,
                     small_block_number: new_block_number.as_u64(),
@@ -1493,6 +1519,7 @@ impl BlockWitnessGenerator {
                     unallocated_confirmed_incoming: U256::default(),
                     prev_digest: Bytes32::default(),
                     state_version: new_block_number.as_u64(),
+                    deployment: self.unsigned_projection_deployment,
                 },
             };
             // `h2_tag` IS this block's tx root (channel.rs: "the own small block's tx_tree_root
@@ -1516,12 +1543,22 @@ impl BlockWitnessGenerator {
         // at the validity level) still transitions the leaf, so the circuit's formula seals it
         // with the digest of the default fields; mirror that too, so this generator's chain
         // equals `UpdateUserTree`'s `new_block_hash_chain` for every block it produces.
-        let posted_head_digest: Option<Bytes32> = signed_digest.or_else(|| {
-            let transitions_leaf = channel_opt.is_some_and(|channel| {
-                account_tree_for_proofs.get_leaf(channel.as_u64()).prev != new_block_number
+        //
+        // hunt-2 T1-7: the seal also carries the deployment word of the SAME fields the digest
+        // was computed from (`UpdateUserTree` and the circuit do exactly this), so the posted
+        // head is the pair.
+        let posted_head: Option<PostedHead> = signed_digest
+            .or_else(|| {
+                let transitions_leaf = channel_opt.is_some_and(|channel| {
+                    account_tree_for_proofs.get_leaf(channel.as_u64()).prev != new_block_number
+                });
+                transitions_leaf
+                    .then(|| channel_state_fields.signing_digest(channel_id, tx_tree_root))
+            })
+            .map(|digest| PostedHead {
+                digest,
+                deployment: channel_state_fields.deployment,
             });
-            transitions_leaf.then(|| channel_state_fields.signing_digest(channel_id, tx_tree_root))
-        });
 
         // Record the statement this block folds. The recorded gadget witnesses are exactly what
         // `FalconAggWitness { message, active }` consumes, so `build_agg_sig_list_proof` builds the
@@ -1800,12 +1837,12 @@ impl BlockWitnessGenerator {
         // mirror must take the same step with the same digest, or the generator's extended
         // state (the anchor of every later span, of the producer journal head and of the
         // balance provers' public-state updates) would diverge from the proof's and from L1's
-        // after the first signing block. `posted_head_digest` (computed above) is `Some` exactly
+        // after the first signing block. `posted_head` (computed above) is `Some` exactly
         // when a slot transitions the channel leaf, which is the circuit's `any_sign`.
         self.block_hash_chain =
-            posted_block_hash_chain(&block, self.block_hash_chain, posted_head_digest)?;
-        if let Some(digest) = posted_head_digest {
-            self.posted_head_digests.insert(new_block_number, digest);
+            posted_block_hash_chain(&block, self.block_hash_chain, posted_head)?;
+        if let Some(head) = posted_head {
+            self.posted_heads.insert(new_block_number, head);
         }
         self.blocks.push(block);
         self.block_number = new_block_number;
@@ -1816,9 +1853,17 @@ impl BlockWitnessGenerator {
     /// The head digest a block producer must post with block `block_number`
     /// (`IntmaxRollup.postBlockAndSubmitWithHeads`): `Some(IMCH digest)` for a block that applies
     /// a member signature, `None` for every other block (posted with a zero digest). See
-    /// [`Self::posted_head_digests`] (Immunefi #104962).
+    /// [`Self::posted_heads`] (Immunefi #104962).
     pub fn posted_head_digest(&self, block_number: BlockNumber) -> Option<Bytes32> {
-        self.posted_head_digests.get(&block_number).copied()
+        self.posted_heads.get(&block_number).map(|head| head.digest)
+    }
+
+    /// The head block `block_number` seals into the block hash chain: the digest of
+    /// [`Self::posted_head_digest`] with the deployment word of the signed head (hunt-2 T1-7).
+    /// A native mirror of the chain passes this to `posted_block_hash_chain`; only the digest
+    /// is posted to L1.
+    pub fn posted_head(&self, block_number: BlockNumber) -> Option<PostedHead> {
+        self.posted_heads.get(&block_number).copied()
     }
 
     pub fn get_send_status(
@@ -2249,11 +2294,26 @@ mod posted_head_chain_tests {
                 chain, plain,
                 "a signing block must not keep the unsealed hash"
             );
-            assert_eq!(chain, seal_posted_head(plain, signed_digest));
+            // hunt-2 T1-7: the seal carries the deployment word of the signed fields (the devnet
+            // digest on this fixture path), and the generator reports the pair it sealed with.
+            let deployment = crate::common::channel::devnet_deployment();
+            let head = generator.posted_head(block_number).expect("posted head");
+            assert_eq!(
+                head,
+                PostedHead {
+                    digest: signed_digest,
+                    deployment
+                }
+            );
+            assert_eq!(chain, seal_posted_head(plain, signed_digest, deployment));
+            assert_ne!(
+                chain,
+                seal_posted_head(plain, signed_digest, Bytes32::default()),
+                "another deployment word is another chain value"
+            );
             assert_eq!(
                 chain,
-                posted_block_hash_chain(&block, prev_state.block_hash_chain, Some(signed_digest))
-                    .unwrap()
+                posted_block_hash_chain(&block, prev_state.block_hash_chain, Some(head)).unwrap()
             );
             // ... and it is the value the validity circuit proves for this exact witness.
             assert_eq!(
@@ -2262,7 +2322,7 @@ mod posted_head_chain_tests {
                 "generator chain != circuit chain after signing block {block_number:?}"
             );
         }
-        assert_eq!(generator.posted_head_digests.len(), 2);
+        assert_eq!(generator.posted_heads.len(), 2);
     }
 
     #[test]
@@ -2313,7 +2373,7 @@ mod posted_head_chain_tests {
             chain,
             circuit_chain_after_last_block(&generator, &prev_state, true)
         );
-        assert!(generator.posted_head_digests.is_empty());
+        assert!(generator.posted_heads.is_empty());
     }
 
     /// The balance-only path of an unregistered channel carries dummy member witnesses and is
@@ -2335,9 +2395,16 @@ mod posted_head_chain_tests {
             generator.posted_head_digest(generator.block_number),
             Some(digest)
         );
+        // The default fields name no deployment (zero word); the circuit's formula seals with
+        // that same word, and so does the generator.
+        let head = PostedHead {
+            digest,
+            deployment: Bytes32::default(),
+        };
+        assert_eq!(generator.posted_head(generator.block_number), Some(head));
         assert_eq!(
             chain,
-            posted_block_hash_chain(&block, prev_state.block_hash_chain, Some(digest)).unwrap()
+            posted_block_hash_chain(&block, prev_state.block_hash_chain, Some(head)).unwrap()
         );
         // Not strict: the dummy member witnesses fail the N-of-N restatement by construction.
         assert_eq!(

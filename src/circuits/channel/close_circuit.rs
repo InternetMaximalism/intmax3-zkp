@@ -25,6 +25,13 @@
 //! digest the validity proof showed the registered members N-of-N signed for that block. See the
 //! mode selector in [`ChannelCloseCircuit::new`] for why this exists and why it is sound.
 //!
+//! DEPLOYMENT (hunt-2 T1-7). The IMCH preimage ends in the head's deployment word
+//! (`ChannelState::deployment` = `deployment_digest(chain id, Rollup)`), and the statement
+//! exposes that word as its last eight public inputs (limbs 103..111, 111 limbs in all) on the
+//! same wires that feed the keccak, in both modes. `ChannelSettlementVerifier` strict-binds them
+//! to the deployment digest the Manager injects, so a head that a sig-cluster signed with the
+//! same keys and the same channel id on another Rollup or chain does not close a channel here.
+//!
 //! CONSUMER RULE: a verifier that relies on "a close proof implies the N signatures" must require
 //! limbs 65..66 to be zero. `ChannelSettlementManager._checkCanonicalCloseMetadata` does; it may
 //! accept a nonzero value only together with the posted-head record check.
@@ -142,12 +149,21 @@ pub struct ChannelClosePublicInputsTarget {
     /// (they do not co-sign).
     pub delegate_count: Target,
     /// Multi-token (detail2 §N-6, TM-11): the fixed 92-word `keccak([IMTF, registry(10),
-    /// token_count, amounts(80)])` commitment to the per-token fund vector. Appended at the very
-    /// END of the close PI vector (limbs 95..103). Recomputed IN-CIRCUIT from the witnessed
+    /// token_count, amounts(80)])` commitment to the per-token fund vector. Appended after
+    /// `delegate_count` (limbs 95..103). Recomputed IN-CIRCUIT from the witnessed
     /// registry/count/amounts — the SAME wires that feed the signed H1 header (registry + count,
     /// TM-9) and the IMCH/TFD commitments (amounts), so the exposed digest cannot diverge from the
     /// member-signed state.
     pub token_funds_digest: Bytes32Target,
+    /// hunt-2 T1-7: the final state's deployment word, the LAST eight limbs (103..111).
+    ///
+    /// SECURITY: these wires are BOTH the tail of the IMCH preimage hashed into
+    /// `final_channel_state_digest` and public inputs. So the exposed word is the one inside the
+    /// head's digest: in signature mode the word the registered members N-of-N signed, in
+    /// posted-head mode the word of the digest L1 recorded for the block (which the validity
+    /// seal already tied to that Rollup). L1 strict-binds the limbs to its own deployment
+    /// digest in both modes; nothing here is conditioned on the mode.
+    pub deployment: Bytes32Target,
 }
 
 impl ChannelClosePublicInputsTarget {
@@ -184,6 +200,7 @@ impl ChannelClosePublicInputsTarget {
             member_count: u32_limb(builder),
             delegate_count: u32_limb(builder),
             token_funds_digest: Bytes32Target::new(builder, true),
+            deployment: Bytes32Target::new(builder, true),
         }
     }
 
@@ -209,6 +226,7 @@ impl ChannelClosePublicInputsTarget {
             vec![self.member_count],
             vec![self.delegate_count],
             self.token_funds_digest.to_vec(),
+            self.deployment.to_vec(),
         ]
         .concat();
         debug_assert_eq!(v.len(), CHANNEL_CLOSE_PUBLIC_INPUTS_LEN);
@@ -264,6 +282,8 @@ impl ChannelClosePublicInputsTarget {
         let delegate_count = values[cursor];
         cursor += 1;
         let token_funds_digest = Bytes32Target::from_slice(&values[cursor..cursor + BYTES32_LEN]);
+        cursor += BYTES32_LEN;
+        let deployment = Bytes32Target::from_slice(&values[cursor..cursor + BYTES32_LEN]);
         Self {
             channel_id,
             close_nonce,
@@ -285,6 +305,7 @@ impl ChannelClosePublicInputsTarget {
             member_count,
             delegate_count,
             token_funds_digest,
+            deployment,
         }
     }
 
@@ -341,6 +362,7 @@ impl ChannelClosePublicInputsTarget {
             .unwrap();
         self.token_funds_digest
             .set_witness(witness, value.token_funds_digest);
+        self.deployment.set_witness(witness, value.deployment);
     }
 }
 
@@ -773,6 +795,11 @@ where
         // h2_tag + split_u64(state_version) (detail2 §C-3). Multi-token (TM-11): the fund
         // segment is the FULL 80-limb `amounts[0..10]` vector (native `signing_digest` widened
         // it in place), whose slot 0 is the `channel_fund_amount` PI wire.
+        //
+        // SECURITY (hunt-2 T1-7): the preimage ends in the deployment word (limbs 139..147), fed
+        // from the `deployment` PUBLIC-INPUT wires. The digest therefore commits the exposed
+        // word, in both head-authentication modes, and L1 compares the exposed word with its
+        // own deployment digest. 588 bytes: five keccak blocks, as the 556-byte preimage was.
         let channel_fund_amounts_flat: Vec<Target> = channel_fund_amounts
             .iter()
             .flat_map(|amount| amount.to_vec())
@@ -792,6 +819,7 @@ where
             final_state_prev_digest.to_vec(),
             final_state_h2_tag.to_vec(),
             public_inputs.final_state_version.to_vec(),
+            public_inputs.deployment.to_vec(),
         ]
         .concat();
         let state_digest = Bytes32Target::from_slice(&builder.keccak256::<C>(&state_digest_inputs));
@@ -1552,6 +1580,7 @@ pub mod test_fixture {
                 .unwrap(),
             unallocated_confirmed_incoming: U256::zero(),
             prev_digest: Bytes32::from_u32_slice(&[4, 0, 0, 0, 0, 0, 0, 0]).unwrap(),
+            deployment: crate::common::channel::devnet_deployment(),
             digest: Bytes32::default(),
             member_signatures: vec![MemberSignature {
                 member_slot: 0,
@@ -1741,6 +1770,7 @@ pub mod test_fixture {
                 .unwrap(),
             unallocated_confirmed_incoming: U256::zero(),
             prev_digest: Bytes32::from_u32_slice(&[4, 0, 0, 0, 0, 0, 0, 0]).unwrap(),
+            deployment: crate::common::channel::devnet_deployment(),
             digest: Bytes32::default(),
             member_signatures: vec![MemberSignature {
                 member_slot: 0,
@@ -1865,6 +1895,7 @@ mod tests {
                 .unwrap(),
             unallocated_confirmed_incoming: U256::zero(),
             prev_digest: Bytes32::from_u32_slice(&[4, 0, 0, 0, 0, 0, 0, 0]).unwrap(),
+            deployment: crate::common::channel::devnet_deployment(),
             digest: Bytes32::default(),
             member_signatures: vec![MemberSignature {
                 member_slot: 0,
@@ -1973,6 +2004,71 @@ mod tests {
         assert_eq!(
             expected_commitment, native_commitment,
             "exposed member_set_commitment must equal close_member_set_commitment for N={member_count}"
+        );
+        // hunt-2 T1-7: the close statement names the closed head's deployment (limbs 103..111).
+        let limbs = proof.public_inputs.to_u64_vec();
+        assert_eq!(limbs.len(), 111);
+        let deployment = witness.close.final_channel_state.deployment;
+        assert_eq!(deployment, crate::common::channel::devnet_deployment());
+        assert_eq!(&limbs[103..111], &deployment.to_u64_vec()[..]);
+    }
+
+    /// hunt-2 T1-7: the `deployment` public input is the tail of the IMCH preimage of the closed
+    /// head. A prover that keeps the signed head (and its aggregation proof) but exposes another
+    /// deployment word, or none — what a close on a second Rollup would need — changes the
+    /// recomputed digest, which then is neither the exposed digest nor the aggregation's
+    /// message. A head re-worded for the other deployment is refused the same way (nobody
+    /// signed its digest). The honest side is asserted by `prove_and_verify_close_for`.
+    #[cfg_attr(debug_assertions, ignore = "run with --release")]
+    #[test]
+    fn channel_close_circuit_rejects_a_deployment_the_members_did_not_sign() {
+        let fx = fixture();
+        let witness = full_witness();
+        let mut honest = witness.close.to_public_inputs().unwrap();
+        honest.member_set_commitment = member_set_commitment_for_auth(&witness.member_auth);
+        assert_eq!(
+            honest.deployment,
+            witness.close.final_channel_state.deployment
+        );
+        let other = crate::common::channel::deployment_digest(
+            1,
+            crate::ethereum_types::address::Address::from_u32_slice(&[0x1111_1111; 5]).unwrap(),
+        );
+        for foreign in [other, Bytes32::default()] {
+            let mut tampered = honest.clone();
+            tampered.deployment = foreign;
+            let pw = fx.close_circuit.fill_witness(&tampered, &witness).unwrap();
+            let result = catch_unwind(AssertUnwindSafe(|| fx.close_circuit.data.prove(pw)));
+            assert!(
+                result.is_err() || result.unwrap().is_err(),
+                "a close statement must not name deployment {foreign} for a head signed for {}",
+                honest.deployment
+            );
+        }
+
+        // The head re-worded for the other deployment, with the signatures of the real head.
+        let mut reworded_state = witness.close.final_channel_state.clone();
+        reworded_state.deployment = other;
+        let reworded_state = reworded_state.with_computed_digest();
+        assert_ne!(
+            reworded_state.digest,
+            witness.close.final_channel_state.digest
+        );
+        let mut reworded = full_witness();
+        reworded.close = close_witness_for(reworded_state);
+        let mut reworded_pis = reworded.close.to_public_inputs().unwrap();
+        reworded_pis.member_set_commitment = member_set_commitment_for_auth(&reworded.member_auth);
+        assert_eq!(reworded_pis.deployment, other);
+        let refused = match fx.close_circuit.fill_witness(&reworded_pis, &reworded) {
+            Err(_) => true,
+            Ok(pw) => {
+                let result = catch_unwind(AssertUnwindSafe(|| fx.close_circuit.data.prove(pw)));
+                result.is_err() || result.unwrap().is_err()
+            }
+        };
+        assert!(
+            refused,
+            "a head re-worded for another deployment carries no N-of-N signature"
         );
     }
 
@@ -2154,7 +2250,7 @@ mod tests {
         assert_eq!(
             expected.len(),
             CHANNEL_CLOSE_PUBLIC_INPUTS_LEN,
-            "close PI is 103 limbs (incl. member_count + delegate_count + token_funds_digest)"
+            "close PI is 111 limbs (incl. member_count + delegate_count + token_funds_digest + deployment)"
         );
     }
 
@@ -2178,8 +2274,15 @@ mod tests {
 
     /// M-9 negative: bypass the native `CloseIntent::new` constructor and feed self-consistent
     /// public inputs directly to the circuit. None of the legacy coordinator metadata variants is
-    /// provable: nonce must equal the derived freeze nonce, snapshot is zero, and even a nonzero
-    /// burn hash paired with its correctly recomputed IMCL digest is rejected.
+    /// provable: nonce must equal the derived freeze nonce, and even a nonzero burn hash paired
+    /// with its correctly recomputed IMCL digest is rejected.
+    ///
+    /// `snapshot_medium_block_number` is no longer in this list. Since the posted-head mode
+    /// (Immunefi #104962) a nonzero value is not free metadata the circuit refuses: it is the
+    /// head-authentication mode selector, a public input that L1 strict-binds and checks against
+    /// its posted-head record (`_checkCanonicalCloseMetadata`). The statement it selects, and
+    /// what it does and does not prove, is pinned by
+    /// `posted_head_mode_closes_a_posted_head_without_the_withheld_signature`.
     #[cfg_attr(debug_assertions, ignore = "run with --release")]
     #[test]
     fn channel_close_circuit_rejects_noncanonical_close_metadata() {
@@ -2191,9 +2294,6 @@ mod tests {
         let mut bad_nonce = canonical.clone();
         bad_nonce.close_nonce += 1;
 
-        let mut bad_snapshot = canonical.clone();
-        bad_snapshot.snapshot_medium_block_number = 1;
-
         let mut bad_burn = canonical.clone();
         let mut burn_tx = witness.close.close_tx.clone();
         burn_tx.burn_tx_hash = Bytes32::from_u32_slice(&[9, 8, 7, 6, 0, 0, 0, 0]).unwrap();
@@ -2202,7 +2302,6 @@ mod tests {
 
         for (label, public_inputs) in [
             ("close_nonce", bad_nonce),
-            ("snapshot_medium_block_number", bad_snapshot),
             ("burn_tx_hash with matching IMCL", bad_burn),
         ] {
             let pw = fx
@@ -2843,9 +2942,11 @@ mod tests {
             ("memberCount", vec![pi.member_count]),
             ("delegateCount", vec![pi.delegate_count]),
             ("tokenFundsDigest", pi.token_funds_digest.to_vec()),
+            // hunt-2 T1-7: appended last; no earlier field moved.
+            ("deployment", pi.deployment.to_vec()),
         ];
         let expected_widths = [
-            1usize, 2, 2, 2, 2, 8, 8, 8, 8, 8, 8, 8, 2, 2, 8, 8, 8, 1, 1, 8,
+            1usize, 2, 2, 2, 2, 8, 8, 8, 8, 8, 8, 8, 2, 2, 8, 8, 8, 1, 1, 8, 8,
         ];
         for ((name, wires), width) in public_fields.iter().zip(expected_widths) {
             table.check(
@@ -3343,18 +3444,31 @@ mod tests {
             "the keccak relation itself is Environment.keccak",
         );
 
-        // .registerPublicInputs103 — :901, with the `PublicInputs.words` ORDER claim.
+        // hunt-2 T1-7: the deployment word is hashed where it is exposed — the last eight limbs
+        // of the 147-limb IMCH preimage ARE the `deployment` public-input wires. (The Lean model
+        // `CloseCircuit.lean` predates this field and the 111-limb statement; it needs the same
+        // revision.)
+        table.check(
+            "deploymentIsImchTail8",
+            "ChannelCloseCircuit::new IMCH preimage",
+            "connect",
+            p.state_digest_inputs.len() == 147
+                && view.same_slices(&p.state_digest_inputs[139..147], &pi.deployment.to_vec()),
+            "state_digest_inputs[139..147] are the deployment PI wires",
+        );
+
+        // .registerPublicInputs111 — with the `PublicInputs.words` ORDER claim.
         let expected_pi_order: Vec<Target> =
             public_fields.iter().flat_map(|(_, w)| w.clone()).collect();
         table.check(
-            "registerPublicInputs103",
-            "close_circuit.rs:901 / :174-199",
+            "registerPublicInputs111",
+            "ChannelCloseCircuit::new / ChannelClosePublicInputsTarget::to_vec",
             "public-inputs",
             expected_pi_order.len() == CHANNEL_CLOSE_PUBLIC_INPUTS_LEN
-                && CHANNEL_CLOSE_PUBLIC_INPUTS_LEN == 103
+                && CHANNEL_CLOSE_PUBLIC_INPUTS_LEN == 111
                 && view.public_inputs_are(&expected_pi_order)
-                && c.data.common.num_public_inputs == 103,
-            "the 103 registered wires are exactly the 20 fields in `PublicInputs.words` order",
+                && c.data.common.num_public_inputs == 111,
+            "the 111 registered wires are exactly the 21 fields in `PublicInputs.words` order",
         );
         table.note(
             "build",

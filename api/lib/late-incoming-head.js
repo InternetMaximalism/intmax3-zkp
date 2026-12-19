@@ -11,6 +11,12 @@
 //     signed head of the channel, and it equals `rollup.channelMemberSetCommitment(channelId)`.
 //     This is the only way to pay a delegate that joined on a signed head which never became the
 //     close head: it has no slot leaf under the closed H1.
+//     Since statement version 3 (hunt-2 T1-7) L1 ALSO requires limbs 67..75, the deployment word
+//     of that signed head, to equal its own deployment digest (and to be zero for a closed-head
+//     claim). That half is NOT mirrored here: this module compares the member set only, so a
+//     head signed on another Rollup or chain passes this pre-check and is refused by L1. The
+//     prepared artifact carries the word as `signedHeadDeployment` for a host that wants to
+//     compare it with `IntmaxRollup.deploymentDigest()` first.
 //
 // Which one a claim uses is decided where the recipient binding is built (the wallet opens the
 // closed head when it has the payee's slot, otherwise the signed head the payee joined on). This

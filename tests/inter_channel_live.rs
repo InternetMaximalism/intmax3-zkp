@@ -347,6 +347,57 @@ fn inter_channel_live_send_and_credit() {
         );
     }
 
+    // ---- NEGATIVE 1b (hunt-2 T1-7): the source head names ANOTHER deployment → gate rejects
+    //      (inv 0), although every other invariant holds. The head is the real debit head with
+    //      its deployment word changed and then N-of-N RE-SIGNED by A's real keys: exactly what a
+    //      sig-cluster that runs the same keys and channel id on a second Rollup holds. Its debit
+    //      can only be posted there, so a credit here would never be backed.
+    {
+        let other = intmax3_zkp::common::channel::deployment_digest(
+            1,
+            intmax3_zkp::ethereum_types::address::Address::from_hex(
+                "0x1111111111111111111111111111111111111111",
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            a_send.deployment, b.snapshot.state.deployment,
+            "both fixture channels live on the devnet deployment"
+        );
+        let mut foreign = a_send.clone();
+        foreign.deployment = other;
+        foreign.member_signatures.clear();
+        let foreign = co_sign_all(foreign.with_computed_digest(), &a.keys);
+        intmax3_zkp::wallet_core::verify_all_signatures(&a.record, &[], &foreign)
+            .expect("the foreign head is genuinely N-of-N signed by the source cluster");
+        let err = verify_inter_channel_credit_transition(
+            &b.snapshot.state,
+            &b.record,
+            &descriptor,
+            &foreign,
+            &a.record,
+            LEVEL,
+        )
+        .expect_err("a source head of another deployment MUST be rejected (inv 0)");
+        assert!(
+            err.to_string().contains("invariant 0"),
+            "refused for the deployment, not for something else: {err}"
+        );
+        // A source head that names no deployment is refused the same way.
+        let mut unnamed = a_send.clone();
+        unnamed.deployment = Bytes32::default();
+        let err = verify_inter_channel_credit_transition(
+            &b.snapshot.state,
+            &b.record,
+            &descriptor,
+            &unnamed.with_computed_digest(),
+            &a.record,
+            LEVEL,
+        )
+        .expect_err("a source head without a deployment MUST be rejected");
+        assert!(err.to_string().contains("invariant 0"), "{err}");
+    }
+
     // ---- NEGATIVE 2: wrong recipient_slot → gate rejects (inv 3). ----
     // Proves the receiver-delta pk_g binding: the delta was minted for B member 1, so claiming a
     // different recipient slot (whose pk_g differs) is rejected.

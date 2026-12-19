@@ -19,7 +19,7 @@ import {MockPinnedMleVerifierV2} from "./helpers/MockPinnedMleVerifierV2.sol";
 import {MockRollupRegistry} from "./CloseSettlementBase.sol";
 
 /// @notice Production-shape gas guard for the value-bearing Manager close path.
-/// @dev Uses the real 103-PI close proof of the generated close family (`close_intent_mle.json`,
+/// @dev Uses the real 111-PI close proof of the generated close family (`close_intent_mle.json`,
 ///      channel 1 of `close_lifecycle.json`, intent descriptor `close_intent.json`; the former
 ///      `pw_` close-intent fixture lost its producer in 909658b1) and the real pinned adapter. Only the three
 ///      unrelated statement adapters and finalized-root registry response are test doubles. The
@@ -53,6 +53,21 @@ contract ManagerCloseGasTest is Test {
 
     function unfreezeFromManager(uint32 channelId, uint64) external {
         delete _frozenGeneration[channelId];
+    }
+
+    /// Hunt-2 T1-1: the finalization-time re-check, cost-shaped like the production satellite.
+    function hasSignedHeadBacking(
+        address manager_,
+        uint32 channelId,
+        bytes32 settledTxChain,
+        bytes32 tokenFundsDigest,
+        bool requireCurrent
+    ) external view returns (bool) {
+        bytes32 key = keccak256(
+            abi.encode(bytes4(0x494d4241), block.chainid, address(this), address(rollup), manager_, channelId, settledTxChain, tokenFundsDigest)
+        );
+        return (_boundManager[channelId] == address(0) || _boundManager[channelId] == manager_)
+            && (!requireCurrent || _anchorPlusOne[key] >= _lastPostedBlock[channelId]);
     }
 
     function requireSignedHeadBacking(uint32 channelId, bytes32 settledTxChain, bytes32 tokenFundsDigest)

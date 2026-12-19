@@ -934,6 +934,14 @@ pub struct ManagerObservation {
     /// `cancelledCloseIntent(pending.closeIntentDigest)` (Immunefi #104992): the pending close
     /// has had its one cancel. False when no close is pending.
     pub pending_close_cancelled_once: bool,
+    /// Hunt-2 T1-1: whether the pending close's attested backing has processed every block the
+    /// channel has posted (`CloseFundingMaterializer.hasSignedHeadBacking(.., requireCurrent =
+    /// true)` over the pending close's settled chain and token-funds digest; the Manager's
+    /// `_pendingCloseBacking`). `Some(false)`: a block of the channel was posted after the close
+    /// was admitted, so `finalizeCloseGuarded` reverts `CloseBackingNotCurrent` and a strictly
+    /// newer backed head may replace the close even past its challenge deadline. `None`: no
+    /// close is pending, or the observation did not read it (treated as current: fail closed).
+    pub pending_close_backing_current: Option<bool>,
     pub block_timestamp: u64,
     pub pending: Option<ObservedPendingClose>,
     pub finalized: Option<ObservedFinalizedClose>,
@@ -2491,6 +2499,31 @@ fn prepare_bundle(
     let mle_artifact =
         validated_compact_mle_v2_fixture(MleStatement::Close, mle_json, &raw_inputs)?;
     let (expected, intent_json) = compare_close_public_inputs(&descriptor, &full, &raw_inputs)?;
+    // SECURITY (hunt-2 T1-7): limbs 103..111 are the deployment word of the head the close proof
+    // opens. `ChannelSettlementVerifier` strict-binds them to the deployment digest the Manager
+    // injects; this is the same comparison for the (chain id, Rollup) the bundle manifest names,
+    // made before anything is signed. A proof over a head of another Rollup or chain is refused
+    // here with a reason instead of on L1 with an opaque limb mismatch.
+    let proof_deployment = ChannelClosePublicInputs::from_u64_slice(&raw_inputs)
+        .map_err(|error| {
+            PublicClosePublisherError::Bundle(format!("parse close public inputs: {error}"))
+        })?
+        .deployment;
+    let manifest_rollup = rollup
+        .parse::<crate::ethereum_types::address::Address>()
+        .map_err(|error| {
+            PublicClosePublisherError::Bundle(format!("parse manifest.rollup: {error}"))
+        })?;
+    let manifest_deployment =
+        crate::common::channel::deployment_digest(manifest.chain_id, manifest_rollup);
+    if proof_deployment != manifest_deployment {
+        return Err(PublicClosePublisherError::Bundle(format!(
+            "the close proof names deployment {proof_deployment}, the manifest's chain {} / rollup \
+             {rollup} is deployment {manifest_deployment}; the signed head belongs to another \
+             deployment",
+            manifest.chain_id
+        )));
+    }
     if parsed_backing.channel_id.channel_id() != descriptor.channel_id {
         return Err(PublicClosePublisherError::Bundle(
             "backing public-input channelId differs from the signed close state".into(),
@@ -4700,7 +4733,14 @@ fn validate_manager_for_submit(
         // is gone on-chain (it left a rung landing there a zero-second response window), so a
         // check against it here would refuse a replacement the Manager admits. Every admitted
         // replacement gets `challengeDeadline >= now + min(challengePeriod, 3600)`.
-        if manager.block_timestamp > pending.challenge_deadline {
+        //
+        // Hunt-2 T1-1 exception, same as the Manager: a pending close whose backing is no longer
+        // current (a block of the channel was posted after it was admitted) can never finalize
+        // (`CloseBackingNotCurrent`) and stays replaceable by a strictly newer backed head at any
+        // time, its own deadline included. Only an observation that READ the backing as stale
+        // opens this; an unread one keeps the deadline bound.
+        let pending_is_stale = manager.pending_close_backing_current == Some(false);
+        if manager.block_timestamp > pending.challenge_deadline && !pending_is_stale {
             return Err(PublicClosePublisherError::Conflict(format!(
                 "newer public artifact arrived after the pending close's challenge deadline {}",
                 pending.challenge_deadline
@@ -4749,6 +4789,19 @@ fn validate_manager_for_finalize(
     if !pending_matches(pending, expected) {
         return Err(PublicClosePublisherError::Conflict(
             "pending close changed after proof submission; guarded finalizer will not be emitted"
+                .into(),
+        ));
+    }
+    // Hunt-2 T1-1: `_finalizeClose` reverts `CloseBackingNotCurrent` while a block the channel
+    // posted after this close was admitted is not processed by its backing. Never emit a
+    // finalizer that must revert (a reverted local transaction is a hard journal error). The
+    // state is not final: the block's removal (`rollbackPost`) makes the close current again,
+    // and otherwise a newer backed head replaces it, so this is reported and re-read next run.
+    if manager.pending_close_backing_current == Some(false) {
+        return Err(PublicClosePublisherError::Conflict(
+            "the pending close's backing is not current (CloseBackingNotCurrent): a block of the \
+             channel was posted after this close was admitted, so finalization would revert; \
+             the close must be replaced by a head whose backing processed that block"
                 .into(),
         ));
     }
@@ -6127,6 +6180,100 @@ fn advance_materialization<B: ClosePublisherBackend>(
     })
 }
 
+/// A guarded finalizer that was mined BEHIND a `cancelClose` is settled, not a fault (hunt-2 S1
+/// remedy 4c, E4-1).
+///
+/// `cancelClose` has no deadline, so it can land after the challenge deadline and ahead of this
+/// journal's `finalizeCloseGuarded`, which then reverts (`CloseNotActive`). The reverted receipt
+/// used to be a hard `Evidence` error on every run, with the signer lane still reserved, and the
+/// next freeze era stopped at "a prior-era guarded finalizer remains journaled". Nothing cleared
+/// either, so one cancel disabled the publisher and its signer for good.
+///
+/// The step is dropped here only when ALL of these hold, each read at the durable checkpoint:
+///   1. the Manager is not Closed, and the era the finalizer was authorized for is over: the
+///      request generation moved on, or the channel is Active again in the same generation (a
+///      pending close can only come back through a new request, which raises the generation);
+///   2. the exact journaled transaction has a canonical, finalized receipt from this signer to the
+///      Manager with status 0. Its nonce is consumed: those bytes can never execute again.
+/// Then the receipt is journaled (`superseded_confirmation`), the exact signer reservation is
+/// released, and the step is removed. The stale authorization stays; `pin_finalize_authorization`
+/// rotates it to the next era once no raw transaction exists.
+///
+/// SECURITY: this signs nothing and adopts nothing. A finalizer that is unmined, mined but not
+/// finalized, or successful is left to the existing code paths (which wait or refuse). A later
+/// era gets a fresh authorization bound to its own generation, as before.
+fn settle_finalizer_reverted_behind_cancel<B: ClosePublisherBackend>(
+    config: &PublicClosePublisherConfig,
+    backend: &mut B,
+    journal: &mut PublicationJournal,
+    manager: &ManagerObservation,
+    signer: &str,
+    chain_id: u64,
+    manager_address: &str,
+) -> Result<()> {
+    let (Some(step), Some(authorization)) = (
+        journal.finalize.clone(),
+        journal.finalize_authorization.clone(),
+    ) else {
+        return Ok(());
+    };
+    if journal.completed.is_some()
+        || journal.finalize_observation.is_some()
+        || step.confirmation.is_some()
+    {
+        return Ok(());
+    }
+    let era_over = manager.status != 2
+        && (manager.close_request_generation != authorization.close_request_generation
+            || manager.status == 0);
+    if !era_over {
+        return Ok(());
+    }
+    let ReceiptState::Finalized {
+        receipt,
+        confirmation,
+    } = inspect_receipt_by_hash(
+        backend,
+        &step.transaction.transaction_hash,
+        Some(signer),
+        Some(&step.transaction.target),
+        chain_id,
+        config.allow_unfinalized_devnet,
+        false,
+    )?
+    else {
+        return Ok(());
+    };
+    if receipt_status(&receipt)? {
+        // A successful finalizer with a Manager that is not Closed contradicts itself; leave it
+        // to the strict path, which reports it.
+        return Ok(());
+    }
+    if let Some(stored) = &step.superseded_confirmation {
+        validate_stored_confirmation(stored, &confirmation)?;
+    }
+    let reservation = close_signer_reservation(
+        chain_id,
+        signer,
+        &config.journal_path,
+        &journal.binding,
+        "finalize",
+        manager_address,
+        &authorization.calldata_hash,
+        Some(authorization.close_request_generation),
+    )?;
+    // The canonical-finalized revert is durable BEFORE the signer lease is released, and the
+    // lease is released before the step disappears: a crash at either boundary re-enters here.
+    let mut settled = step;
+    settled.superseded_confirmation = Some(confirmation);
+    journal.finalize = Some(settled);
+    write_journal(&config.journal_path, journal)?;
+    release_exact_signer_reservation(&config.signer_lock_root, &reservation)?;
+    journal.finalize = None;
+    write_journal(&config.journal_path, journal)?;
+    Ok(())
+}
+
 fn advance_with_backend<B: ClosePublisherBackend>(
     config: &PublicClosePublisherConfig,
     backend: &mut B,
@@ -6361,6 +6508,15 @@ fn advance_with_backend<B: ClosePublisherBackend>(
         &deployment,
         &prepared,
         config.allow_unfinalized_devnet,
+    )?;
+    settle_finalizer_reverted_behind_cancel(
+        config,
+        backend,
+        &mut journal,
+        &semantic_manager,
+        &signer,
+        prepared.chain_id,
+        &deployment.manager,
     )?;
     if semantic_manager.status == 1
         && semantic_manager
@@ -7954,6 +8110,57 @@ impl ClosePublisherBackend for CastCloseBackend {
         } else {
             false
         };
+        // Hunt-2 T1-1: the Manager's own `_pendingCloseBacking`, re-read from the same pinned
+        // block. The token-funds digest is the verifier's recompute over the stored vectors
+        // (words 19..=28 registry, 29 count, 9..=18 amounts of `getPendingClose()`), and the
+        // materializer answers for (manager, channel, settled chain = word 35, digest).
+        let pending_close_backing_current = if active {
+            let verifier = word_address(
+                &self.one_word(manager, "verifier()", block_number)?,
+                "manager.verifier",
+            )?;
+            let materializer = word_address(
+                &self.one_word(manager, "closeFundingMaterializer()", block_number)?,
+                "manager.closeFundingMaterializer",
+            )?;
+            let mut digest_call = selector("tokenFundsDigest(uint32[10],uint8,uint256[10])");
+            for word in words[19..=29].iter().chain(words[9..=18].iter()) {
+                digest_call.push_str(&hex::encode(word));
+            }
+            let digest = self.call_raw(&verifier, &digest_call, block_number)?;
+            if digest.len() != 32 {
+                return Err(PublicClosePublisherError::Evidence(
+                    "tokenFundsDigest did not return one ABI word".into(),
+                ));
+            }
+            // `channelId()` is a left-aligned bytes4; the materializer takes it as a uint32.
+            let channel_word = self.one_word(manager, "channelId()", block_number)?;
+            let mut channel_uint = [0u8; 32];
+            channel_uint[28..].copy_from_slice(&channel_word[..4]);
+            let mut manager_word = [0u8; 32];
+            manager_word[12..].copy_from_slice(
+                &decode_hex(manager, Some(20), "manager address")
+                    .map_err(PublicClosePublisherError::Evidence)?,
+            );
+            let mut current_flag = [0u8; 32];
+            current_flag[31] = 1;
+            let mut backing_call =
+                selector("hasSignedHeadBacking(address,uint32,bytes32,bytes32,bool)");
+            for word in [&manager_word, &channel_uint, &words[35]] {
+                backing_call.push_str(&hex::encode(word));
+            }
+            backing_call.push_str(&hex::encode(&digest));
+            backing_call.push_str(&hex::encode(current_flag));
+            let raw = self.call_raw(&materializer, &backing_call, block_number)?;
+            let word: [u8; 32] = raw.try_into().map_err(|_| {
+                PublicClosePublisherError::Evidence(
+                    "hasSignedHeadBacking did not return one ABI word".into(),
+                )
+            })?;
+            Some(word_bool(&word, "materializer.hasSignedHeadBacking")?)
+        } else {
+            None
+        };
         let pending = if active {
             let mut cursor = 1usize;
             let next_u64 = |cursor: &mut usize, what: &str| -> Result<u64> {
@@ -8117,6 +8324,7 @@ impl ClosePublisherBackend for CastCloseBackend {
             close_challenge_horizon,
             close_thaw_until,
             pending_close_cancelled_once,
+            pending_close_backing_current,
             block_timestamp: block.timestamp,
             pending,
             finalized,
@@ -8724,6 +8932,7 @@ mod tests {
             member_count: 2,
             delegate_count: 1,
             token_funds_digest,
+            deployment: crate::common::channel::devnet_deployment(),
         }
         .to_u64_vec();
         assert_eq!(public_inputs.len(), CHANNEL_CLOSE_PUBLIC_INPUTS_LEN);
@@ -8980,6 +9189,7 @@ mod tests {
             close_challenge_horizon: 2_000,
             close_thaw_until: 0,
             pending_close_cancelled_once: false,
+            pending_close_backing_current: None,
             block_timestamp: timestamp,
             pending: None,
             finalized: None,
@@ -8995,6 +9205,7 @@ mod tests {
             close_challenge_horizon: 2_000,
             close_thaw_until: 0,
             pending_close_cancelled_once: false,
+            pending_close_backing_current: None,
             block_timestamp: timestamp,
             pending: Some(ObservedPendingClose {
                 active: true,
@@ -9032,6 +9243,7 @@ mod tests {
             close_challenge_horizon: 0,
             close_thaw_until: 0,
             pending_close_cancelled_once: false,
+            pending_close_backing_current: None,
             block_timestamp: timestamp,
             pending: None,
             finalized: Some(ObservedFinalizedClose {
@@ -10049,6 +10261,70 @@ mod tests {
         assert!(validate_manager_for_submit(&early_past_deadline, &deployment, newer).is_err());
     }
 
+    /// Hunt-2 T1-1 (L1 rule 2 and 3): a pending close whose backing is not current can never
+    /// finalize (`CloseBackingNotCurrent`) and is replaceable by a strictly newer head past its
+    /// own deadline. The publisher must admit that replacement, must not emit a finalizer for
+    /// the stale close, and must keep the deadline bound whenever the backing was read as
+    /// current or was not read at all.
+    #[test]
+    fn a_stale_pending_close_is_replaceable_past_its_deadline_and_never_finalized() {
+        let fixture = fixture("stale-pending-backing");
+        let deployment = observed_deployment(&fixture);
+        let newer = &fixture.prepared.expected;
+        let mut older = newer.clone();
+        older.final_state_version -= 1;
+        older.close_intent_digest = repeated(0xd7);
+        older.final_channel_state_digest = repeated(0xd8);
+
+        // Replacement, far past the pending deadline.
+        let mut stale = pending(&older, 50_000, 9_000);
+        stale.pending_close_backing_current = Some(false);
+        assert_eq!(
+            validate_manager_for_submit(&stale, &deployment, newer)
+                .expect("a stale pending close is replaceable at any time"),
+            None
+        );
+        for read in [Some(true), None] {
+            let mut current = pending(&older, 50_000, 9_000);
+            current.pending_close_backing_current = read;
+            let error = validate_manager_for_submit(&current, &deployment, newer)
+                .expect_err("a current (or unread) pending close keeps its deadline bound");
+            assert!(
+                matches!(&error, PublicClosePublisherError::Conflict(message)
+                    if message.contains("pending close's challenge deadline 9000")),
+                "{error}"
+            );
+        }
+        // Staleness does not relax "strictly newer": the same or an older head is still refused.
+        let mut stale_newer_pending = pending(newer, 50_000, 9_000);
+        stale_newer_pending.pending_close_backing_current = Some(false);
+        assert!(validate_manager_for_submit(&stale_newer_pending, &deployment, &older).is_err());
+
+        // Finalization of our own pending close, past its deadline.
+        let mut own_stale = pending(newer, 9_001, 9_000);
+        own_stale.pending_close_backing_current = Some(false);
+        let error = validate_manager_for_finalize(&own_stale, newer, 1)
+            .expect_err("no finalizer is emitted for a close L1 would refuse");
+        assert!(
+            matches!(&error, PublicClosePublisherError::Conflict(message)
+                if message.contains("CloseBackingNotCurrent")),
+            "{error}"
+        );
+        // ... and before its deadline too: the refusal does not depend on the clock.
+        let mut own_stale_early = pending(newer, 8_000, 9_000);
+        own_stale_early.pending_close_backing_current = Some(false);
+        assert!(validate_manager_for_finalize(&own_stale_early, newer, 1).is_err());
+        for read in [Some(true), None] {
+            let mut own_current = pending(newer, 9_001, 9_000);
+            own_current.pending_close_backing_current = read;
+            assert_eq!(
+                validate_manager_for_finalize(&own_current, newer, 1)
+                    .expect("a current close finalizes after its deadline"),
+                None
+            );
+        }
+    }
+
     #[test]
     fn signer_lane_is_durable_before_offline_signing_and_sign_failure_releases_it() {
         let fixture = fixture("pre-sign-reservation");
@@ -10268,6 +10544,194 @@ mod tests {
             .expect("later signer work may proceed only after the loser is finalized");
         l1_signer_reservation::release(&fixture.config.signer_lock_root, &sibling)
             .expect("release sibling test lease");
+    }
+
+    /// hunt-2 S1 remedy 4c / E4-1: a cancel lands ahead of the broadcast finalizer. The reverted
+    /// finalizer is settled (journal step dropped, signer lane free) and the next freeze era is
+    /// served, instead of an error on every run and a signer blocked for good.
+    #[test]
+    fn finalizer_reverted_behind_a_cancel_is_settled_and_the_next_era_proceeds() {
+        let fixture = fixture("cancel-ahead-of-finalizer");
+        let mut backend = attested_backend(&fixture);
+        submit_and_confirm(&fixture, &mut backend);
+        make_finalize_eligible(&fixture, &mut backend);
+        assert!(matches!(
+            advance_with_backend(&fixture.config, &mut backend).expect("broadcast finalize"),
+            PublicCloseProgress::FinalizeBroadcast { .. }
+        ));
+        assert_eq!(backend.sign_count, 2);
+        let finalizer = backend.transaction(1);
+        let journal: PublicationJournal =
+            serde_json::from_slice(&fs::read(&fixture.config.journal_path).unwrap()).unwrap();
+        let authorization = journal
+            .finalize_authorization
+            .clone()
+            .expect("authorization");
+        let probe = |phase: &str| {
+            close_signer_reservation(
+                ANVIL_CHAIN_ID,
+                &backend.signer,
+                &fixture.config.journal_path,
+                &journal.binding,
+                phase,
+                &fixture.deployment.manager,
+                &journal.binding.submit_calldata_hash,
+                None,
+            )
+            .expect("probe reservation")
+        };
+        let sibling = probe("submit");
+        assert!(
+            l1_signer_reservation::claim(&fixture.config.signer_lock_root, &sibling).is_err(),
+            "the broadcast finalizer holds the signer lane"
+        );
+
+        // Block 13: cancelClose is mined first, the finalizer behind it reverts. Channel Active,
+        // same request generation, no pending close.
+        let cancel_block = block(13, 1_102);
+        backend.blocks.insert(13, cancel_block.clone());
+        let active = ManagerObservation {
+            status: 0,
+            current_close_freeze_nonce: fixture.prepared.expected.close_freeze_nonce,
+            close_request_generation: authorization.close_request_generation,
+            close_requested_at: 0,
+            close_challenge_horizon: 0,
+            close_thaw_until: cancel_block.timestamp + 21_600,
+            pending_close_cancelled_once: false,
+            pending_close_backing_current: None,
+            block_timestamp: cancel_block.timestamp,
+            pending: None,
+            finalized: None,
+        };
+        backend.managers.insert(13, active.clone());
+        let mut reverted = receipt_with_events(
+            &finalizer,
+            &backend.signer.clone(),
+            &cancel_block,
+            Vec::new(),
+        );
+        reverted["status"] = Value::String("0x0".into());
+        backend
+            .receipts
+            .insert(finalizer.transaction_hash.clone(), reverted);
+        backend.head = 13;
+
+        // No close is pending, so there is no step to take: a Conflict that names the state, NOT
+        // "transaction reverted" evidence, and the finalizer is gone from the journal.
+        let error = advance_with_backend(&fixture.config, &mut backend)
+            .expect_err("a cancelled close has nothing to finalize");
+        assert!(
+            matches!(&error, PublicClosePublisherError::Conflict(message) if message.contains("not ClosePending")),
+            "{error:?}"
+        );
+        let journal: PublicationJournal =
+            serde_json::from_slice(&fs::read(&fixture.config.journal_path).unwrap()).unwrap();
+        assert!(
+            journal.finalize.is_none(),
+            "the reverted finalizer is settled"
+        );
+        assert!(journal.finalize_observation.is_none());
+        assert_eq!(backend.sign_count, 2, "settling signs nothing");
+        l1_signer_reservation::claim(&fixture.config.signer_lock_root, &sibling)
+            .expect("the signer lane is free once the revert is canonical-finalized");
+        l1_signer_reservation::release(&fixture.config.signer_lock_root, &sibling)
+            .expect("release probe");
+
+        // Next freeze era (generation + 1, requested only): the same head is submitted again.
+        let next_block = block(14, 30_000);
+        backend.blocks.insert(14, next_block.clone());
+        let mut next = requested(&fixture.prepared.expected, next_block.timestamp);
+        next.close_request_generation = authorization.close_request_generation + 1;
+        next.close_challenge_horizon = 200_000;
+        backend.managers.insert(14, next);
+        backend.deployment.materializer_frozen_generation =
+            authorization.close_request_generation + 1;
+        backend.head = 14;
+        let progress = advance_with_backend(&fixture.config, &mut backend)
+            .expect("the next era is served, not refused for a journaled prior-era finalizer");
+        assert!(
+            matches!(progress, PublicCloseProgress::SubmitBroadcast { .. }),
+            "{progress:?}"
+        );
+        assert_eq!(backend.sign_count, 3);
+    }
+
+    /// The settle rule's refusal side: a finalizer that is NOT a canonical-finalized revert is
+    /// never dropped (unmined after a cancel; reverted while its own era is still pending).
+    #[test]
+    fn finalizer_is_kept_unless_its_revert_is_final_and_its_era_is_over() {
+        // (a) Cancel landed, finalizer not mined: the raw bytes still hold a live nonce.
+        let fixture_a = fixture("cancel-finalizer-unmined");
+        let mut backend = attested_backend(&fixture_a);
+        submit_and_confirm(&fixture_a, &mut backend);
+        make_finalize_eligible(&fixture_a, &mut backend);
+        assert!(matches!(
+            advance_with_backend(&fixture_a.config, &mut backend).expect("broadcast finalize"),
+            PublicCloseProgress::FinalizeBroadcast { .. }
+        ));
+        let cancel_block = block(13, 1_102);
+        backend.blocks.insert(13, cancel_block.clone());
+        backend.managers.insert(
+            13,
+            ManagerObservation {
+                status: 0,
+                current_close_freeze_nonce: fixture_a.prepared.expected.close_freeze_nonce,
+                close_request_generation: 1,
+                close_requested_at: 0,
+                close_challenge_horizon: 0,
+                close_thaw_until: 0,
+                pending_close_cancelled_once: false,
+                pending_close_backing_current: None,
+                block_timestamp: cancel_block.timestamp,
+                pending: None,
+                finalized: None,
+            },
+        );
+        backend.head = 13;
+        assert!(advance_with_backend(&fixture_a.config, &mut backend).is_err());
+        let journal: PublicationJournal =
+            serde_json::from_slice(&fs::read(&fixture_a.config.journal_path).unwrap()).unwrap();
+        assert!(
+            journal.finalize.is_some(),
+            "an unmined finalizer stays journaled"
+        );
+
+        // (b) Reverted, but the era it was signed for is still ClosePending with this close.
+        let fixture_b = fixture("finalizer-reverted-same-era");
+        let mut backend = attested_backend(&fixture_b);
+        submit_and_confirm(&fixture_b, &mut backend);
+        make_finalize_eligible(&fixture_b, &mut backend);
+        assert!(matches!(
+            advance_with_backend(&fixture_b.config, &mut backend).expect("broadcast finalize"),
+            PublicCloseProgress::FinalizeBroadcast { .. }
+        ));
+        let finalizer = backend.transaction(1);
+        let revert_block = block(13, 1_102);
+        backend.blocks.insert(13, revert_block.clone());
+        backend.managers.insert(
+            13,
+            pending(&fixture_b.prepared.expected, revert_block.timestamp, 1_100),
+        );
+        let mut reverted = receipt_with_events(
+            &finalizer,
+            &backend.signer.clone(),
+            &revert_block,
+            Vec::new(),
+        );
+        reverted["status"] = Value::String("0x0".into());
+        backend
+            .receipts
+            .insert(finalizer.transaction_hash.clone(), reverted);
+        backend.head = 13;
+        let error = advance_with_backend(&fixture_b.config, &mut backend)
+            .expect_err("a revert inside its own live era is still evidence of a fault");
+        assert!(
+            matches!(&error, PublicClosePublisherError::Evidence(message) if message.contains("reverted")),
+            "{error:?}"
+        );
+        let journal: PublicationJournal =
+            serde_json::from_slice(&fs::read(&fixture_b.config.journal_path).unwrap()).unwrap();
+        assert!(journal.finalize.is_some());
     }
 
     #[test]
@@ -10756,6 +11220,7 @@ mod tests {
                 close_challenge_horizon: 0,
                 close_thaw_until: 0,
                 pending_close_cancelled_once: false,
+                pending_close_backing_current: None,
                 block_timestamp: cancelled_block.timestamp,
                 pending: None,
                 finalized: None,

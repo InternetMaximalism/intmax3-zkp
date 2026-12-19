@@ -278,12 +278,13 @@ contract CloseLifecycleE2ETest is CloseE2EBase {
         // REAL close intent (every field is a proved public input) + canonical compact V2 proof.
         ChannelSettlementManager.CloseIntent memory intent = _closeIntentFromDescriptor(cij);
         bytes memory closeProof = FixtureLib.parseCompactProofV2(_closeMleJson());
-        // Multitoken Phase 5b: the regenerated close fixture carries the 103-limb multi-token PI
-        // vector (tokenFundsDigest at limbs 95..103, §N-6) — anything else is a stale fixture.
+        // The close fixture carries the 111-limb close PI vector (tokenFundsDigest at limbs
+        // 95..103, §N-6; deployment digest at limbs 103..111, hunt-2 T1-7) — anything else is a
+        // stale fixture.
         assertEq(
             vm.parseJsonStringArray(_closeMleJson(), ".proof.publicInputs").length,
-            103,
-            "close fixture must carry the 103-limb multi-token close PI vector (stale fixture -- regenerate)"
+            111,
+            "close fixture must carry the 111-limb close PI vector (stale fixture -- regenerate)"
         );
         manager.submitCloseIntent(intent, closeProof);
         vm.warp(block.timestamp + CHALLENGE_PERIOD + 1);

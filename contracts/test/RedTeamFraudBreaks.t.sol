@@ -272,7 +272,8 @@ contract RedTeamFraudBreaksTest is Test {
             new MockPinnedMleVerifierV2(31337),
             R,
             0.1 ether,
-            0.001 ether
+            0.001 ether,
+            0
         );
         r.setKzgVerifier(BlobKZGVerifierExt(address(new TestProofDaVerifier())));
         r.setBlockProducer(submitter, true);
@@ -378,7 +379,8 @@ contract RedTeamFraudBreaksTest is Test {
             new MockPinnedMleVerifierV2(31337),
             R0,
             0.1 ether,
-            0.001 ether
+            0.001 ether,
+            0
         );
         r.setKzgVerifier(BlobKZGVerifierExt(address(new TestProofDaVerifier())));
         r.setBlockProducer(submitter, true);
@@ -554,7 +556,8 @@ contract RedTeamFraudBreaksTest is Test {
             new MockPinnedMleVerifierV2(31337),
             bytes32(0),
             0.1 ether,
-            0.001 ether
+            0.001 ether,
+            0
         );
         // This regression isolates the MLE verdict; ProofDaRollup exercises the production DA
         // satellite with the same pre-timeout conviction route.
@@ -620,7 +623,8 @@ contract RedTeamFraudBreaksTest is Test {
             new MockPinnedMleVerifierV2(31337),
             bytes32(0),
             0.1 ether,
-            0.001 ether
+            0.001 ether,
+            0
         );
         r.setKzgVerifier(BlobKZGVerifierExt(address(new TestProofDaVerifier())));
         r.setBlockProducer(submitter, true);
@@ -689,9 +693,12 @@ contract RedTeamFraudBreaksTest is Test {
         );
         bytes32 blockHash = keccak256(packed);
         // Immunefi #104962: a sub-block that names a signer is sealed with the head digest it
-        // is posted with ("IMPH" || blockHash || headDigest); one that names none is not.
+        // is posted with ("IMPH" || blockHash || headDigest || deploymentDigest); one that names
+        // none is not. The last word is the Rollup's own immutable (hunt-2 T1-7).
         if (!PostedHeads.namesSigner(batch[0])) return blockHash;
-        return keccak256(abi.encodePacked(bytes4(0x494d5048), blockHash, PostedHeads.mockDigest(batch[0])));
+        return keccak256(
+            abi.encodePacked(bytes4(0x494d5048), blockHash, PostedHeads.mockDigest(batch[0]), r.deploymentDigest())
+        );
     }
 
     // ── BLS12-381 helpers (only the precompiles Foundry 1.5.x actually provides) ──

@@ -70,7 +70,8 @@ contract AuditFixCSMCancelRefreezePoCTest is CloseSettlementBase {
             new MockPinnedMleVerifierV2(1),
             GENESIS_ROOT,
             0.1 ether,
-            0.001 ether
+            0.001 ether,
+            0
         );
         rollup.setKzgVerifier(BlobKZGVerifierExt(address(new TestProofDaVerifier())));
         rollup.setBlockProducer(bp, true);
@@ -95,7 +96,9 @@ contract AuditFixCSMCancelRefreezePoCTest is CloseSettlementBase {
         // Era 1: alice freezes B before B_6 lands and submits H_5 after the grace period.
         vm.prank(alice);
         bMgr.requestClose(0, 0);
-        _expectPostReverts(B, ROOT2, abi.encodeWithSelector(CloseFundingMaterializer.ChannelExitAlreadyFrozen.selector));
+        // Hunt-2 T1-1: the freeze no longer refuses B_6 at once (it is journaled until
+        // `frozenPostDeadline`); in this file's scenario the producer simply has not posted it.
+        // `AuditFixCFMPostDuringFreeze.t.sol` covers the post inside the freeze.
 
         vm.warp(vm.getBlockTimestamp() + GRACE);
         ChannelSettlementManager.CloseIntent memory h5 = _h5();
@@ -254,7 +257,13 @@ contract AuditFixCSMCancelRefreezePoCTest is CloseSettlementBase {
     {
         return CloseTestLib.proofWithLimbs(
             verifier.expectedCancelCloseLimbs(
-                CHANNEL_ID, digest, bMgr.registeredMemberSetCommitment(), closeVersion, revived, revivedDigest
+                CHANNEL_ID,
+                digest,
+                bMgr.registeredMemberSetCommitment(),
+                closeVersion,
+                revived,
+                revivedDigest,
+                bMgr.deploymentDigest()
             )
         );
     }

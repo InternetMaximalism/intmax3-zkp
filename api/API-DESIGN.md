@@ -379,12 +379,23 @@ Requires extending `build_inter_channel_send` to handle `Vec<TransferEntry>`.
 ```
 POST /api/v1/channel/{ch}/inter-channel/send
 Request:  { debitPayload, transferDescriptor }
-Response: { sourceHead: <Snapshot>, destSnapshot: <Snapshot> }
+Response: { sourceHead: <Snapshot>, destSnapshot: null,
+            credit: { status: "pending" | "imported", destinationChannelId, txHash, sourceBlockNumber },
+            blockReceipt, liveReceipt }
 ```
 
-**Crash recovery:** the native two-channel commit retains both the destination's signed
-`incoming_inter_transfer.json` and immutable `incoming_inter_transfer_recovery.json` (source
-channel, original producer request ID, debit payload and descriptor). A destination-only head
+Since 2026-12-18 the send returns once the SOURCE debit is durable and its block is admitted by
+the block producer. The destination imports the credit later (A17): its sig-cluster signs the
+import only after its own signer reads on L1 that the source block is posted
+(`IntmaxRollup.postedHeadDigest`). There is no destination snapshot at send time. An identical
+retry returns the journaled response with the current `credit.status`.
+
+**Crash recovery:** phase 1 leaves the destination a pending-credit package and a handoff record
+(`pending_inter_credits/<txHash>.json`, `<txHash>.handoff.json`); `POST …/inter-channel/receive`
+(and the host's periodic sweep) resumes from those alone. Once the destination has signed, its
+commit retains both the signed `incoming_inter_transfer.json` and the immutable
+`incoming_inter_transfer_recovery.json` (source channel, original producer request ID, debit
+payload and descriptor). A destination-only head
 flush replays the exact producer admission and source live settlement, obtains the retained source
 proof, receives it into destination backing, and installs the destination's exact-head exit kit
 before binding or publishing the two credit states. It needs neither new channel signatures nor
@@ -404,8 +415,11 @@ Conflicting recovery copies are retained and refused, never guessed or silently 
 
 **Current status:**
 - wallet_core: `build_inter_channel_credit(...)` — implemented
-- CLI: handled inside `cosign-inter-transfer` (credit leg)
-- The receive side is currently implicit — the co-signer applies the credit during `cosignInterTransfer`.
+- CLI: `cosign-inter-credit <pending_credit.json> [--source-block=<n>]`, run in the DESTINATION
+  channel after the source block is posted on L1 (exit status 3 while it is not; idempotent)
+- API: `POST /api/v1/channel/{destination}/inter-channel/receive` imports every pending credit that
+  is importable now and reports the rest (`awaiting_source`, `awaiting_post`, `importing`). The
+  request body is ignored: nothing a caller sends is an input of the credit gate.
 
 **API implementation:**
 For the API, this remains internal to the co-signer for now. If channels span multiple co-signers in the future, this becomes a separate endpoint:
@@ -1170,8 +1184,16 @@ A6 importSnapshot
 ```
 POST /api/v1/channel/{ch}/inter-channel/send
 Request:  { debitPayload, transferDescriptor }
-Response: { sourceHead: <Snapshot>, destSnapshot: <Snapshot> }
+Response: { sourceHead: <Snapshot>, destSnapshot: null,
+            credit: { status: "pending" | "imported", destinationChannelId, txHash, sourceBlockNumber },
+            blockReceipt, liveReceipt }
 ```
+
+Since 2026-12-18 the send returns once the SOURCE debit is durable and its block is admitted by
+the block producer. The destination imports the credit later (A17): its sig-cluster signs the
+import only after its own signer reads on L1 that the source block is posted
+(`IntmaxRollup.postedHeadDigest`). There is no destination snapshot at send time. An identical
+retry returns the journaled response with the current `credit.status`.
 
 ---
 

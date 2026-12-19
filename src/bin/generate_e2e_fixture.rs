@@ -240,12 +240,12 @@ fn main() -> anyhow::Result<()> {
     // digest through `postBlockAndSubmitWithHeads`. This fixture's block is all-padding, so it
     // carries no head digest and its chain value is the plain block hash; the consumer
     // (`MleFinalizeE2E.t.sol`) posts it without a digest. Assert that rather than assume it.
-    let head_digest = generator.posted_head_digest(block_number);
+    let posted_head = generator.posted_head(block_number);
     assert!(
-        head_digest.is_none() && block.key_ids.iter().all(|&key_id| key_id == 0),
+        posted_head.is_none() && block.key_ids.iter().all(|&key_id| key_id == 0),
         "the e2e fixture block must not apply a member signature (it is posted without a head digest)"
     );
-    let recomputed = posted_block_hash_chain(block, Bytes32::default(), head_digest)?;
+    let recomputed = posted_block_hash_chain(block, Bytes32::default(), posted_head)?;
     assert_eq!(
         recomputed.to_string(),
         vpis.final_block_chain.to_string(),

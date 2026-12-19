@@ -19,7 +19,8 @@ contract AuditFixRollupDepositTest is Test {
             new MockPinnedMleVerifierV2(31337),
             bytes32(0),
             0.1 ether,
-            0.001 ether
+            0.001 ether,
+            0
         );
         vm.deal(depositor, 100 ether);
     }
@@ -61,7 +62,9 @@ contract AuditFixRollupDepositTest is Test {
         assertEq(rollup.depositCount(), 0);
     }
 
-    /// The largest representable amount and the smallest nonzero amount stay accepted.
+    /// The largest representable amount and the smallest nonzero amount stay accepted by the
+    /// AMOUNT bounds. This rollup is deployed with `depositFee == 0`; what a 1-wei deposit costs
+    /// on a deployment with a fee (hunt-2 DUST) is pinned in `DepositFeeDustQueue.t.sol`.
     function test_boundaryAmounts_accepted() public {
         uint256 maxAmount = type(uint64).max;
         vm.startPrank(depositor);

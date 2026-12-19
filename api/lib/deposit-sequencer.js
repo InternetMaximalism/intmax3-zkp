@@ -173,6 +173,70 @@ async function journal(entry, withLock) {
   });
 }
 
+// ── hunt-2 "dust" (T1-1 variant B, E6-2) ─────────────────────────────────────────────────────
+// `IntmaxRollup.deposit` is permissionless and accepts 1 wei. Journaling each deposit as its own
+// producer block put one L1 posting round per deposit in front of the next channel sub-block, so
+// K dust deposits delayed every channel's block by K rounds (enough to outlast a close timer).
+// Deposits no channel of this relay imports are therefore journaled as RUNS: one keyless block
+// for up to DEPOSIT_BATCH_MAX consecutive deposits, and a run opens a block only when
+//   (a) a deposit to one of this relay's channels is waiting behind it (index order forces it), or
+//   (b) the producer has no block that is not yet finalized on L1 (the run is then the only block
+//       of the next validity candidate), or
+//   (c) its oldest deposit has waited DEPOSIT_JOURNAL_MAX_DEFER_MS (default 1 h), or
+//   (d) the daemon runs no resident validity prover (nothing to bound against).
+// So dust adds at most one block per validity candidate, plus one per defer interval, whatever K
+// is. What it still costs: the validity prover spends one recursive step per deposit leaf (inside
+// one block), and a deposit to a relay channel behind K dust deposits waits for ceil(K / max)
+// blocks. Deposits to this relay's own channels are unchanged (one block each: the import's exit
+// kit names that block).
+const DEPOSIT_BATCH_MAX = Math.max(1, Math.min(128, Number(process.env.DEPOSIT_BATCH_MAX || 128)));
+const DEPOSIT_JOURNAL_MAX_DEFER_MS = Number(process.env.DEPOSIT_JOURNAL_MAX_DEFER_MS || 3600_000);
+
+// The consecutive pending deposits from `index` on that no channel of this relay imports.
+function strangerRun(state, recipients, index) {
+  const run = [];
+  for (let i = index; run.length < DEPOSIT_BATCH_MAX; i++) {
+    const entry = state.pending[i];
+    if (!entry || recipients.has(entry.recipient)) break;
+    run.push(entry);
+  }
+  return run;
+}
+
+async function strangersMayOpenABlock(state, recipients, run) {
+  const last = run[run.length - 1].index;
+  // (a) a deposit of one of this relay's channels is queued behind the run.
+  if (Object.values(state.pending).some(entry => entry.index > last && recipients.has(entry.recipient))) return true;
+  const oldest = run[0];
+  if (!oldest.deferredSince) oldest.deferredSince = Date.now();
+  if (Date.now() - oldest.deferredSince >= DEPOSIT_JOURNAL_MAX_DEFER_MS) return true;   // (c)
+  let validity;
+  try { validity = await producer.validityStatus(); }
+  catch (error) {
+    if (error && error.code === 'validity_not_configured') return true;                  // (d)
+    return false; // a transient L1 read-back failure of the daemon: decide at the next pass
+  }
+  if (validity.candidate) return false;
+  return Number(validity.finalizedBlockNumber) === Number((await producer.status()).blockNumber); // (b)
+}
+
+// Journal a run of such deposits as ONE producer block.
+async function journalRun(run, withLock) {
+  const ch = cli.CHANNELS.find(c => fs.existsSync(cli.wc(c, 'channel_backing.json')));
+  await withLock(ch, async () => {
+    const requests = [];
+    for (const entry of run) {
+      // The CLI verifies each deposit on chain synchronously: yield between them so a full run
+      // does not stall the relay's other requests.
+      await new Promise(resolve => setImmediate(resolve));
+      cli.cli(ch, ['inspect-l1-deposit', entry.txHash, cli.RPC, 'sequencer_deposit.json', '--journal-only', String(entry.index)]);
+      requests.push(cli.readJson(cli.wc(ch, 'sequencer_deposit.json')));
+    }
+    if (requests.length === 1) await producer.postDeposit(requests[0]);
+    else await producer.postDepositBatch(requests);
+  });
+}
+
 async function consumed(index) {
   return Number((await producer.status()).nextDepositIndex) > index;
 }
@@ -245,6 +309,23 @@ function run(withLock) {
       const entry = state.pending[index];
       if (index < next) console.error(`[deposit-sequencer] deposit #${index} ${entry.txHash} was consumed by the producer but not credited yet; retrying its import`);
       const ch = recipients.get(entry.recipient);
+      if (ch === undefined && index === next) {
+        const batch = strangerRun(state, recipients, index);
+        if (!(await strangersMayOpenABlock(state, recipients, batch))) {
+          writeState(state); // keeps `deferredSince`
+          break;
+        }
+        await journalRun(batch, withLock);
+        if (!(await consumed(batch[batch.length - 1].index))) {
+          throw new Error(`deposits #${index}..#${batch[batch.length - 1].index} were journaled but the producer did not consume them`);
+        }
+        for (const done of batch) {
+          state.outcomes[done.txHash.toLowerCase()] = { index: done.index, journaled: true, at: Date.now() };
+          delete state.pending[done.index];
+        }
+        writeState(state);
+        continue;
+      }
       const outcome = ch === undefined ? { index, journaled: true } : await credit(ch, entry, withLock);
       if (outcome.error) {
         console.error(`[deposit-sequencer] deposit #${index} ${entry.txHash} is not credited: ${outcome.error}`);

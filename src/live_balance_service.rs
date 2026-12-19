@@ -1700,6 +1700,7 @@ impl LiveBalanceService {
                 })?;
                 verify_proposed_successor_shape(successor, self.disk.channel_id)?;
                 if successor.prev_digest != previous.digest
+                    || successor.deployment != previous.deployment
                     || successor.h2_tag != Bytes32::default()
                     || successor.close_freeze_nonce != previous.close_freeze_nonce
                     || successor.epoch
@@ -2257,6 +2258,8 @@ impl LiveBalanceService {
                 is_single_delegate_add(pinned_record, &signed_snapshot.record)?;
             }
             if signed_snapshot.state.prev_digest != previous.digest
+                // hunt-2 T1-7: every successor names its predecessor's deployment.
+                || signed_snapshot.state.deployment != previous.deployment
                 || signed_snapshot.state.close_freeze_nonce != previous.close_freeze_nonce
                 || signed_snapshot.state.epoch != previous.epoch.checked_add(1).ok_or_else(|| {
                     LiveBalanceServiceError::InvalidRequest("channel epoch overflow".into())
@@ -2875,6 +2878,8 @@ impl LiveBalanceService {
             ));
         }
         if fund_import_state.prev_digest != prev.digest
+            || fund_import_state.deployment != prev.deployment
+            || destination_snapshot.state.deployment != prev.deployment
             || fund_import_state.epoch != prev.epoch + 1
             || fund_import_state.small_block_number != prev.small_block_number + 1
             || fund_import_state.balance_state.state_version != prev.balance_state.state_version + 1
@@ -4034,6 +4039,14 @@ fn verify_record_and_head_continuity(
         ));
     }
     if let Some(old) = old_head {
+        // SECURITY (hunt-2 T1-7): one live balance lifetime follows one channel of one
+        // deployment. A head that names another Rollup or chain is not a later head of the
+        // pinned one, however its counters compare.
+        if new_head.deployment != old.deployment {
+            return Err(LiveBalanceServiceError::InvalidRequest(
+                "signed channel head names another deployment than the pinned head".into(),
+            ));
+        }
         if new_head.close_freeze_nonce != old.close_freeze_nonce
             || new_head.epoch <= old.epoch
             || new_head.small_block_number <= old.small_block_number
@@ -5207,3 +5220,9 @@ mod retained_pre_receive_tests {
         fs::remove_dir_all(dir).unwrap();
     }
 }
+
+// Regression tests for the exit-kit anchor rule (hunt-2 T1-4 / T1-6); a child of this module
+// because they drive the service's proving paths.
+#[cfg(test)]
+#[path = "exit_kit_anchor_tests.rs"]
+mod exit_kit_anchor_tests;

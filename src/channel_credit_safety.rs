@@ -177,7 +177,12 @@ impl ChannelCreditBounds {
         self.validate_for(prev)?;
         let (next_active, next_tokens) = checked_layout(next)?;
         validate_plaintext_cells(owned_next, next_active, next_tokens)?;
-        if next.channel_id != prev.channel_id || next.prev_digest != prev.digest {
+        // hunt-2 T1-7: a child names its parent's deployment. A successor that re-points the
+        // channel at another Rollup or chain is not a child of the authenticated predecessor.
+        if next.channel_id != prev.channel_id
+            || next.prev_digest != prev.digest
+            || next.deployment != prev.deployment
+        {
             return Err(CreditSafetyError::SuccessorMismatch);
         }
         let prev_tokens = prev.balance_state.token_count as usize;
@@ -419,6 +424,7 @@ mod tests {
             shared_native_nullifier_root: Bytes32::default(),
             unallocated_confirmed_incoming: U256::from(0u64),
             prev_digest: Bytes32::default(),
+            deployment: crate::common::channel::devnet_deployment(),
             digest: U256::from(1u64).into(),
             member_signatures: vec![],
         }
@@ -438,6 +444,31 @@ mod tests {
 
     fn wide_fund() -> U256 {
         U256::from(u64::MAX) + U256::from(100u64)
+    }
+
+    /// hunt-2 T1-7: a successor that names another deployment (or none) is not a child of the
+    /// authenticated predecessor, whatever its `prev_digest` says.
+    #[test]
+    fn a_successor_of_another_deployment_is_not_a_child() {
+        let prev = state(U256::from(100u64));
+        let bounds = ChannelCreditBounds::bootstrap(&prev, &OwnedPlaintexts::new()).unwrap();
+        let honest = child(&prev, &[(0, 0), (2, 0)]);
+        assert_eq!(honest.deployment, prev.deployment);
+        bounds
+            .advance_authenticated(&prev, &honest, &OwnedPlaintexts::new())
+            .expect("a child of the same deployment advances");
+        for word in [
+            crate::common::channel::deployment_digest(1, Address::default()),
+            Bytes32::default(),
+        ] {
+            let mut foreign = honest.clone();
+            foreign.deployment = word;
+            assert_ne!(foreign.deployment, prev.deployment);
+            assert_eq!(
+                bounds.advance_authenticated(&prev, &foreign, &OwnedPlaintexts::new()),
+                Err(CreditSafetyError::SuccessorMismatch)
+            );
+        }
     }
 
     #[test]

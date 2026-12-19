@@ -20,7 +20,8 @@ contract BondHarness is IntmaxRollup {
             new MockPinnedMleVerifierV2(31337),
             bytes32(0),
             base,
-            perPost
+            perPost,
+            0
         )
     {}
 
@@ -372,7 +373,8 @@ contract PostingBondLifecycleTest is Test {
             new MockPinnedMleVerifierV2(31337),
             genesis,
             BASE,
-            PER_POST
+            PER_POST,
+            0
         );
         rollup.setKzgVerifier(BlobKZGVerifierExt(address(new TestProofDaVerifier())));
         rollup.setBlockProducer(poster, true); // permissioned posting

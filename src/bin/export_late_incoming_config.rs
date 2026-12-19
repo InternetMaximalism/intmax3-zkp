@@ -2,8 +2,9 @@
 //! cargo run --release --features authenticated-tail-receive --bin export_late_incoming_config --
 //! balance_vd.bin output.json
 //!
-//! The statement is version 2 (67 limbs, Immunefi #105082): ONE circuit serves both the
-//! closed-head claim and the claim whose recipient binding opens another N-of-N signed head, so
+//! The statement is version 3 (75 limbs; Immunefi #105082, hunt-2 T1-7): ONE circuit serves both
+//! the closed-head claim and the claim whose recipient binding opens another N-of-N signed head
+//! (whose member set and deployment the statement names in limbs 58..66 and 67..75), so
 //! this is the only late-incoming config to deploy and pin (`lateIncomingMleVerifier`). The
 //! circuit embeds four verifier keys: Balance (checked against the file given), Spend, the late
 //! recipient binding and the signed-head circuit over the Falcon aggregation key. Every one is
@@ -57,10 +58,10 @@ fn main() -> Result<()> {
     );
     ensure!(
         late.data.common.num_public_inputs == LATE_INCOMING_PUBLIC_INPUTS_LEN,
-        "late-incoming statement is not the 67-limb version-2 layout"
+        "late-incoming statement is not the 75-limb version-3 layout"
     );
     eprintln!(
-        "late-incoming statement v2: {} public inputs, degree 2^{}",
+        "late-incoming statement v3: {} public inputs, degree 2^{}",
         late.data.common.num_public_inputs,
         late.data.common.degree_bits()
     );

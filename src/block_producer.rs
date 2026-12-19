@@ -264,6 +264,12 @@ pub(crate) fn verify_delegates_appended(
     Ok(())
 }
 
+/// Upper bound of L1 deposits one keyless deposit block may fold
+/// ([`ProductionBlockProducer::produce_deposit_batch_block`]). The validity prover spends one
+/// recursive deposit step per leaf, so this bounds the proving time one block can add to a
+/// candidate; it is not a circuit or L1 limit.
+pub const MAX_DEPOSITS_PER_BLOCK: usize = 128;
+
 /// Public fields copied from one canonical L1 `Deposited` event. The producer assigns the
 /// monotone deposit index and containing block number itself; accepting either from a caller would
 /// let an API request fork the deposit hash chain from the journaled head.
@@ -433,6 +439,112 @@ impl ProductionBlockProducer {
         }
         *self = candidate;
         Ok(deposit)
+    }
+
+    /// Seal several consecutive L1 deposits in ONE dedicated, keyless block.
+    ///
+    /// SECURITY (hunt-2 T1-1 variant B / E6-2, "dust"): `IntmaxRollup.deposit` is permissionless
+    /// and accepts 1 wei, and [`Self::produce_deposit_block`] spends one producer block, hence one
+    /// L1 posting round, per deposit. K dust deposits therefore put K rounds in front of the next
+    /// channel sub-block. Folding a run of deposits into one block makes that cost one round per
+    /// run. Nothing about a single deposit is relaxed: every request must carry the producer's
+    /// next index, and after EACH leaf the Rust chain must equal the `depositHashChain` the same
+    /// L1 receipt emitted, so the block ends exactly at an L1 pending-chain checkpoint
+    /// (`IntmaxRollup` records one per deposit). All leaves get this block's number, which is the
+    /// value a later Balance receive uses, exactly as for a one-deposit block. The whole batch is
+    /// applied to a scratch copy and installed only if every request reconciles.
+    pub fn produce_deposit_batch_block(
+        &mut self,
+        requests: &[ProductionDepositRequest],
+        timestamp: u64,
+    ) -> Result<Vec<Deposit>, ProductionBlockProducerError> {
+        if requests.is_empty() || requests.len() > MAX_DEPOSITS_PER_BLOCK {
+            return Err(ProductionBlockProducerError::InvalidRegistration(format!(
+                "a deposit batch block carries 1..={MAX_DEPOSITS_PER_BLOCK} deposits, got {}",
+                requests.len()
+            )));
+        }
+        if timestamp <= self.last_timestamp() {
+            return Err(ProductionBlockProducerError::WalletAuthorization(format!(
+                "deposit block timestamp {timestamp} must be greater than the committed timestamp {}",
+                self.last_timestamp()
+            )));
+        }
+
+        let mut candidate = self.clone();
+        for request in requests {
+            if request.recipient == Bytes32::default() {
+                return Err(ProductionBlockProducerError::InvalidRegistration(
+                    "deposit recipient must be non-zero".to_string(),
+                ));
+            }
+            if request.deposit_index != candidate.witness.deposit_counts {
+                return Err(ProductionBlockProducerError::WalletAuthorization(format!(
+                    "L1 deposit index {} is stale or skipped; producer expects {}",
+                    request.deposit_index, candidate.witness.deposit_counts
+                )));
+            }
+            candidate.witness.add_deposit(
+                request.depositor,
+                request.recipient,
+                request.token_index,
+                request.amount,
+                request.aux_data,
+            )?;
+        }
+        let first_leaf = candidate.witness.deposit_tree.len();
+        let mut running_chain = candidate.witness.deposit_hash_chain;
+        candidate
+            .witness
+            .add_block(0, &[], timestamp, Bytes32::default())?;
+        let leaves = candidate.witness.deposit_tree.leaves();
+        let sealed = leaves.get(first_leaf..).unwrap_or_default().to_vec();
+        if sealed.len() != requests.len() {
+            return Err(ProductionBlockProducerError::Witness(
+                BlockWitnessGeneratorError::InvalidRequest(format!(
+                    "deposit batch block committed {} leaves for {} requests",
+                    sealed.len(),
+                    requests.len()
+                )),
+            ));
+        }
+        for (deposit, request) in sealed.iter().zip(requests) {
+            if deposit.depositor != request.depositor
+                || deposit.recipient != request.recipient
+                || deposit.deposit_index.as_u64() != request.deposit_index
+                || deposit.token_index != request.token_index
+                || deposit.amount != request.amount
+                || deposit.aux_data != request.aux_data
+                || deposit.block_number.as_u64() != candidate.block_number()
+            {
+                return Err(ProductionBlockProducerError::Witness(
+                    BlockWitnessGeneratorError::InvalidRequest(
+                        "sealed deposit differs from the canonical request".to_string(),
+                    ),
+                ));
+            }
+            running_chain = deposit.hash_with_prev_hash(running_chain);
+            if running_chain != request.expected_deposit_hash_chain {
+                return Err(ProductionBlockProducerError::WalletAuthorization(format!(
+                    "L1 depositHashChain {} of deposit {} does not match the Rust block's {}",
+                    request.expected_deposit_hash_chain, request.deposit_index, running_chain
+                )));
+            }
+        }
+        if candidate.witness.deposit_hash_chain != running_chain {
+            return Err(ProductionBlockProducerError::Witness(
+                BlockWitnessGeneratorError::InvalidRequest(
+                    "deposit batch block sealed a different deposit hash chain".to_string(),
+                ),
+            ));
+        }
+        if candidate.holds_any_local_signing_keys() {
+            return Err(ProductionBlockProducerError::InvalidRegistration(
+                "deposit production unexpectedly retained a local signing key".to_string(),
+            ));
+        }
+        *self = candidate;
+        Ok(sealed)
     }
 
     /// Verify the wallet's real N-of-N signatures, attach them to the transfer descriptor, and
@@ -1101,6 +1213,27 @@ impl ProductionBlockProducer {
                 "co-signed state's balance_state belongs to a different channel".to_string(),
             ));
         }
+        // SECURITY (hunt-2 T1-7): this block seals the chain with the head's deployment word,
+        // and `IntmaxRollup` seals with its own. A head that names no deployment, or another
+        // one than this channel's committed head, yields a block no validity proof can finalize
+        // on the Rollup this producer serves; journaling it would stall every later block.
+        // (The producer core does not know its Rollup; `BlockProducerService::pin_deployment`
+        // adds the comparison with the configured one.)
+        if signed_state.deployment == Bytes32::default() {
+            return Err(ProductionBlockProducerError::WalletAuthorization(
+                "co-signed state names no deployment".to_string(),
+            ));
+        }
+        if let Some(previous) = self.channel_heads.get(&channel) {
+            if signed_state.deployment != previous.deployment {
+                return Err(ProductionBlockProducerError::WalletAuthorization(format!(
+                    "channel {} state names deployment {}, its committed head names {}",
+                    channel.as_u64(),
+                    signed_state.deployment,
+                    previous.deployment
+                )));
+            }
+        }
         if timestamp <= self.last_timestamp() {
             return Err(ProductionBlockProducerError::WalletAuthorization(format!(
                 "block timestamp {timestamp} must be greater than the committed timestamp {}",
@@ -1254,6 +1387,18 @@ impl ProductionBlockProducer {
         })?;
         self.channel_records.insert(channel, new_record.clone());
         Ok(())
+    }
+
+    /// The deployment word of every committed channel head (hunt-2 T1-7), for the service's
+    /// startup check that a replayed journal belongs to the Rollup it is now configured for.
+    pub fn channel_head_deployments(&self) -> Vec<(ChannelId, Bytes32)> {
+        let mut heads: Vec<_> = self
+            .channel_heads
+            .iter()
+            .map(|(&channel_id, state)| (channel_id, state.deployment))
+            .collect();
+        heads.sort_by_key(|(channel_id, _)| channel_id.as_u64());
+        heads
     }
 
     pub fn channel_heads(&self) -> Vec<ProductionChannelHead> {

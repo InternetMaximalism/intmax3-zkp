@@ -20,7 +20,8 @@ contract FrozenPostRollupHarness is IntmaxRollup {
             new MockPinnedMleVerifierV2(31337),
             bytes32(0),
             0.1 ether,
-            0.001 ether
+            0.001 ether,
+            0
         )
     {}
 
@@ -122,6 +123,9 @@ contract FrozenChannelBatchPostTest is Test {
 
         managerA.requestClose();
         assertEq(materializer.frozenGeneration(CHANNEL_A), 1, "A is frozen");
+        // Hunt-2 T1-1: a frozen channel still takes posts until `frozenPostDeadline`; this test
+        // is about the state after that window, where the old refusal is unchanged.
+        vm.warp(materializer.frozenPostDeadline(CHANNEL_A) + 1);
 
         IntmaxRollup.SubBlock[] memory mixed = new IntmaxRollup.SubBlock[](2);
         mixed[0] = _subBlock(CHANNEL_A, 2);
@@ -170,6 +174,9 @@ contract FrozenChannelBatchPostTest is Test {
         // While A is frozen the unsigned block still posts; a signed one is still refused.
         managerA.requestClose();
         assertEq(materializer.frozenGeneration(CHANNEL_A), 1, "A is frozen");
+        // Hunt-2 T1-1: a frozen channel still takes posts until `frozenPostDeadline`; this test
+        // is about the state after that window, where the old refusal is unchanged.
+        vm.warp(materializer.frozenPostDeadline(CHANNEL_A) + 1);
         empty[0] = _unsignedSubBlock(CHANNEL_A, 3);
         _post(empty);
         assertEq(rollup.blockNumber(), 3, "an unsigned block posts past the freeze");

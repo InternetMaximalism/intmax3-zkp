@@ -20,6 +20,7 @@ const { bootstrapTokenRegistry } = require('../common/token-registry');
 const log = require('../common/log');
 const alert = require('../common/alert');
 const { makeRuntime, makeLock } = require('./loop');
+const { importPendingInterCredits } = require('./inter-credit');
 
 const DEFAULT_COSIGNER_BODY_LIMIT = 1024 * 1024;
 const COSIGNER_ROUTE_RE = /^\/api\/v1\/channel\/(\d+)\/(cosign|cosign-refresh|inter-channel\/send|burn\/cosign|close\/claim|snapshot)$/;
@@ -365,8 +366,11 @@ async function main() {
   // --- timer tick: derive settle_due / pw_finalize_due from tickets + on-chain deadlines ---
   async function tick() {
     if (!chainReadiness.isReady()) return;
-    for (const { runtime, lock, store } of runtimes.values()) {
+    for (const { runtime, lock, store, ch } of runtimes.values()) {
       if (store.get('chainSafetyHalt')) continue;
+      // Inter-channel credits addressed to this channel (hunt-2 T1-5): present each pending
+      // package to the CLI again; it signs only once it reads the source block as posted on L1.
+      await lock(() => importPendingInterCredits({ ch, cli, log }));
       const fw = store.findTicket((t) => t.type === 'full_withdrawal' && t.status === 'close_submitted_finalizable');
       if (fw) await lock(() => runtime.dispatch({ source: 'timer', kind: 'settle_due', closeIntentDigest: fw.params && fw.params.closeIntentDigest }));
       const pw = store.findTicket((t) => t.type === 'partial_withdrawal' && t.status === 'settle_finalizable');

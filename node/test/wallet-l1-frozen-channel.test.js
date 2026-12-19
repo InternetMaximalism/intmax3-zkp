@@ -1,9 +1,14 @@
 'use strict';
-// M7 liveness gap (2): a validity candidate that still carries a sub-block of a channel the
-// Manager has frozen or materialized can never post (contracts/test/FrozenChannelBatchPost.t.sol),
-// and the producer journal cannot drop that block (tests/block_producer_service.rs). The L1
-// publish step must refuse with an operator-readable error BEFORE any transaction, not revert on
-// L1 and retry forever.
+// M7 liveness gap (2) and hunt-2 T1-1 (off-chain half). IntmaxRollup reverts a batch on a
+// sub-block whose `recordPost` the close materializer refuses: for good when the channel has
+// EXITED, and for a FROZEN channel only while L1 does not take its posts (after its post window;
+// always on a materializer deployed before hunt-2). The producer journal cannot drop a committed
+// block (tests/block_producer_service.rs). So the L1 publish step
+//   * publishes a frozen channel's block whenever L1 accepts it (it asks L1 with an eth_call of
+//     recordPost as the rollup); a freeze alone withholds nothing any more,
+//   * refuses with an operator-readable error BEFORE any transaction when L1 refuses it, and
+//     watches a frozen-and-refused candidate until the freeze lifts.
+// In this harness `l1[channel].postRefused = true` models an L1 that refuses the frozen post.
 const test = require('node:test'), assert = require('node:assert/strict');
 const fs = require('node:fs'), path = require('node:path'), vm = require('node:vm');
 const source = fs.readFileSync(path.join(__dirname, '../../api/lib/wallet-l1.js'), 'utf8');
@@ -18,7 +23,7 @@ const plain = value => JSON.parse(JSON.stringify(value));
 function runner({ l1 = {}, settlement = true, subBlocks = [{ channelId: 7 }, { channelId: 9 }], timers = null, thawUntil = 0, publishError = null } = {}) {
   const id = '0x' + '12'.repeat(32);
   const posting = { receipt: { candidateId: id, initialBlockNumber: 4, finalBlockNumber: 4 + subBlocks.length }, subBlocks };
-  const casts = []; let published = false; let publishes = 0; const written = {};
+  const casts = [], probes = []; let published = false; let publishes = 0; const written = {};
   const cli = { REPO: '/repo', WORK: '/work', RPC: 'http://localhost:8558', chainId: () => 31337, CHANNELS: [7, 9],
     rollupOf: () => ROLLUP, wc: (ch, name) => `/work/ch${ch}/` + name, DEVNET_CHAIN_ID: 31337,
     readJson(file) {
@@ -30,6 +35,17 @@ function runner({ l1 = {}, settlement = true, subBlocks = [{ channelId: 7 }, { c
     writeJson(file, value) { written[file] = JSON.parse(JSON.stringify(value)); },
     sh(bin, args) {
       if (bin === 'cast' && args[0] === 'call') {
+        if (args[2].startsWith('recordPost')) {
+          // The postability probe: eth_call of recordPost(channel, block) AS THE ROLLUP.
+          assert.equal(args[1], MATERIALIZER);
+          assert.deepEqual(plain(args.slice(5, 7)), ['--from', ROLLUP], 'the probe is sent as the rollup');
+          probes.push([Number(args[3]), Number(args[4])]);
+          const answers = l1[Number(args[3])] || {};
+          if (answers.probeError) throw Object.assign(new Error('cast call failed'), { stderr: answers.probeError });
+          if (answers.exited) throw Object.assign(new Error('cast call failed'), { stderr: 'server returned an error response: error code 3: execution reverted, data: "0x93914da9"' });
+          if (answers.frozen && answers.postRefused) throw Object.assign(new Error('cast call failed'), { stderr: 'server returned an error response: error code 3: execution reverted, data: "0x13d6fe1a"' });
+          return '0x\n';
+        }
         if (args[2].startsWith('closeThawUntil')) {
           assert.equal(args[1], MANAGER_A, 'the thaw deadline is read from the channel\'s bound manager');
           return String(thawUntil) + '\n';
@@ -65,16 +81,35 @@ function runner({ l1 = {}, settlement = true, subBlocks = [{ channelId: 7 }, { c
     return require(name);
   } });
   return { run: () => module.exports.publish(7), scan: () => module.exports.frozenChannelsInCandidate(7, posting), casts, state: () => ({ published }),
-    id, publishes: () => publishes, withheld: () => plain(module.exports.withheldCandidate(7)), written };
+    id, publishes: () => publishes, withheld: () => plain(module.exports.withheldCandidate(7)), written, probes };
 }
 // Let the promise chain of a fired watch (publish queue -> publish -> acknowledgement) settle.
 const settle = async () => { for (let i = 0; i < 50; i++) await new Promise(resolve => setImmediate(resolve)); };
 
-test('a candidate carrying a frozen channel sub-block is refused before any L1 transaction', async () => {
-  const r = runner({ l1: { 7: { manager: MANAGER_A, frozen: 1 } } });
+test('a frozen channel whose post L1 accepts is published at once: a freeze alone withholds nothing', async () => {
+  const timers = [];
+  const r = runner({ l1: { 7: { manager: MANAGER_A, frozen: 1 } }, timers });
+  assert.deepEqual(plain(r.scan()), [], 'L1 takes the post: not reported');
+  await r.run();
+  assert.deepEqual(r.state(), { published: true });
+  assert.equal(r.publishes(), 1);
+  assert.equal(r.withheld(), null);
+  assert.equal(timers.length, 0, 'no watch is armed');
+  assert.deepEqual(r.probes[0], [7, 5], 'L1 was asked about the frozen channel\'s own block');
+});
+
+test('an RPC failure of the postability probe is neither "accepted" nor "refused"', async () => {
+  const r = runner({ l1: { 7: { manager: MANAGER_A, frozen: 1, probeError: 'error sending request: connection refused' } } });
+  await assert.rejects(r.run(), /cast call failed/);
+  assert.deepEqual(r.state(), { published: false });
+  assert.equal(r.withheld(), null);
+});
+
+test('a candidate carrying a frozen channel sub-block L1 refuses is refused before any L1 transaction', async () => {
+  const r = runner({ l1: { 7: { manager: MANAGER_A, frozen: 1, postRefused: true } } });
   await assert.rejects(r.run(), (error) => {
     assert.equal(error.code, 'VALIDITY_CANDIDATE_CONTAINS_FROZEN_CHANNEL_BLOCK');
-    assert.match(error.message, /can never post: channel 7 is frozen on L1 \(ChannelExitAlreadyFrozen; blocks 5\)/);
+    assert.match(error.message, /cannot post now: channel 7 is frozen on L1 \(ChannelExitAlreadyFrozen; blocks 5\)/);
     assert.match(error.message, /cancel the pending close/);
     assert.deepEqual(plain(error.frozenChannels), [{ channelId: 7, blocks: [5], state: 'frozen', revert: 'ChannelExitAlreadyFrozen', frozenGeneration: '1' }]);
     return true;
@@ -89,8 +124,14 @@ test('an exited channel is reported as permanently unpostable', async () => {
   const r = runner({ l1: { 7: { manager: MANAGER_A, exited: exit, frozen: 3 } }, subBlocks: [{ channelId: 9 }, { channelId: 7 }, { channelId: 7 }] });
   const stuck = r.scan();
   assert.deepEqual(plain(stuck), [{ channelId: 7, blocks: [6, 7], state: 'exited', revert: 'ChannelAlreadyExited', materializedChannelExit: exit }]);
-  await assert.rejects(r.run(), /permanently unpostable/);
+  await assert.rejects(r.run(), (error) => {
+    assert.equal(error.code, 'VALIDITY_CANDIDATE_CONTAINS_EXITED_CHANNEL_BLOCK');
+    assert.match(error.message, /permanently unpostable/);
+    return true;
+  });
   assert.deepEqual(r.state(), { published: false });
+  assert.equal(r.withheld(), null, 'an exited channel is not watched: nothing can lift it');
+  assert.deepEqual(r.probes, [], 'the exit is read from the materializer view; no probe is needed');
 });
 
 test('a bound but active channel, or an unbound channel, publishes as before', async () => {
@@ -104,7 +145,7 @@ test('a bound but active channel, or an unbound channel, publishes as before', a
 });
 
 test('without any settlement stack on this rollup nothing is read and publication proceeds', async () => {
-  const r = runner({ settlement: false, l1: { 7: { manager: MANAGER_A, frozen: 1 } } });
+  const r = runner({ settlement: false, l1: { 7: { manager: MANAGER_A, frozen: 1, postRefused: true } } });
   await r.run();
   assert.deepEqual(r.casts, []);
   assert.deepEqual(r.state(), { published: true });
@@ -114,7 +155,7 @@ test('without any settlement stack on this rollup nothing is read and publicatio
 // can post the block the cancelled freeze withheld. That is a fund-safety assumption of the
 // Manager, so the relay must do it by itself, not wait for an operator.
 test('a candidate withheld by a close freeze is republished by itself once cancelClose thaws the channel', async () => {
-  const timers = [], l1 = { 7: { manager: MANAGER_A, frozen: 1 } };
+  const timers = [], l1 = { 7: { manager: MANAGER_A, frozen: 1, postRefused: true } };
   const r = runner({ l1, timers, thawUntil: 1_900_000_000 });
   await assert.rejects(r.run(), (error) => {
     assert.equal(error.code, 'VALIDITY_CANDIDATE_CONTAINS_FROZEN_CHANNEL_BLOCK');
@@ -150,7 +191,7 @@ test('a candidate withheld by a close freeze is republished by itself once cance
 });
 
 test('a channel frozen again before the post landed keeps the watch; a channel that exited ends it', async () => {
-  const timers = [], l1 = { 7: { manager: MANAGER_A, frozen: 1 } };
+  const timers = [], l1 = { 7: { manager: MANAGER_A, frozen: 1, postRefused: true } };
   const r = runner({ l1, timers });
   await assert.rejects(r.run());
   // Thawed at the tick, frozen again by the time the candidate is re-checked for publication.
@@ -171,7 +212,7 @@ test('a channel frozen again before the post landed keeps the watch; a channel t
 });
 
 test('a failed republish inside the thaw is retried at the slower retry interval, never in a tight loop', async () => {
-  const timers = [], l1 = { 7: { manager: MANAGER_A, frozen: 1 } };
+  const timers = [], l1 = { 7: { manager: MANAGER_A, frozen: 1, postRefused: true } };
   // A thaw deadline far in the future: the retry budget is the thaw window.
   const r = runner({ l1, timers, thawUntil: 9_999_999_999, publishError: 'blob transaction underpriced' });
   await assert.rejects(r.run());

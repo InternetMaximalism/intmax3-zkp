@@ -15,7 +15,7 @@ import {SimpleERC20, ReentrantHookERC20, SenderFeeERC20} from "./tokens/TestToke
 ///         token (TM-16), the Rust↔Solidity token_funds_digest shared vector, and ERC-20 payout
 ///         reentrancy.
 /// @dev Mock-MLE-verified (verdict=true) like the main manager suite: these tests exercise the
-///      REAL 103/50-limb strict binding + the manager's per-token accounting, not the WHIR crypto.
+///      REAL 111/50-limb strict binding + the manager's per-token accounting, not the WHIR crypto.
 contract MultiTokenSettlementTest is CloseSettlementBase {
     SimpleERC20 internal tokenA; // base token index 55
     uint32 internal constant TOKEN_A = 55;

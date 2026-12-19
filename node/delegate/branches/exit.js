@@ -13,6 +13,7 @@
 
 const dsm = require('../state-machine');
 const { participantCloseActionId, buildParticipantCloseProof } = require('../participant-close');
+const { attemptStaleCloseCancel, isHeadNotBackableYet } = require('../cancel-close');
 const wire = require('../../common/wire');
 
 const CLOSE_PHASES = Object.freeze({
@@ -81,6 +82,11 @@ async function selectReadyCloseHead(ctx, acceptedHead, proof) {
   } catch (error) {
     latestError = error;
   }
+  // hunt-2 S1 remedy 4b / E4-4b: only "this head is not backable on L1 yet" justifies closing an
+  // older head. A transient failure of the check (RPC error, a durable head that moved during the
+  // read, ChannelThawing) says nothing about the newest head; falling back on it froze the channel
+  // on a STALE head although the newest one was closable. Retry on the next tick instead.
+  if (!isHeadNotBackableYet(latestError)) throw latestError;
   if (!snapshotVault || typeof snapshotVault.load !== 'function'
       || !backingVault || typeof backingVault.loadVerified !== 'function') throw latestError;
   let snapshot = snapshotVault.load(acceptedHead.digest);
@@ -2422,6 +2428,11 @@ async function onRecoveryTick(_event, ctx) {
   if (phase === CLOSE_PHASES.FINALIZED || ctx.store.get('channelFinalized')) {
     await attemptRecovery(ctx);
   } else if (phase === CLOSE_PHASES.SUBMITTED || phase === CLOSE_PHASES.FINALIZE_BROADCAST) {
+    // hunt-2 T1-2: a close on an OLDER head submitted by someone else, while our newest co-signed
+    // head is not backable, is answered with a cancel (the only answer there is). A backable
+    // newest head is left to the publisher below, which replaces the stale close.
+    const cancel = await attemptStaleCloseCancel(ctx, reconciled);
+    if (cancel.cancelled) return;
     await attemptPublicClosePublication(ctx);
   } else if (phase === CLOSE_PHASES.REQUESTED) {
     await attemptPublicClosePublication(ctx);

@@ -35,7 +35,8 @@ contract RedTeamRound3Test is CloseSettlementBase {
                 manager.registeredMemberSetCommitment(),
                 closeFinalStateVersion,
                 request.revivedStateVersion,
-                request.revivedChannelStateDigest
+                request.revivedChannelStateDigest,
+                manager.deploymentDigest()
             )
         );
     }

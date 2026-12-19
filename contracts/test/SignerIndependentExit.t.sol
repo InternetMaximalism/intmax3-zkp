@@ -71,6 +71,9 @@ contract ExitRollupHarness {
 }
 
 contract ExitManagerHarness {
+    /// Hunt-2 T1-1: `freezeFromManager` reads both to set the post window of the freeze.
+    uint64 public constant GRACE_BEFORE_PROCESS_SECS = 600;
+    uint64 public constant challengePeriod = 1 days;
     bytes4 public immutable channelId;
     address public immutable registry;
     address public immutable closeFundingMaterializer;
@@ -212,6 +215,9 @@ contract SignerIndependentExitTest is Test {
 
     function test_freezeRejectsPost_cancelExactGenerationRestoresPosting() external {
         manager.requestClose();
+        // Hunt-2 T1-1: a frozen channel still takes posts until `frozenPostDeadline`; this test
+        // is about the state after that window, where the old refusal is unchanged.
+        vm.warp(materializer.frozenPostDeadline(CHANNEL) + 1);
         vm.expectRevert(CloseFundingMaterializer.ChannelExitAlreadyFrozen.selector);
         rollup.post(materializer, CHANNEL, 1);
 
@@ -392,7 +398,11 @@ contract SignerIndependentExitTest is Test {
         manager.requestClose();
         assertEq(materializer.frozenGeneration(CHANNEL), 1, "the Manager froze the journal");
 
-        // The burn was signed but its block was not posted before the freeze: it never will be.
+        // Hunt-2 T1-1: a frozen channel still takes posts until `frozenPostDeadline`; this test
+        // is about the state after that window, where the old refusal is unchanged.
+        vm.warp(materializer.frozenPostDeadline(CHANNEL) + 1);
+        // The burn was signed but its block was posted neither before the freeze nor inside its
+        // post window: it never will be.
         vm.expectRevert(CloseFundingMaterializer.ChannelExitAlreadyFrozen.selector);
         rollup.post(materializer, CHANNEL, 4);
         assertEq(materializer.lastPostedBlock(CHANNEL), 3, "journal unchanged by the refused post");
@@ -418,8 +428,50 @@ contract SignerIndependentExitTest is Test {
         vm.prank(address(manager));
         vm.expectRevert(CloseFundingMaterializer.BackingProofNotAttested.selector);
         materializer.requireSignedHeadBacking(CHANNEL, PRE_BURN_SETTLED, PRE_BURN_TFD);
+        vm.warp(materializer.frozenPostDeadline(CHANNEL) + 1);
         vm.expectRevert(CloseFundingMaterializer.ChannelExitAlreadyFrozen.selector);
         rollup.post(materializer, CHANNEL, 6);
+    }
+
+    /// Hunt-2 T1-1 (satellite half): a burn block the sig-cluster signed before the freeze is
+    /// journaled inside the freeze's post window. From that post on the pre-burn backing is not
+    /// current, so no close can settle the pre-burn vector; a rollback of the block (it never
+    /// became final, so its burn was never paid) makes that backing current again; after the
+    /// window the post is refused as before.
+    function test_burnOrdering_postInsideFreezeWindowStalesThePreBurnBacking() external {
+        rollup.post(materializer, CHANNEL, 3);
+        rollup.setHead(3, 3);
+        materializer.attestSignedHeadBacking(_m(manager), _proof(3, PRE_BURN_SETTLED, PRE_BURN_TFD, BACKING_ROOT));
+
+        manager.requestClose();
+        uint64 postDeadline = materializer.frozenPostDeadline(CHANNEL);
+        assertEq(postDeadline, vm.getBlockTimestamp() + 600 + 1 days, "freeze + grace + challenge period");
+        assertTrue(materializer.hasSignedHeadBacking(address(manager), CHANNEL, PRE_BURN_SETTLED, PRE_BURN_TFD, true));
+
+        vm.warp(postDeadline);
+        rollup.post(materializer, CHANNEL, 4);
+        assertEq(materializer.lastPostedBlock(CHANNEL), 4, "journaled while frozen");
+        assertFalse(materializer.hasSignedHeadBacking(address(manager), CHANNEL, PRE_BURN_SETTLED, PRE_BURN_TFD, true));
+        vm.prank(address(manager));
+        vm.expectRevert(CloseFundingMaterializer.BackingProofNotAttested.selector);
+        materializer.requireSignedHeadBacking(CHANNEL, PRE_BURN_SETTLED, PRE_BURN_TFD);
+
+        rollup.rollback(materializer, 4, 3);
+        assertEq(materializer.lastPostedBlock(CHANNEL), 3, "rollback works on a frozen channel");
+        assertTrue(materializer.hasSignedHeadBacking(address(manager), CHANNEL, PRE_BURN_SETTLED, PRE_BURN_TFD, true));
+
+        vm.warp(postDeadline + 1);
+        vm.expectRevert(CloseFundingMaterializer.ChannelExitAlreadyFrozen.selector);
+        rollup.post(materializer, CHANNEL, 4);
+
+        // A new freeze opens a new window; the cancel in between leaves no stale deadline behind.
+        manager.cancelClose(1);
+        rollup.post(materializer, CHANNEL, 4);
+        rollup.rollback(materializer, 4, 3);
+        manager.requestClose();
+        assertEq(materializer.frozenPostDeadline(CHANNEL), vm.getBlockTimestamp() + 600 + 1 days);
+        rollup.post(materializer, CHANNEL, 4);
+        assertEq(materializer.lastPostedBlock(CHANNEL), 4);
     }
 
     function test_rollbackRestoresExactPerChannelPointer() external {

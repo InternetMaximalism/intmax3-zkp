@@ -260,6 +260,7 @@ fn run_zero_funded_binding_and_h2_zero_head_rebinding() {
         Address::from_u32_slice(&[0, 0, 0, 0, 0xA2]).expect("second exit"),
     ];
     let genesis = assemble_genesis_state_backed(
+        intmax3_zkp::common::channel::devnet_deployment(),
         &record,
         &[first_zero, second_zero],
         &regev_digests,
@@ -628,6 +629,7 @@ fn run_live_balance_e2e(tail_roundtrip: bool) {
     ];
     let deposit_chain = settled_tx_chain_push(Bytes32::default(), settled_deposit_entry(&deposit));
     let genesis = assemble_genesis_state_backed(
+        intmax3_zkp::common::channel::devnet_deployment(),
         &record,
         &[sender_ciphertext, other_ciphertext],
         &regev_digests,
@@ -1066,6 +1068,7 @@ fn run_live_balance_e2e(tail_roundtrip: bool) {
         settled_deposit_entry(&destination_deposit),
     );
     let destination_genesis = assemble_genesis_state_backed(
+        intmax3_zkp::common::channel::devnet_deployment(),
         &destination_record,
         &[
             destination_funded_ciphertext,
@@ -1549,6 +1552,7 @@ fn run_late_deposit_chain() {
         Address::from_u32_slice(&[0, 0, 0, 0, 2]).expect("exit 2"),
     ];
     let genesis = assemble_genesis_state_backed(
+        intmax3_zkp::common::channel::devnet_deployment(),
         &record,
         &[sender_ciphertext, other_ciphertext],
         &regev_digests,

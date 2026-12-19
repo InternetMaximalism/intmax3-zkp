@@ -32,7 +32,8 @@ contract ProofDaRollupTest is Test {
             new MockPinnedMleVerifierV2(31337),
             genesis,
             0.1 ether,
-            0.001 ether
+            0.001 ether,
+            0
         );
         da = new ProofDaIntegrationHarness();
         rollup.setKzgVerifier(da);
@@ -206,7 +207,8 @@ contract ProofDaRollupTest is Test {
         deployed = new IntmaxRollup(
             address(0xdead), validityMle, new MockPinnedMleVerifierV2(31337), genesis,
             0.1 ether,
-            0.001 ether
+            0.001 ether,
+            0
         );
     }
 

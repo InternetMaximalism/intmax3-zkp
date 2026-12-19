@@ -635,8 +635,16 @@ impl UpdateUserTree {
         // recorded digest is the N-of-N signed head and a member can close on it without holding
         // the signatures (`posted_head` module doc). A block that signs nothing keeps the plain
         // block hash: there is no head to bind.
+        // SECURITY (hunt-2 T1-7): the seal also carries the deployment word of the SAME
+        // witnessed IMCH fields `signed_digest` was computed from, as the circuit does. L1 seals
+        // with its own immutable digest, so a head signed for another Rollup predicts a chain L1
+        // never reaches.
         let new_block_hash_chain = if applies_member_signature {
-            seal_posted_head(block_hash, signed_digest)
+            seal_posted_head(
+                block_hash,
+                signed_digest,
+                self.channel_state_fields.deployment,
+            )
         } else {
             block_hash
         };
@@ -1437,7 +1445,8 @@ impl UpdateUserTreeTarget {
         // nowhere outside this proof's private witness. L1 moved `lastPostedBlock` on the post,
         // which made every earlier head unclosable, and the only closable head needed signatures
         // a withholding co-signer never released. The seal makes the authorized head public and
-        // L1-checkable: `keccak(IMPH || block_hash || signed_digest)` becomes the chain value,
+        // L1-checkable: `keccak(IMPH || block_hash || signed_digest || deployment)` becomes the
+        // chain value,
         // `IntmaxRollup` computes the same value from the digest posted as calldata, and
         // `finalize` accepts this proof only if the two chains agree.
         //   * `signed_digest` is the wire folded into `bp_sig_chain` above — the digest the
@@ -1446,10 +1455,20 @@ impl UpdateUserTreeTarget {
         //   * `any_sign` is COMPUTED from the per-slot `should_update` flags, so a prover can
         //     neither seal a block that signs nothing (advertising a head nobody signed) nor leave
         //     a signing block unsealed (posting without advertising its head).
-        //   * The two preimage lengths differ (68 bytes sealed, >= 140 bytes plain), so a sealed
+        //   * The two preimage lengths differ (100 bytes sealed, >= 140 bytes plain), so a sealed
         //     chain value never equals an unsealed one (`posted_head` module doc).
-        let sealed_block_hash =
-            seal_posted_head_target::<F, C, D>(builder, &block_hash, &signed_digest);
+        //   * hunt-2 T1-7: `channel_state_fields.deployment` are the SAME eight wires that end the
+        //     IMCH preimage hashed into `signed_digest` above. They are a free witness of this
+        //     circuit (no public input names a deployment); `IntmaxRollup` seals with its own
+        //     immutable `deploymentDigest`, so chain equality at `finalize` forces the word the
+        //     members signed to be this Rollup's. A head the same keys signed for the same channel
+        //     id elsewhere has no provable seal here. One keccak block before and after.
+        let sealed_block_hash = seal_posted_head_target::<F, C, D>(
+            builder,
+            &block_hash,
+            &signed_digest,
+            &channel_state_fields.deployment,
+        );
         let new_block_hash_chain =
             Bytes32Target::select(builder, any_sign, sealed_block_hash, block_hash);
 
@@ -1832,6 +1851,7 @@ mod tests {
             unallocated_confirmed_incoming: U256::from(7u64),
             prev_digest: Bytes32::rand(&mut rng),
             state_version: 11,
+            deployment: crate::common::channel::devnet_deployment(),
         }
     }
 
@@ -2244,7 +2264,11 @@ mod tests {
             .channel_state_fields
             .signing_digest(channel_id, block.tx_tree_root);
         let mut sealed = public_inputs.clone();
-        sealed.new_block_hash_chain = seal_posted_head(plain_block_hash, unsigned_digest);
+        sealed.new_block_hash_chain = seal_posted_head(
+            plain_block_hash,
+            unsigned_digest,
+            update_channel_tree.channel_state_fields.deployment,
+        );
         assert!(
             circuit
                 .prove_with_public_inputs(&update_channel_tree, &sealed)
@@ -2257,11 +2281,15 @@ mod tests {
     /// block hash SEALED with the IMCH digest its members signed, so the head a posted block
     /// authorizes is fixed by the chain L1 recomputes at post time and can be closed on without
     /// the signatures. Three things are pinned:
-    ///   * the native mirror and the circuit agree on `keccak(IMPH || block_hash || digest)`;
+    ///   * the native mirror and the circuit agree on `keccak(IMPH || block_hash || digest ||
+    ///     deployment)`;
     ///   * the plain block hash is no longer a provable chain value for a signing block (a producer
     ///     cannot post a signed sub-block without advertising its head);
     ///   * a seal over any OTHER digest is unprovable (a producer cannot advertise a head the
-    ///     members did not sign).
+    ///     members did not sign);
+    ///   * hunt-2 T1-7: the seal is over the deployment word INSIDE the signed digest. The chain
+    ///     value L1 would compute on another deployment (same block hash, same head digest, its own
+    ///     word) is unprovable for this head, and so is the pre-change 68-byte seal.
     #[cfg_attr(debug_assertions, ignore = "run with --release")]
     #[test]
     fn a_signing_block_seals_the_chain_with_the_signed_head_digest() {
@@ -2276,8 +2304,16 @@ mod tests {
         let public_inputs = tree.to_public_inputs().unwrap();
         assert_eq!(
             public_inputs.new_block_hash_chain,
-            seal_posted_head(plain_block_hash, digest),
+            seal_posted_head(
+                plain_block_hash,
+                digest,
+                tree.channel_state_fields.deployment
+            ),
             "a signing block must commit to the head its members signed"
+        );
+        assert_eq!(
+            tree.channel_state_fields.deployment,
+            crate::common::channel::devnet_deployment()
         );
         assert_ne!(public_inputs.new_block_hash_chain, plain_block_hash);
 
@@ -2297,10 +2333,63 @@ mod tests {
         forged_limbs[0] ^= 1;
         let forged_digest = Bytes32::from_u32_slice(&forged_limbs).unwrap();
         let mut forged = public_inputs.clone();
-        forged.new_block_hash_chain = seal_posted_head(plain_block_hash, forged_digest);
+        forged.new_block_hash_chain = seal_posted_head(
+            plain_block_hash,
+            forged_digest,
+            tree.channel_state_fields.deployment,
+        );
         assert!(
             CIRCUIT.prove_with_public_inputs(&tree, &forged).is_err(),
             "the sealed head must be the digest folded into bp_sig_chain, not a posted one"
+        );
+
+        // hunt-2 T1-7: another deployment's Rollup seals the SAME block hash and the SAME head
+        // digest with ITS word. That chain value is unprovable for this head: the seal's
+        // deployment wires are the ones inside the signed IMCH preimage.
+        let other_rollup =
+            crate::ethereum_types::address::Address::from_u32_slice(&[0x1111_1111; 5]).unwrap();
+        let other_deployment = crate::common::channel::deployment_digest(1, other_rollup);
+        assert_ne!(other_deployment, tree.channel_state_fields.deployment);
+        let mut foreign = public_inputs.clone();
+        foreign.new_block_hash_chain = seal_posted_head(plain_block_hash, digest, other_deployment);
+        assert!(
+            CIRCUIT.prove_with_public_inputs(&tree, &foreign).is_err(),
+            "a head signed for one deployment must not seal a block of another"
+        );
+        // The prover cannot fix that by witnessing the other deployment's word either: the IMCH
+        // digest then is not the one the members signed, so the block statement folded into
+        // `bp_sig_chain` is one the aggregate-list proof cannot back (the native mirror reports
+        // the changed digest and accumulator).
+        let mut rewitnessed = tree.clone();
+        rewitnessed.channel_state_fields.deployment = other_deployment;
+        let rewitnessed_digest = rewitnessed
+            .channel_state_fields
+            .signing_digest(TEST_CHANNEL_ID, rewitnessed.block.tx_tree_root);
+        assert_ne!(rewitnessed_digest, digest);
+        let rewitnessed_public_inputs = rewitnessed.to_public_inputs().unwrap();
+        assert_eq!(
+            rewitnessed_public_inputs.new_block_hash_chain,
+            seal_posted_head(plain_block_hash, rewitnessed_digest, other_deployment)
+        );
+        assert_ne!(
+            rewitnessed_public_inputs.new_bp_sig_chain, public_inputs.new_bp_sig_chain,
+            "another deployment word is another signed statement"
+        );
+        // And the pre-change seal (no deployment word, 68 bytes) is not a provable chain value.
+        let legacy_seal = {
+            let words = [
+                vec![crate::circuits::validity::block_hash_chain::posted_head::POSTED_HEAD_SEAL_DOMAIN],
+                plain_block_hash.to_u32_vec(),
+                digest.to_u32_vec(),
+            ]
+            .concat();
+            crate::common::channel::hash_words(&words)
+        };
+        let mut legacy = public_inputs.clone();
+        legacy.new_block_hash_chain = legacy_seal;
+        assert!(
+            CIRCUIT.prove_with_public_inputs(&tree, &legacy).is_err(),
+            "the 68-byte seal without a deployment word is no longer provable"
         );
     }
 

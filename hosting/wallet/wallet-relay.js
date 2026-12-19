@@ -37,7 +37,7 @@ const depositSequencer = require('../../api/lib/deposit-sequencer');
 const validityDeployment = require('../../api/lib/validity-deployment');
 const { createPwSettlement } = require('./pw-settlement');
 const { installHeadExitKit, cliWithPreparedExitKit, acknowledgePreparedExitKit, debitRequestId, OPERATION_FILE: EXIT_KIT_OPERATION_FILE } = require('../../api/lib/exit-kit');
-const { interChannelSend, pendingInterTransfer, resumePendingInterTransfer } = require('../../api/lib/inter-channel-send');
+const { interChannelSend, pendingInterTransfer, resumePendingInterTransfer, pendingInterCredits, completePendingInterCredits } = require('../../api/lib/inter-channel-send');
 
 // A `channel_member` failure prints its real diagnosis to STDOUT and only the persistent insecure-
 // keys banner to STDERR, so reporting `e.stderr` alone hides the cause. Combine message, stdout and
@@ -1325,15 +1325,16 @@ app.post('/api/cosign', (req, res) => {
   );
 });
 
-// Inter-channel transfers still pending on any source channel whose destination is `ch`: these
-// are the transitions that advanced `ch`'s signed head without an exit kit yet.
+// Inter-channel transfers still pending INTO `ch` that `ch` has already signed and whose live
+// receive is not finished: these are the transitions that advanced `ch`'s signed head without an
+// exit kit yet. (A credit whose source block is not posted is NOT one of them: the destination
+// has not signed it and is not held.)
 function kitPendingHint(ch) {
-  const blocking = [];
-  for (const source of CHANNELS) {
-    let p = null;
-    try { p = pendingInterTransfer(source); } catch (e) { continue; }
-    if (p && p.destination === ch) blocking.push({ sourceChannel: source, producerRequestId: p.producerRequestId, signed: p.signed, createdAt: p.createdAt });
-  }
+  let blocking = [];
+  try {
+    blocking = pendingInterCredits(ch).filter((c) => c.status === 'importing')
+      .map((c) => ({ sourceChannel: c.sourceChannelId, txHash: c.txHash, createdAt: c.createdAt }));
+  } catch (e) { /* unreadable directory: fall through to the generic hint */ }
   return {
     kitPending: true,
     hint: blocking.length
@@ -1359,12 +1360,13 @@ app.post('/api/refresh-cosign', (req, res) => {
   });
 });
 
-// Inter-channel send (SINGLE atomic endpoint). `?channel=A` = the SOURCE channel; the relay OWNS both
-// channels, so this one command debits A and credits B atomically — there is NO standalone credit
-// endpoint that would trust a request-body signed state (CRITICAL-1).
-// Body = { debitPayload, transferDescriptor }. Both are written into A's dir; the combined
-// `cosign-inter-transfer` co-signs A's debit (extending A's COMMITTED head), validates + credits B
-// (resolved as ../ch<dest>/), and persists both only if both legs pass. Returns { aHead, bSnapshot }.
+// Inter-channel send. `?channel=A` = the SOURCE channel. TWO phases since 2026-12-18:
+// `cosign-inter-transfer` co-signs and commits A's debit (extending A's COMMITTED head) and only
+// VALIDATES B's credit; B imports it later with `cosign-inter-credit`, which B's signer allows
+// only once it reads on L1 that A's block is posted. There is still NO endpoint that trusts a
+// request-body signed state (CRITICAL-1): phase 2 takes no request input at all, and the package
+// it reads from disk is re-verified against L1 by B's signer (see channel_member/inter_credit.rs).
+// Body = { debitPayload, transferDescriptor }. Returns { sourceHead, credit: { status: 'pending', … } }.
 // Lock BOTH channels of an inter-channel transfer in sorted order so a concurrent B→A transfer
 // can never deadlock against an A→B one.
 function withInterLocks(a, b, fn) {
@@ -1382,8 +1384,23 @@ async function resumePendingInterTransferLocked(ch) {
   const pending = pendingInterTransfer(ch);
   if (!pending) return null;
   console.log(`[inter] channel ${ch}: resuming pending transfer ${pending.producerRequestId} → channel ${pending.destination} (signed=${pending.signed})`);
-  return withInterLocks(ch, pending.destination, () => resumePendingInterTransfer(ch));
+  return withInterLocks(ch, pending.destination, () => resumePendingInterTransfer(ch, interSendHooks));
 }
+
+// Phase 2 of an inter-channel transfer (owner decision 2026-12-18): the DESTINATION imports a
+// credit only after its own signer reads on L1 that the source block is posted. The send has
+// long returned by then, so this runs (a) right after the source block's publication, (b) at
+// startup and (c) on the periodic sweep, under the destination's lock ONLY, and never waits for
+// L1: a credit that is not importable yet is left for the next occasion.
+async function importPendingInterCreditsLocked(ch) {
+  if (pendingInterCredits(ch).length === 0) return [];
+  return withLock(ch, () => completePendingInterCredits(ch));
+}
+const interSendHooks = {
+  onSourceBlockPublished: (destination) => importPendingInterCreditsLocked(destination).then((results) => {
+    for (const r of results) console.log(`[inter] channel ${destination}: credit ${r.txHash} → ${r.status}`);
+  }),
+};
 const INTER_RESUME_MS = Math.max(5000, parseInt(process.env.INTMAX_INTER_RESUME_MS || '30000', 10) || 30000);
 async function sweepPendingInterTransfers() {
   for (const ch of CHANNELS) {
@@ -1395,6 +1412,13 @@ async function sweepPendingInterTransfers() {
       if (r) console.log(`[inter] channel ${ch}: pending transfer resumed → ${r.status}`);
     } catch (e) {
       console.error(`[inter] channel ${ch}: pending transfer resume failed (will retry): ${String(e.stderr || e.message || e).slice(0, 300)}`);
+    }
+    try {
+      for (const r of await importPendingInterCreditsLocked(ch)) {
+        if (r.status !== 'awaiting_post' && r.status !== 'awaiting_source') console.log(`[inter] channel ${ch}: credit ${r.txHash} → ${r.status}`);
+      }
+    } catch (e) {
+      console.error(`[inter] channel ${ch}: pending credit import failed (will retry): ${String(e.stderr || e.message || e).slice(0, 300)}`);
     }
   }
 }
@@ -1412,7 +1436,16 @@ app.post('/api/exit-kit/install', (req, res) => {
 app.get('/api/inter/pending', (req, res) => {
   const ch = reqChannel(req);
   const p = pendingInterTransfer(ch);
-  res.json(p ? { pending: true, channel: ch, destination: p.destination, signed: p.signed, producerRequestId: p.producerRequestId, createdAt: p.createdAt } : { pending: false, channel: ch });
+  // Credits on their way INTO this channel that it has not imported yet (it imports them after
+  // their source block is posted on L1). Public summary only: no payload, no amount.
+  let incomingCredits = [];
+  try {
+    incomingCredits = pendingInterCredits(ch)
+      .map(({ txHash, sourceChannelId, recipientSlot, status, createdAt }) => ({ txHash, sourceChannelId, recipientSlot, status, createdAt }));
+  } catch (e) { /* unreadable directory: report none */ }
+  res.json(p
+    ? { pending: true, channel: ch, destination: p.destination, signed: p.signed, producerRequestId: p.producerRequestId, createdAt: p.createdAt, incomingCredits }
+    : { pending: false, channel: ch, incomingCredits });
 });
 
 app.post('/api/inter/send', (req, res) => {
@@ -1429,7 +1462,7 @@ app.post('/api/inter/send', (req, res) => {
     debitPayload: fullDebitPayload(ch, req.body && req.body.debitPayload),
     transferDescriptor: descriptor,
     tokenIndex: req.body && req.body.tokenIndex,
-  }).then(({ status, body }) => res.status(status).json(delegateInterBody(body)));
+  }, interSendHooks).then(({ status, body }) => res.status(status).json(delegateInterBody(body)));
   resumePendingInterTransferLocked(ch)
     .catch((e) => console.error(`[inter] channel ${ch}: pending transfer resume failed before a new send: ${String(e.stderr || e.message || e).slice(0, 300)}`))
     .then(() => withInterLocks(ch, destination, runLocked))
@@ -1552,6 +1585,15 @@ app.get('/api/deposit-info', async (req, res) => {
   } catch (e) { res.status(500).json({ error: String(e.message || e) }); }
 });
 
+// `IntmaxRollup.depositFee()` in wei: the non-refundable native fee each deposit carries on top
+// of its amount. A rollup deployed before the fee existed has no such getter and charges nothing.
+function depositFeeWei(rollup) {
+  try {
+    return BigInt(sh('cast', ['call', rollup, 'depositFee()(uint256)', '--rpc-url', RPC], { stdio: 'pipe' })
+      .trim().split(/\s+/)[0]);
+  } catch (_) { return 0n; }
+}
+
 // POST /api/l1-deposit?channel=N  body: { amount } (base units)
 // Fallback: sends a deposit via the relay's anvil dev key (for non-MetaMask testing).
 app.post('/api/l1-deposit', (req, res) => {
@@ -1570,7 +1612,8 @@ app.post('/api/l1-deposit', (req, res) => {
       'deposit(bytes32,uint32,uint256,bytes32)',
       backing.deposit_recipient, '0', String(amount),
       '0x0000000000000000000000000000000000000000000000000000000000000000',
-      '--value', String(amount),
+      // Exactly the amount plus the rollup's non-refundable deposit fee (`depositFee()`).
+      '--value', String(BigInt(amount) + depositFeeWei(backing.rollup)),
       '--private-key', ANVIL0, '--rpc-url', RPC, '--json',
     ], { stdio: 'pipe' });
     const txHash = (out.match(/"transactionHash"\s*:\s*"(0x[0-9a-fA-F]+)"/) || [])[1] || '';

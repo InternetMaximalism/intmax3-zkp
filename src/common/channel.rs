@@ -32,6 +32,12 @@ pub type SignatureBytes = Vec<u8>;
 // (`circuits::validity::block_hash_chain::channel_state_message`) and must use the SAME domain
 // limb — a second literal would be a silent-drift hazard.
 pub(crate) const CHANNEL_STATE_DOMAIN: u32 = 0x494d4348; // "IMCH"
+/// "IMDP" — domain separator of the deployment digest ([`deployment_digest`]). MUST equal
+/// `DeploymentDigest.DOMAIN` in `contracts/src/DeploymentDigest.sol`.
+pub const DEPLOYMENT_DOMAIN: u32 = 0x494d4450; // "IMDP"
+/// Chain id of the local devnet (anvil / forge). Same value as `ROLLUP_LOCAL_DEVNET_CHAIN_ID` and
+/// `SETTLEMENT_LOCAL_DEVNET_CHAIN_ID` on the Solidity side.
+pub const LOCAL_DEVNET_CHAIN_ID: u64 = 31337;
 // "IMPA" (0x494d5041), the v1 in-channel pay domain, is DELETED: `ChannelTx::signing_digest` is
 // fully superseded by the IMPA-v2 preimage under `PAY_DOMAIN_V2` ("IMP2", detail2 §N-3), and no
 // in-circuit recompute referenced it. Its value stays pinned (as a retired literal) in the
@@ -663,6 +669,19 @@ pub struct ChannelState {
     pub shared_native_nullifier_root: Bytes32,
     pub unallocated_confirmed_incoming: U256,
     pub prev_digest: Bytes32,
+    /// The deployment this channel lives on: [`deployment_digest`] of the L1 chain id and the
+    /// `IntmaxRollup` address. Set at genesis, copied by every successor, and the LAST eight
+    /// limbs of the IMCH preimage.
+    ///
+    /// SECURITY (hunt-2 T1-7): this is what makes an N-of-N signature name a deployment. L1
+    /// compares it with its own immutable digest on every lane that accepts a signed head
+    /// (validity seal, close, cancel-close, signed-head late claim), so a head signed for one
+    /// Rollup is not a head of the same channel id on another, whatever keys the two share.
+    /// A signer refuses a state whose word is zero or is not its own deployment's. The serde
+    /// default (zero) exists only so a pre-change file still parses; such a state is never
+    /// signed and its digest is not the digest it was signed under before the change.
+    #[serde(default)]
+    pub deployment: Bytes32,
     pub digest: Bytes32,
     pub member_signatures: Vec<MemberSignature>,
 }
@@ -685,6 +704,9 @@ impl ChannelState {
     /// the six changed leaf/nullifier/pay/import/header/TFD preimages and do NOT re-version
     /// IMCH; keccak collision resistance over the differing fixed widths rules out v1<->v2
     /// preimage aliasing, and the v3 reset retires all v1-signed digests.
+    ///
+    /// SECURITY (hunt-2 T1-7): [`Self::deployment`] is appended as the last eight limbs
+    /// (139 -> 147 limbs, 556 -> 588 bytes, still five keccak blocks). No existing limb moves.
     pub fn signing_digest(&self) -> Bytes32 {
         imch_digest(
             self.channel_id,
@@ -698,6 +720,7 @@ impl ChannelState {
             self.prev_digest,
             self.h2_tag,
             self.balance_state.state_version,
+            self.deployment,
         )
     }
 
@@ -714,6 +737,7 @@ impl ChannelState {
             shared_native_nullifier_root: self.shared_native_nullifier_root,
             unallocated_confirmed_incoming: self.unallocated_confirmed_incoming,
             prev_digest: self.prev_digest,
+            deployment: self.deployment,
             digest: self.digest,
             member_signatures: self.member_signatures.clone(),
         }
@@ -740,6 +764,7 @@ fn imch_digest(
     prev_digest: Bytes32,
     h2_tag: Bytes32,
     state_version: u64,
+    deployment: Bytes32,
 ) -> Bytes32 {
     hash_words(
         &[
@@ -761,9 +786,51 @@ fn imch_digest(
             prev_digest.to_u32_vec(),
             h2_tag.to_u32_vec(),
             split_u64(state_version),
+            deployment.to_u32_vec(),
         ]
         .concat(),
     )
+}
+
+/// The deployment digest `D` every channel state names (hunt-2 T1-7):
+///
+/// ```text
+/// D = keccak256( "IMDP" (4) || uint256(chain_id) (32) || address(rollup_or_zero) (20) )   56 bytes
+/// rollup_or_zero = address(0) when chain_id == 31337 (local devnet), else the IntmaxRollup address
+/// ```
+///
+/// Fourteen big-endian u32 words: `[IMDP, chain_id as 8 limbs (upper 6 zero), rollup as 5 limbs]`.
+/// Byte-identical to `DeploymentDigest.ofRollup(rollup)` in `contracts/src/DeploymentDigest.sol`,
+/// which reads `block.chainid`; pinned on both sides by one golden vector
+/// (`deployment_digest_golden_vectors`).
+///
+/// SECURITY — the devnet rule lives HERE, in the one shared function, so no caller can apply it
+/// differently: on chain 31337 every deployment has the same `D`. That chain is not a public
+/// network, Rollup addresses repeat across anvil restarts anyway, and checked-in fixtures and
+/// forge tests must not depend on where a test happens to deploy the Rollup. On every other chain
+/// `D` separates two Rollups, and two chains, by keccak collision resistance over a fixed-width
+/// preimage.
+pub fn deployment_digest(chain_id: u64, rollup: Address) -> Bytes32 {
+    let rollup = if chain_id == LOCAL_DEVNET_CHAIN_ID {
+        Address::default()
+    } else {
+        rollup
+    };
+    let words = [
+        vec![DEPLOYMENT_DOMAIN],
+        vec![0u32; 6],
+        split_u64(chain_id),
+        rollup.to_u32_vec(),
+    ]
+    .concat();
+    debug_assert_eq!(words.len(), 14);
+    hash_words(&words)
+}
+
+/// `D` of every deployment on the local devnet chain (31337): what fixture generators, forge
+/// tests and the insecure-test-key CLI flows use. Never the digest of a public deployment.
+pub fn devnet_deployment() -> Bytes32 {
+    deployment_digest(LOCAL_DEVNET_CHAIN_ID, Address::default())
 }
 
 /// A [`ChannelState`] whose balance body is replaced by its H1 header. It carries the same
@@ -782,6 +849,9 @@ pub struct ChannelStateHeader {
     pub shared_native_nullifier_root: Bytes32,
     pub unallocated_confirmed_incoming: U256,
     pub prev_digest: Bytes32,
+    /// See [`ChannelState::deployment`].
+    #[serde(default)]
+    pub deployment: Bytes32,
     pub digest: Bytes32,
     pub member_signatures: Vec<MemberSignature>,
 }
@@ -800,6 +870,7 @@ impl ChannelStateHeader {
             self.prev_digest,
             self.h2_tag,
             self.balance_state.state_version,
+            self.deployment,
         )
     }
 }
@@ -2059,6 +2130,68 @@ mod tests {
         }
     }
 
+    /// Shared Rust<->Solidity golden vector of the deployment digest (hunt-2 T1-7). The Foundry
+    /// side pins the SAME two constants for `DeploymentDigest.ofRollup` (chain 1 with Rollup
+    /// `0x1111…1111`, and chain 31337 with any Rollup). The two values were first computed
+    /// outside this crate, as `keccak256` of the 56 packed bytes
+    /// `494d4450 || uint256(chain id) || address`.
+    ///
+    /// SECURITY: if a constant changes, the Rust and Solidity encodings of `D` have diverged and
+    /// every lane that compares the two (validity seal, close, cancel, signed-head late claim)
+    /// stops accepting honest heads. Do not update it blindly.
+    #[test]
+    fn deployment_digest_golden_vectors() {
+        let ones = Address::from_u32_slice(&[0x1111_1111; 5]).unwrap();
+        let mainnet = deployment_digest(1, ones);
+        println!("deployment_digest(1, 0x1111111111111111111111111111111111111111) = {mainnet}");
+        assert_eq!(
+            mainnet,
+            Bytes32::from_hex("0xad151a8de6adaf355d4ca8c473fa8aee746e8a2db3d07b07b87761b11d3caaac")
+                .unwrap()
+        );
+        let devnet = deployment_digest(LOCAL_DEVNET_CHAIN_ID, ones);
+        println!("deployment_digest(31337, any) = {devnet}");
+        assert_eq!(
+            devnet,
+            Bytes32::from_hex("0xd29ada7b3e2aef9da667109027521778e4f3b9f59ede9d1816039f6e2f4fb0f1")
+                .unwrap()
+        );
+        // The devnet rule: the Rollup address is not part of `D` on chain 31337 ...
+        assert_eq!(
+            devnet,
+            deployment_digest(LOCAL_DEVNET_CHAIN_ID, Address::default())
+        );
+        assert_eq!(devnet, devnet_deployment());
+        // ... and on that chain only.
+        assert_ne!(mainnet, deployment_digest(1, Address::default()));
+        let other = Address::from_u32_slice(&[
+            0x1111_1111,
+            0x1111_1111,
+            0x1111_1111,
+            0x1111_1111,
+            0x1111_1112,
+        ])
+        .unwrap();
+        assert_ne!(
+            mainnet,
+            deployment_digest(1, other),
+            "another Rollup, same chain"
+        );
+        assert_ne!(
+            mainnet,
+            deployment_digest(11_155_111, ones),
+            "same Rollup address, another chain"
+        );
+        // The preimage is the 14 words the docs state, chain id big-endian in its low two limbs.
+        let words = [
+            vec![u32::from_be_bytes(*b"IMDP")],
+            vec![0, 0, 0, 0, 0, 0, 0x0000_0001, 0x0000_0002],
+            ones.to_u32_vec(),
+        ]
+        .concat();
+        assert_eq!(deployment_digest((1 << 32) | 2, ones), hash_words(&words));
+    }
+
     /// The IMCR preimage is exactly the fixed fields around the ACTIVE `pk_g` hashes — no padding
     /// tail — so its cost does not depend on `MAX_CHANNEL_MEMBERS`.
     #[test]
@@ -2252,6 +2385,7 @@ mod tests {
                 .unwrap(),
             unallocated_confirmed_incoming: U256::zero(),
             prev_digest: Bytes32::default(),
+            deployment: devnet_deployment(),
             digest: Bytes32::default(),
             member_signatures: vec![
                 MemberSignature {
@@ -2715,6 +2849,53 @@ mod tests {
         let mut s = state.clone();
         s.balance_state.state_version += 1;
         assert_ne!(s.signing_digest(), digest);
+
+        // hunt-2 T1-7: the deployment word is binding, the header agrees with the full state,
+        // and it is the LAST eight limbs of the 147-limb preimage.
+        assert_eq!(state.deployment, devnet_deployment());
+        assert_eq!(state.header().signing_digest(), digest);
+        let other = deployment_digest(1, Address::from_u32_slice(&[7; 5]).unwrap());
+        let mut s = state.clone();
+        s.deployment = other;
+        assert_ne!(s.signing_digest(), digest);
+        assert_eq!(s.header().signing_digest(), s.signing_digest());
+        let mut s = state.clone();
+        s.deployment = Bytes32::default();
+        assert_ne!(s.signing_digest(), digest);
+        let preimage = [
+            vec![CHANNEL_STATE_DOMAIN],
+            state.channel_id.to_u32_vec(),
+            split_u64(state.epoch),
+            split_u64(state.small_block_number),
+            split_u64(state.close_freeze_nonce),
+            state.channel_fund.channel_id.to_u32_vec(),
+            state
+                .channel_fund
+                .amounts
+                .iter()
+                .flat_map(U256::to_u32_vec)
+                .collect(),
+            state.channel_fund.intmax_state_root.to_u32_vec(),
+            state.balance_state.h1().to_u32_vec(),
+            state.shared_native_nullifier_root.to_u32_vec(),
+            state.unallocated_confirmed_incoming.to_u32_vec(),
+            state.prev_digest.to_u32_vec(),
+            state.h2_tag.to_u32_vec(),
+            split_u64(state.balance_state.state_version),
+        ]
+        .concat();
+        assert_eq!(preimage.len(), 139);
+        let with_deployment = [preimage.clone(), state.deployment.to_u32_vec()].concat();
+        assert_eq!(with_deployment.len(), 147);
+        assert_eq!(hash_words(&with_deployment), digest);
+        assert_ne!(hash_words(&preimage), digest);
+
+        // A pre-change JSON state (no `deployment` key) still parses, to the zero word.
+        let mut json = serde_json::to_value(&state).unwrap();
+        assert_eq!(json["deployment"], serde_json::json!(state.deployment));
+        json.as_object_mut().unwrap().remove("deployment");
+        let parsed: ChannelState = serde_json::from_value(json).unwrap();
+        assert_eq!(parsed.deployment, Bytes32::default());
     }
 
     fn sample_inter_channel_tx(state: &ChannelState) -> InterChannelTx {

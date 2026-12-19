@@ -46,9 +46,21 @@
 //! is honest, which is the assumption every N-of-N statement of this protocol already makes. No
 //! single co-signer can produce a signed head.
 //!
-//! ONE CIRCUIT. Version 2 replaces version 1 (there is no 59-limb circuit any more), so L1 pins
+//! ONE CIRCUIT. Version 2 replaced version 1 (there is no 59-limb circuit any more), so L1 pins
 //! one late-incoming verifier and a closed-head claim and a signed-head claim are the same
 //! proof system instance.
+//!
+//! SECURITY (hunt-2 T1-7): STATEMENT VERSION 3 — the signed head names its deployment. Version 2
+//! identified a signed head by its IMCM member-set commitment alone, a hash of keys that commits
+//! no chain and no Rollup: a head that a sig-cluster signed with the same keys and channel id on
+//! ANOTHER deployment was accepted as late-claim authority here. Version 3 appends limbs 67..75:
+//! in signed-head mode the deployment word of the verified `SignedHeadCircuit` proof (its public
+//! inputs 17..25, which are the tail of the IMCH preimage the members signed), and all zero in
+//! closed-head mode, by the same `mul`-by-the-mode-bit as limbs 58..66. L1
+//! (`CloseFundingMaterializer._requireLateRecipientHead`) requires them to equal its immutable
+//! deployment digest in signed-head mode and to be zero in closed-head mode. The closed head
+//! needs no word here: its deployment was bound when the close itself was accepted. Version 3
+//! replaces version 2 (one circuit, one pinned verifier, as before); no limb below 67 moved.
 use crate::{
     circuits::{
         balance::{
@@ -56,8 +68,8 @@ use crate::{
             receive_transfer_circuit::{ReceiveTransferTarget, ReceiveTransferWitness},
         },
         channel::signed_head_circuit::{
-            SIGNED_HEAD_CHANNEL_ID_OFFSET, SIGNED_HEAD_H1_OFFSET, SIGNED_HEAD_MEMBER_SET_OFFSET,
-            SIGNED_HEAD_PUBLIC_INPUTS_LEN, SignedHeadCircuit,
+            SIGNED_HEAD_CHANNEL_ID_OFFSET, SIGNED_HEAD_DEPLOYMENT_OFFSET, SIGNED_HEAD_H1_OFFSET,
+            SIGNED_HEAD_MEMBER_SET_OFFSET, SIGNED_HEAD_PUBLIC_INPUTS_LEN, SignedHeadCircuit,
         },
         validity::block_hash_chain::ext_public_state::{
             ExtendedPublicState, ExtendedPublicStateTarget,
@@ -93,18 +105,22 @@ use plonky2::{
 };
 use serde::{Deserialize, Serialize};
 
-/// Statement layout (version 2), as `CloseFundingMaterializer.claimLateIncoming` reads it:
+/// Statement layout (version 3), as `CloseFundingMaterializer.claimLateIncoming` reads it:
 /// `[0]` channel | `[1..9]` close intent digest | `[9..17]` recipient-binding H1 | `[17..25]`
 /// previous Balance commitment | `[25..33]` next | `[33..41]` finalized extended state |
 /// `[41]` anchor block | `[42..50]` receive nullifier | `[50..55]` recipient | `[55]` token |
 /// `[56..58]` amount | `[58..66]` member-set commitment of the signed head the binding opens
-/// (all zero: the binding opens the closed head) | `[66]` version = 2.
-pub const LATE_INCOMING_PUBLIC_INPUTS_LEN: usize = 67;
+/// (all zero: the binding opens the closed head) | `[66]` version = 3 | `[67..75]` deployment
+/// word of that signed head (all zero in closed-head mode).
+pub const LATE_INCOMING_PUBLIC_INPUTS_LEN: usize = 75;
 /// Limbs 58..66: the signed head's IMCM member-set commitment, or zero (closed-head mode).
 pub const LATE_INCOMING_SIGNED_HEAD_MEMBER_SET_OFFSET: usize = 58;
 pub const LATE_INCOMING_VERSION_OFFSET: usize = 66;
-/// Version 1 was the 59-limb statement without limbs 58..66 (closed head only).
-pub const LATE_INCOMING_STATEMENT_VERSION: u64 = 2;
+/// Limbs 67..75 (hunt-2 T1-7): the signed head's deployment word, or zero (closed-head mode).
+pub const LATE_INCOMING_SIGNED_HEAD_DEPLOYMENT_OFFSET: usize = 67;
+/// Version 1 was the 59-limb statement without limbs 58..66 (closed head only). Version 2 was
+/// the 67-limb statement without limbs 67..75 (a signed head that named no deployment).
+pub const LATE_INCOMING_STATEMENT_VERSION: u64 = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -144,7 +160,7 @@ impl LateIncomingPublicInputs {
         })
     }
 
-    /// The version-2 layout checks L1 repeats: length, version, anchor < 2^63, u32 limbs.
+    /// The version-3 layout checks L1 repeats: length, version, anchor < 2^63, u32 limbs.
     fn ensure_canonical(v: &[u64]) -> anyhow::Result<()> {
         anyhow::ensure!(v.len() == LATE_INCOMING_PUBLIC_INPUTS_LEN, "late PI length");
         anyhow::ensure!(
@@ -171,6 +187,26 @@ impl LateIncomingPublicInputs {
         let commitment = Bytes32::from_u64_slice(&v[at..at + BYTES32_LEN])
             .map_err(|e| anyhow::anyhow!("{e}"))?;
         Ok((commitment != Bytes32::default()).then_some(commitment))
+    }
+
+    /// The deployment word of the signed head this statement opens (hunt-2 T1-7, limbs 67..75):
+    /// `None` in closed-head mode, where the limbs must be zero, `Some(word)` in signed-head
+    /// mode. L1 requires the word to equal the materializer's immutable deployment digest.
+    ///
+    /// Fails on a statement that mixes the modes (a deployment word without a member set, or a
+    /// member set without one). The circuit cannot produce the first; the second needs a signed
+    /// head whose deployment is zero, which no signer signs and L1 refuses.
+    pub fn signed_head_deployment(v: &[u64]) -> anyhow::Result<Option<Bytes32>> {
+        let member_set = Self::signed_head_member_set(v)?;
+        let at = LATE_INCOMING_SIGNED_HEAD_DEPLOYMENT_OFFSET;
+        let deployment = Bytes32::from_u64_slice(&v[at..at + BYTES32_LEN])
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        match (member_set, deployment != Bytes32::default()) {
+            (None, false) => Ok(None),
+            (Some(_), true) => Ok(Some(deployment)),
+            (None, true) => anyhow::bail!("closed-head late statement carries a deployment word"),
+            (Some(_), false) => anyhow::bail!("signed-head late statement names no deployment"),
+        }
     }
 }
 
@@ -204,6 +240,7 @@ struct LateIncomingFaithfulnessProbe {
     next: Bytes32Target,
     root: Bytes32Target,
     signed_head_member_set: Vec<plonky2::iop::target::Target>,
+    signed_head_deployment: Vec<plonky2::iop::target::Target>,
     /// Builder gate counts (before padding and ZK blinding): the whole circuit, and the part
     /// the signed-head branch added (Immunefi #105082).
     gates: usize,
@@ -327,6 +364,15 @@ where
         let signed_head_member_set: Vec<_> = (0..BYTES32_LEN)
             .map(|i| b.mul(has_signed_head.target, s[SIGNED_HEAD_MEMBER_SET_OFFSET + i]))
             .collect();
+        // SECURITY (hunt-2 T1-7): the deployment the signed head names, by the same rule: the
+        // verified proof's deployment limbs (the tail of the IMCH preimage its signers signed)
+        // when the head was verified, zero otherwise. L1 requires these limbs to be its own
+        // deployment digest whenever limbs 58..66 are nonzero, so a head signed on another
+        // Rollup or chain, by the same keys for the same channel id, cannot stand in for a head
+        // of this one. With the bit at 0 the limbs are zero whatever the dummy proof carries.
+        let signed_head_deployment: Vec<_> = (0..BYTES32_LEN)
+            .map(|i| b.mul(has_signed_head.target, s[SIGNED_HEAD_DEPLOYMENT_OFFSET + i]))
+            .collect();
         #[cfg(test)]
         let signed_head_gates = b.num_gates() - gates_before_signed_head;
         let extended = ExtendedPublicStateTarget::new(&mut b, true);
@@ -357,6 +403,7 @@ where
             q[38..40].to_vec(),
             signed_head_member_set.clone(),
             vec![version],
+            signed_head_deployment.clone(),
         ]
         .concat();
         assert_eq!(pi.len(), LATE_INCOMING_PUBLIC_INPUTS_LEN);
@@ -383,6 +430,7 @@ where
                 next,
                 root,
                 signed_head_member_set,
+                signed_head_deployment,
                 gates,
                 signed_head_gates,
             },
@@ -395,9 +443,9 @@ where
         &self.signed_head_vd
     }
 
-    /// CLOSED-HEAD claim: `binding` opens the head the channel closed on. Limbs 58..66 of the
-    /// statement are zero and L1 requires the binding H1 to be `finalizedBalanceStateH1`. No
-    /// signed-head proof is involved.
+    /// CLOSED-HEAD claim: `binding` opens the head the channel closed on. Limbs 58..66 and
+    /// 67..75 of the statement are zero and L1 requires the binding H1 to be
+    /// `finalizedBalanceStateH1`. No signed-head proof is involved.
     pub fn prove(
         &self,
         receive: &ReceiveTransferWitness<F, C, D>,
@@ -411,7 +459,8 @@ where
     /// channel that its registered sig-cluster N-of-N signed (`SignedHeadCircuit::prove`). Use
     /// it when the payee's slot does not exist under the closed head, i.e. the payee joined on a
     /// signed head that never became the close head. Limbs 58..66 of the statement are the
-    /// head's member-set commitment; L1 requires it to be the channel's registered one.
+    /// head's member-set commitment; L1 requires it to be the channel's registered one. Limbs
+    /// 67..75 are the head's deployment word; L1 requires it to be its own deployment digest.
     pub fn prove_with_signed_head(
         &self,
         receive: &ReceiveTransferWitness<F, C, D>,
@@ -525,7 +574,7 @@ mod tests {
         v[55] = 55;
         v[56] = 1;
         v[57] = 9;
-        v[66] = 2;
+        v[66] = 3;
         assert_eq!(
             LateIncomingPublicInputs::from_u64_slice(&v).unwrap().amount,
             (1u64 << 32) + 9
@@ -542,10 +591,18 @@ mod tests {
         let mut v1 = v[..59].to_vec();
         v1[58] = 1;
         assert!(LateIncomingPublicInputs::from_u64_slice(&v1).is_err());
-        for version in [0u64, 1, 3] {
+        // Nor has the version-2 statement (67 limbs, limb 66 = 2; hunt-2 T1-7).
+        let mut v2 = v[..67].to_vec();
+        v2[66] = 2;
+        assert!(LateIncomingPublicInputs::from_u64_slice(&v2).is_err());
+        assert!(LateIncomingPublicInputs::signed_head_member_set(&v2).is_err());
+        assert!(LateIncomingPublicInputs::signed_head_deployment(&v2).is_err());
+        for version in [0u64, 1, 2, 4] {
             v[66] = version;
             assert!(LateIncomingPublicInputs::from_u64_slice(&v).is_err());
         }
+        assert_eq!(LATE_INCOMING_PUBLIC_INPUTS_LEN, 75);
+        assert_eq!(LATE_INCOMING_STATEMENT_VERSION, 3);
     }
 
     /// Immunefi #105082: limbs 58..66 say which head the recipient binding opens. All zero is
@@ -554,9 +611,13 @@ mod tests {
     fn late_statement_names_the_head_the_recipient_binding_opens() {
         let mut v = vec![0u64; LATE_INCOMING_PUBLIC_INPUTS_LEN];
         v[0] = 7;
-        v[66] = 2;
+        v[66] = 3;
         assert_eq!(
             LateIncomingPublicInputs::signed_head_member_set(&v).unwrap(),
+            None
+        );
+        assert_eq!(
+            LateIncomingPublicInputs::signed_head_deployment(&v).unwrap(),
             None
         );
         for limb in 58..66 {
@@ -569,6 +630,34 @@ mod tests {
             // The eleven statement fields do not move.
             assert_eq!(
                 LateIncomingPublicInputs::from_u64_slice(&w).unwrap(),
+                LateIncomingPublicInputs::from_u64_slice(&v).unwrap()
+            );
+            // hunt-2 T1-7: a signed head without a deployment word is not a statement L1 takes.
+            assert!(LateIncomingPublicInputs::signed_head_deployment(&w).is_err());
+        }
+    }
+
+    /// hunt-2 T1-7: limbs 67..75 name the deployment of the signed head, and only of a signed
+    /// head.
+    #[test]
+    fn late_statement_names_the_deployment_of_the_signed_head() {
+        let mut v = vec![0u64; LATE_INCOMING_PUBLIC_INPUTS_LEN];
+        v[0] = 7;
+        v[66] = 3;
+        for limb in 67..75 {
+            // Closed-head mode (limbs 58..66 zero) with a deployment word: refused.
+            let mut closed = v.clone();
+            closed[limb] = 1;
+            assert!(LateIncomingPublicInputs::signed_head_deployment(&closed).is_err());
+            // Signed-head mode with that word: the word is reported, nothing else moves.
+            let mut signed = closed.clone();
+            signed[58] = 9;
+            let deployment = LateIncomingPublicInputs::signed_head_deployment(&signed)
+                .unwrap()
+                .expect("signed-head mode names a deployment");
+            assert_eq!(deployment.to_u64_vec(), signed[67..75].to_vec());
+            assert_eq!(
+                LateIncomingPublicInputs::from_u64_slice(&signed).unwrap(),
                 LateIncomingPublicInputs::from_u64_slice(&v).unwrap()
             );
         }
@@ -655,11 +744,12 @@ mod native_connection_certificate {
             q[38..40].to_vec(),
             c.probe.signed_head_member_set.clone(),
             vec![view.public_inputs()[66]],
+            c.probe.signed_head_deployment.clone(),
         ]
         .concat();
-        assert_eq!(expected.len(), 67);
+        assert_eq!(expected.len(), 75);
         assert!(view.public_inputs_are(&expected));
-        assert!(view.is_const(view.public_inputs()[66], 2));
+        assert!(view.is_const(view.public_inputs()[66], 3));
         // Immunefi #105082. What a structural view can pin: the eight signed-head limbs are
         // fresh arithmetic outputs (the products with the mode bit), not the conditionally
         // verified proof's own public-input wires and not a constant, and the mode bit is a
@@ -672,11 +762,23 @@ mod native_connection_certificate {
             assert!(!view.same(*limb, s[SIGNED_HEAD_MEMBER_SET_OFFSET + i]));
             assert!(!view.is_const(*limb, 0));
         }
+        // hunt-2 T1-7: the same holds for the eight deployment limbs (67..75).
+        assert_eq!(c.probe.signed_head_deployment.len(), BYTES32_LEN);
+        for (i, limb) in c.probe.signed_head_deployment.iter().enumerate() {
+            assert!(!view.same(*limb, s[SIGNED_HEAD_DEPLOYMENT_OFFSET + i]));
+            assert!(!view.is_const(*limb, 0));
+            assert!(
+                !c.probe
+                    .signed_head_member_set
+                    .iter()
+                    .any(|m| view.same(*m, *limb))
+            );
+        }
         assert!(!view.is_const(c.has_signed_head.target, 0));
         assert!(!view.is_const(c.has_signed_head.target, 1));
         let ids = |ts: &[Target]| ts.iter().map(|t| view.rep(*t)).collect::<Vec<_>>();
         let cert = serde_json::json!({
-            "schema": 2,
+            "schema": 3,
             "scope": "actual LateIncomingCircuit constructor with test Balance and test binding verifier keys; structural connections only",
             "circuit_digest": c.data.verifier_only.circuit_digest.elements.map(|x| x.to_canonical_u64()),
             "degree_bits": c.data.common.degree_bits(),
@@ -688,15 +790,16 @@ mod native_connection_certificate {
             "previous_channel": view.rep(previous.pis.channel_id.value),
             "token": view.rep(c.receive.transfer_witness.transfer.token_index),
             "amount": ids(&amount), "aux": ids(&aux), "public_inputs": ids(view.public_inputs()),
-            "zero": view.rep(amount[0]), "two": view.rep(view.public_inputs()[66]), "three": view.rep(q[57]),
+            "zero": view.rep(amount[0]), "version": view.rep(view.public_inputs()[66]), "three": view.rep(q[57]),
             "signed_head": ids(s), "has_signed_head": view.rep(c.has_signed_head.target),
             "signed_head_member_set": ids(&c.probe.signed_head_member_set),
+            "signed_head_deployment": ids(&c.probe.signed_head_deployment),
         });
         if let Ok(path) = std::env::var("INTMAX_LATE_CERTIFICATE_OUT") {
             std::fs::write(path, serde_json::to_string_pretty(&cert).unwrap() + "\n").unwrap();
         }
         println!(
-            "late connection certificate checked: 66 binding PIs, 17 signed-head PIs, 67 registered PIs, degree_bits={}",
+            "late connection certificate checked: 66 binding PIs, 25 signed-head PIs, 75 registered PIs, degree_bits={}",
             c.data.common.degree_bits()
         );
     }

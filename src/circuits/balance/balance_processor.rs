@@ -244,3 +244,9 @@ struct BalanceProcessorBytes {
     switch_board: Vec<u8>,
     balance: Vec<u8>,
 }
+
+// Why a debit must be proved funded BEFORE it is signed (hunt-2 T1-6): once posted, an unfunded
+// own send has no Balance step. A child of this module to reach the processor's own circuits.
+#[cfg(test)]
+#[path = "unfunded_posted_debit_tests.rs"]
+mod unfunded_posted_debit_tests;

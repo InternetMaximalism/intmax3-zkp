@@ -185,6 +185,9 @@ const VALIDITY_DA_COMPANIONS: &[(&str, &str, &str)] = &[
 /// update this explicit table and receive its own real-proof size/gas admission. The digest pins
 /// the complete canonical Solidity constructor configuration (including every gate row and WHIR
 /// parameter); the separate on-chain gas suites admit the matching real proofs.
+// 2026-12-18 (hunt-2 T1-7): the close and cancel-close statements gained the eight deployment
+// limbs (103 -> 111 and 29 -> 37 public inputs, +64 compact bytes each). The other five profiles
+// are unchanged.
 const PRODUCTION_RESOURCE_PROFILES: &[(&str, usize, usize, usize, usize, &str)] = &[
     // config, public inputs, constants, selectors, exact compact grammar maximum, config ABI hash
     (
@@ -205,11 +208,11 @@ const PRODUCTION_RESOURCE_PROFILES: &[(&str, usize, usize, usize, usize, &str)] 
     ),
     (
         "close_intent_mle_config.json",
-        103,
+        111,
         5,
         3,
-        126_852,
-        "0x67cf9c2be5b09a418ef52dd7a5f2e238dc952407addfc4f8f6a47ea44c227c0f",
+        126_916,
+        "0x23fdced252b710689118ae3c4cca5730d1625f5f823f0d92cd1e3825815bc4d6",
     ),
     (
         "withdrawal_claim_mle_config.json",
@@ -229,11 +232,11 @@ const PRODUCTION_RESOURCE_PROFILES: &[(&str, usize, usize, usize, usize, &str)] 
     ),
     (
         "cancel_close_mle_config.json",
-        29,
+        37,
         5,
         3,
-        126_260,
-        "0xca6f039e2b7c1702346e376ab3a8d3e770f549986c150c797fcc3e72903e6301",
+        126_324,
+        "0x0e0030a0e013f5e152a954d6521a4121df53584869550f7fdb85b210474a2155",
     ),
     (
         "close_asset_backing_mle_config.json",
@@ -2437,7 +2440,7 @@ fn production_statement_profiles_are_explicitly_pinned_for_resource_admission() 
         max_public_inputs = max_public_inputs.max(circuit.num_public_inputs);
         max_gate_rows = max_gate_rows.max(config.verification_config.gates.len());
     }
-    assert_eq!(max_public_inputs, 103, "parent production PI maximum drift");
+    assert_eq!(max_public_inputs, 111, "parent production PI maximum drift");
     assert_eq!(
         max_gate_rows, 13,
         "parent production gate-row maximum drift"

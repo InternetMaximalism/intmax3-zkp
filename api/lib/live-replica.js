@@ -45,6 +45,15 @@ const SIDECARS = [
   'burn_descriptor.json', 'burn_cosigned.json', 'pw_producer.json', 'last_burn.json',
   'pw_artifacts.json', 'inter_operation.json',
 ];
+// Pending inter-channel credits of the channel (hunt-2 T1-5). Between the source's debit and the
+// destination's import (which waits for the source block's L1 post) the package in
+// `<channel>/pending_inter_credits/` is the destination's copy of the source's N-of-N signed
+// debit, and the handoff beside it says the source side is done. A standby that takes the channel
+// over without them cannot import the credit. Shipped with every bundle; a file that is gone on
+// the sender is NOT deleted on the standby (the import is idempotent: a package that was already
+// applied is retired by the CLI's replay ledger, never credited twice).
+const PENDING_CREDIT_DIR = 'pending_inter_credits';
+const PENDING_CREDIT_FILE = /^[0-9a-f]{64}(\.handoff)?\.json$/;
 
 let transport = null; // { selfUrl, peers: [{ url }], log }
 const inflight = new Map(); // channel -> Promise
@@ -74,6 +83,12 @@ function collect(ch) {
   add(journalRel(), producer.JOURNAL);
   add(snapshotRel(ch), snapshotPath);
   for (const name of SIDECARS) add(sidecarRel(ch, name), cli.wc(ch, name));
+  const pendingDir = cli.wc(ch, PENDING_CREDIT_DIR);
+  let pending = [];
+  try { pending = fs.readdirSync(pendingDir); } catch (e) { /* no pending credit */ }
+  for (const name of pending.sort()) {
+    if (PENDING_CREDIT_FILE.test(name)) add(sidecarRel(ch, path.posix.join(PENDING_CREDIT_DIR, name)), path.join(pendingDir, name));
+  }
   const journal = JSON.parse(fs.readFileSync(producer.JOURNAL, 'utf8'));
   return {
     schemaVersion: 1,
@@ -255,7 +270,8 @@ function promote(ch, fromKey) {
     const src = path.join(dir, ...rel.split('/'));
     const dst = rel.startsWith('producer/')
       ? (rel === journalRel() ? producer.JOURNAL : producer.liveSnapshotPath(ch))
-      : cli.wc(ch, path.posix.basename(rel));
+      // A channel file keeps its place inside the channel directory (pending_inter_credits/…).
+      : cli.wc(ch, rel.startsWith(`ch${ch}/`) ? path.join(...rel.slice(`ch${ch}/`.length).split('/')) : path.posix.basename(rel));
     writePrivate(dst, fs.readFileSync(src));
   }
   return { promoted: true, channel: ch, from: manifest.from, journalGeneration: manifest.journalGeneration, verified: r.stdout.trim() };

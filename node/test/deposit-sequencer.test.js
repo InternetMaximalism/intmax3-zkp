@@ -25,6 +25,7 @@ function reset({ head = 5000, deployedAt = 100, cap = 1000, retention = Infinity
   delete process.env.DEPOSIT_SCAN_FROM_BLOCK;
   delete process.env.CONTRACTS_DIR;
   nextIndex = 0; liveAwaiting = {}; imports = []; journaled = []; importBehaviour = () => {};
+  blocks = []; validity = null; producerBlock = 0;
   fs.rmSync(path.join(work, 'producer'), { recursive: true, force: true });
   for (const ch of [7, 8]) {
     fs.mkdirSync(cli.wc(ch, ''), { recursive: true });
@@ -69,10 +70,27 @@ cli.cli = (ch, args) => {
   fs.writeFileSync(cli.wc(ch, args[3]), JSON.stringify({ depositIndex: index }));
   return '';
 };
-producer.status = async () => ({ nextDepositIndex: nextIndex });
+producer.status = async () => ({ nextDepositIndex: nextIndex, blockNumber: producerBlock });
 producer.postDeposit = async request => {
   if (request.depositIndex !== nextIndex) throw new Error(`L1 deposit index ${request.depositIndex} is stale or skipped; producer expects ${nextIndex}`);
   journaled.push(request.depositIndex); nextIndex += 1;
+  blocks.push([request.depositIndex]); producerBlock += 1;
+};
+// Hunt-2 "dust": a run of deposits no channel imports is ONE producer block. `blocks` records
+// every producer block a deposit command opened, with the deposit indices it sealed.
+let blocks = [], validity = null, producerBlock = 0;
+producer.postDepositBatch = async requests => {
+  for (const request of requests) {
+    if (request.depositIndex !== nextIndex) throw new Error(`L1 deposit index ${request.depositIndex} is stale or skipped; producer expects ${nextIndex}`);
+    journaled.push(request.depositIndex); nextIndex += 1;
+  }
+  blocks.push(requests.map(r => r.depositIndex)); producerBlock += 1;
+};
+// `validity = null`: the daemon runs no resident validity prover (the default of these tests).
+producer.validityStatus = async () => {
+  if (!validity) throw Object.assign(new Error('block producer rejected request [validity_not_configured]'), { code: 'validity_not_configured' });
+  if (validity.error) throw validity.error;
+  return { candidate: validity.candidate || null, finalizedBlockNumber: validity.finalizedBlockNumber };
 };
 producer.liveStatus = async ch => ({ awaitingChannelBinding: !!liveAwaiting[ch] });
 require.cache[require.resolve('../../api/lib/deposit-pipeline')] = {
@@ -81,6 +99,7 @@ require.cache[require.resolve('../../api/lib/deposit-pipeline')] = {
       const d = chain.deposits.find(x => x.txHash === txHash);
       importBehaviour(d, 'before-post');
       nextIndex += 1;                                  // the pipeline journals it...
+      blocks.push([d.index]); producerBlock += 1;
       importBehaviour(d, 'after-post');
       imports.push({ ch, slot, index: d.index, custody: opts.allowUnboundDepositor });
     },
@@ -234,4 +253,97 @@ test('an explicit DEPOSIT_SCAN_FROM_BLOCK is used first', async () => {
 test('with old state pruned and no record, the operator is told what to configure', async () => {
   reset({ head: 50000, deployedAt: 100, retention: 10000 });
   await assert.rejects(sequencer.run(withLock), /set DEPOSIT_SCAN_FROM_BLOCK/);
+});
+
+// ── hunt-2 "dust" (T1-1 variant B, E6-2) ─────────────────────────────────────────────────────
+// IntmaxRollup.deposit is permissionless and takes 1 wei. Before the fix every deposit was its own
+// producer block, i.e. its own L1 posting round, so K dust deposits put K rounds in front of the
+// next channel block. The measurement below is the number of producer blocks K deposits open.
+const dust = (from, count, block = 1200) => {
+  for (let i = from; i < from + count; i++) deposit(i, { recipient: RECIPIENT.foreign, depositor: STRANGER, block });
+};
+// A block mined after the sequencer's last scan, already reorg-safe at the new head.
+const laterBlock = () => { chain.head += 10; return chain.head - 5; };
+
+test('dust: 40 one-wei deposits to a stranger open ONE producer block, not 40', async () => {
+  reset();
+  dust(0, 40);
+  await sequencer.run(withLock);
+  assert.equal(nextIndex, 40, 'every deposit is journaled: the index order never stalls');
+  assert.equal(blocks.length, 1, 'before hunt-2: 40 blocks (one L1 posting round each)');
+  assert.deepEqual(blocks[0], Array.from({ length: 40 }, (_, i) => i));
+});
+
+test('dust: a run larger than the per-block cap is cut at the cap, and a relay deposit behind it is still imported', async () => {
+  reset();
+  dust(0, 300);
+  deposit(300, { recipient: RECIPIENT[7], depositor: ALICE, block: 1300 });
+  await sequencer.run(withLock);
+  assert.deepEqual(blocks.map(b => b.length), [128, 128, 44, 1], 'ceil(300/128) blocks of dust, then the import\'s own block');
+  assert.deepEqual(imports.map(i => i.index), [300]);
+  assert.equal(nextIndex, 301);
+});
+
+test('dust: while a producer block is not finalized on L1, a stranger run opens no further block', async () => {
+  reset();
+  // The resident validity prover is at block 0 and the producer head is block 0: the first run may
+  // open the one block of the next candidate.
+  validity = { finalizedBlockNumber: 0 };
+  dust(0, 5);
+  await sequencer.run(withLock);
+  assert.deepEqual(blocks, [[0, 1, 2, 3, 4]]);
+  // More dust arrives every pass while that block is still unfinalized: nothing is journaled, pass
+  // after pass, however many deposits there are.
+  for (let pass = 0; pass < 20; pass++) {
+    dust(5 + pass * 10, 10, laterBlock());
+    await sequencer.run(withLock);
+  }
+  assert.equal(blocks.length, 1, 'dust added no block in front of the channel traffic of this candidate');
+  assert.equal(nextIndex, 5);
+  // A proved candidate that is still being published defers too.
+  validity = { finalizedBlockNumber: 0, candidate: { candidateId: '0x1' } };
+  await sequencer.run(withLock);
+  assert.equal(blocks.length, 1);
+  // A transient L1 read-back failure of the daemon is not read as "no validity prover".
+  validity = { error: new Error('retry against one stable finalized block') };
+  await sequencer.run(withLock);
+  assert.equal(blocks.length, 1);
+  // The candidate is finalized: the cursor is the producer head again, and ONE more block takes
+  // the next run (cut at the cap).
+  validity = { finalizedBlockNumber: 1 };
+  await sequencer.run(withLock);
+  assert.deepEqual(blocks.map(b => b.length), [5, 128]);
+  // Still at most one per candidate.
+  await sequencer.run(withLock);
+  assert.equal(blocks.length, 2);
+});
+
+test('dust: a deposit to a relay channel queued behind deferred dust forces the runs ahead of it', async () => {
+  reset();
+  validity = { finalizedBlockNumber: 0 };
+  producerBlock = 3; // three channel blocks are not finalized yet
+  dust(0, 7);
+  await sequencer.run(withLock);
+  assert.equal(blocks.length, 0, 'deferred: only strangers are waiting');
+  deposit(7, { recipient: RECIPIENT[7], depositor: ALICE, block: laterBlock() });
+  await sequencer.run(withLock);
+  assert.deepEqual(blocks, [[0, 1, 2, 3, 4, 5, 6], [7]]);
+  assert.deepEqual(imports.map(i => i.index), [7]);
+});
+
+test('dust: a deferred run is journaled after the defer interval even under continuous load', async () => {
+  reset();
+  validity = { finalizedBlockNumber: 0 };
+  producerBlock = 1;
+  dust(0, 3);
+  await sequencer.run(withLock);
+  assert.equal(blocks.length, 0);
+  // Age the recorded deferral past DEPOSIT_JOURNAL_MAX_DEFER_MS (1 h).
+  const file = path.join(work, 'producer', 'deposit-sequencer.json');
+  const state = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.ok(state.pending[0].deferredSince > 0, 'the deferral time survives a relay restart');
+  state.pending[0].deferredSince -= 3600_001;
+  fs.writeFileSync(file, JSON.stringify(state));
+  await sequencer.run(withLock);
+  assert.deepEqual(blocks, [[0, 1, 2]]);
 });

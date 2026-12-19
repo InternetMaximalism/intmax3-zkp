@@ -221,7 +221,41 @@ function postDeposit(deposit, requestId) {
   });
 }
 
-function postInterChannel(signedState, debitPayload, descriptor, requestId) {
+// Several consecutive L1 deposits sealed in ONE keyless producer block (hunt-2 "dust": one block
+// per deposit let K one-wei deposits put K L1 posting rounds in front of the next channel block).
+// The daemon reconciles every leaf exactly as `postDeposit` does.
+function postDepositBatch(deposits, requestId) {
+  return execute({
+    command: 'postDepositBatch',
+    requestId: requestId || stableRequestId('deposit-batch', deposits),
+    deposits,
+  });
+}
+
+// The block producer admits no block of a channel that has EXITED on L1: IntmaxRollup refuses
+// every post of it for good, and one such journaled block stops every later block of every channel
+// (lib/producer-admission.js). A request the producer already holds is a replay of a committed
+// block (crash recovery, destination credit) and must still answer with its receipt, so the
+// refusal applies only to a state the producer's head has not reached.
+async function refuseBlockOfExitedChannel(signedState, { producerStatus = status, admission = require('./producer-admission') } = {}) {
+  const channelId = Number(signedState && signedState.channelId);
+  if (!Number.isSafeInteger(channelId) || channelId <= 0) return;
+  let refusal = null;
+  try { admission.assertAdmissible(channelId, 'post'); }
+  catch (error) {
+    if (!error || error.code !== 'PRODUCER_ADMISSION_CHANNEL_EXITED') throw error;
+    refusal = error;
+  }
+  if (!refusal) return;
+  const head = ((await producerStatus()).channelHeads || []).find(h => Number(h.channelId) === channelId);
+  const version = signedState.balanceState && signedState.balanceState.stateVersion;
+  const alreadyJournaled = head && (String(head.stateDigest).toLowerCase() === String(signedState.digest).toLowerCase()
+    || (version !== undefined && BigInt(head.stateVersion) >= BigInt(version)));
+  if (!alreadyJournaled) throw refusal;
+}
+
+async function postInterChannel(signedState, debitPayload, descriptor, requestId) {
+  await refuseBlockOfExitedChannel(signedState);
   const body = { signedState, debitPayload, descriptor };
   return execute({
     command: 'postInterChannel',
@@ -461,6 +495,8 @@ module.exports = {
   configureLocalValidity, enableLocalValidity,
   execute,
   postDeposit,
+  postDepositBatch,
+  refuseBlockOfExitedChannel,
   postInterChannel,
   prepareCloseFunding,
   postCloseFunding,

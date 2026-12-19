@@ -116,7 +116,8 @@ contract RollupFraudHardeningTest is Test {
             new MockPinnedMleVerifierV2(31337),
             bytes32(0),
             0.1 ether,
-            0.001 ether
+            0.001 ether,
+            0
         );
         rollup.setKzgVerifier(BlobKZGVerifierExt(address(new TestProofDaVerifier())));
         rollup.setBlockProducer(address(this), true);
@@ -206,7 +207,8 @@ contract RollupFraudHardeningTest is Test {
             new MockPinnedMleVerifierV2(31337),
             bytes32(0),
             0.1 ether,
-            0.001 ether
+            0.001 ether,
+            0
         );
         r.setBlockProducer(submitter, true);
         r.setKzgVerifier(BlobKZGVerifierExt(address(new TestProofDaVerifier())));

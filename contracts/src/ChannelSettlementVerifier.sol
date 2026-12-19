@@ -34,10 +34,12 @@ contract ChannelSettlementVerifier is IChannelSettlementVerifier {
     /// Number of RAW Goldilocks public-input limbs the close circuit registers (mirrors Rust
     /// `CHANNEL_CLOSE_PUBLIC_INPUTS_LEN`, src/circuits/channel/close_pis.rs). The close
     /// `WrapperCircuit` re-registers them VERBATIM, so the adapter-authenticated public input is this
-    /// raw 103-limb vector — NOT an 8-limb keccak like validity/withdrawal. Stage 3 inserted
+    /// raw 111-limb vector — NOT an 8-limb keccak like validity/withdrawal. Stage 3 inserted
     /// `finalSettledTxAccumulatorRoot` (8 limbs) after `finalSettledTxChain`, shifting the tail +8;
-    /// multi-token (§N-6, TM-11) appended `tokenFundsDigest` (8 limbs) at the very end (95..103).
-    uint256 internal constant CLOSE_PI_LEN = 103;
+    /// multi-token (§N-6, TM-11) appended `tokenFundsDigest` (8 limbs, 95..103); hunt-2 T1-7
+    /// appended the deployment digest (8 limbs) at the very end (103..111). No earlier offset
+    /// moved.
+    uint256 internal constant CLOSE_PI_LEN = 111;
     /// "IMTF" — token-funds digest domain (multitoken §N-6, TM-11). MUST equal Rust
     /// `TOKEN_FUNDS_DIGEST_DOMAIN` (src/constants.rs) so the on-chain recompute is byte-identical
     /// to `src/common/channel.rs::token_funds_digest`.
@@ -59,10 +61,11 @@ contract ChannelSettlementVerifier is IChannelSettlementVerifier {
     /// Phase C1: RAW Goldilocks PI limb count for the CORRECTED cancel-close circuit (mirror Rust
     /// `CANCEL_CLOSE_PUBLIC_INPUTS_LEN`, src/circuits/channel/cancel_close_pis.rs). Its
     /// `WrapperCircuit` re-registers the limbs VERBATIM, so the authenticated public input is this raw
-    /// 29-limb vector. Layout: channelId(1) | closeIntentDigest/closeStateId(8) |
+    /// 37-limb vector. Layout: channelId(1) | closeIntentDigest/closeStateId(8) |
     /// memberSetCommitment(8) | closeFinalStateVersion(2 hi,lo) |
-    /// revivedStateVersion(2 hi,lo) | revivedChannelStateDigest(8).
-    uint256 internal constant CANCEL_CLOSE_PI_LEN = 29;
+    /// revivedStateVersion(2 hi,lo) | revivedChannelStateDigest(8) | deployment(8; hunt-2 T1-7,
+    /// appended, no earlier offset moved).
+    uint256 internal constant CANCEL_CLOSE_PI_LEN = 37;
     /// 2**32 — every close PI limb is a u32 word, so a canonical limb is strictly below this.
     uint256 internal constant LIMB_BOUND = 0x1_0000_0000;
 
@@ -164,15 +167,19 @@ contract ChannelSettlementVerifier is IChannelSettlementVerifier {
     /// @notice REAL on-chain verification of the channel-close-intent proof (Phase A).
     /// @dev SECURITY: replaces the former tautological `closePIHash`+`_matches` stub. Two checks,
     ///      both mandatory:
-    ///        1. `_bindCloseLimbsStrict` binds ALL 103 raw Goldilocks public-input limbs of the
+    ///        1. `_bindCloseLimbsStrict` binds ALL 111 raw Goldilocks public-input limbs of the
     ///           close proof, limb-by-limb with STRICT equality (no masking), to the expected vector
     ///           rebuilt from `fields` (`_expectedCloseLimbs`). This binds channelId(0),
     ///           finalStateVersion(67..68), finalSettledTxChain(69..76),
     ///           finalSettledTxAccumulatorRoot(77..84), memberSetCommitment(85..92),
-    ///           memberCount(93), delegateCount(94) and tokenFundsDigest(95..102) — NONE are left
-    ///           free. The tokenFundsDigest limbs are a RECOMPUTE over the supplied
-    ///           (tokenRegistry, tokenCount, channelFundAmounts) — see `_expectedCloseLimbs` — so
-    ///           the per-token settlement vectors the Manager stores are proof-bound (TM-11).
+    ///           memberCount(93), delegateCount(94), tokenFundsDigest(95..102) and
+    ///           deployment(103..110) — NONE are left free. The tokenFundsDigest limbs are a
+    ///           RECOMPUTE over the supplied (tokenRegistry, tokenCount, channelFundAmounts) — see
+    ///           `_expectedCloseLimbs` — so the per-token settlement vectors the Manager stores are
+    ///           proof-bound (TM-11). The deployment limbs are the Manager's immutable
+    ///           `deploymentDigest` (`fields.deployment`, Manager-injected like
+    ///           `memberSetCommitment`): the closing head must have been signed for the Manager's
+    ///           own (chain, Rollup) — hunt-2 T1-7.
     ///        2. The dedicated pinned v2 adapter verifies the compact proof against the close
     ///           circuit's immutable VK/configuration, blocking cross-circuit replay.
     ///      The adapter is fixed in the constructor: there is no verification-disabled window.
@@ -183,7 +190,7 @@ contract ChannelSettlementVerifier is IChannelSettlementVerifier {
     ///      the N-of-N Falcon signatures. The Manager supplies the delegate count registered at
     ///      settlement activation in `fields.minDelegateCount`, and this verifier requires the proof's
     ///      count to be at least that floor before writing the PROOF's value into
-    ///      the expected vector. Thus all 103 limbs remain accounted for; delegates that joined after
+    ///      the expected vector. Thus all 111 limbs remain accounted for; delegates that joined after
     ///      activation are closable, and no registered delegate can be dropped from the boundary.
     function verifyCloseIntent(CloseProofFields calldata fields, bytes calldata compactProof)
         external
@@ -196,7 +203,7 @@ contract ChannelSettlementVerifier is IChannelSettlementVerifier {
 
     /// @notice Strictly bind an already-authenticated close PI vector to application fields.
     /// @dev SECURITY / AUTHORITY BOUNDARY: this function is deliberately stateless and confers no
-    ///      authorization. It can be called by anyone and merely answers whether one 103-limb
+    ///      authorization. It can be called by anyone and merely answers whether one 111-limb
     ///      vector matches `fields`. `ChannelSettlementManager` is the value-bearing caller: it
     ///      constructor-pins this contract's `closeMleVerifier`, calls that adapter itself, and only
     ///      then supplies the authenticated result here. Keeping proof verification mandatory in
@@ -247,7 +254,7 @@ contract ChannelSettlementVerifier is IChannelSettlementVerifier {
     }
 
     /// @dev Bind the proof's public-input limbs to the expected close vector. `pi` MUST be exactly
-    ///      `CLOSE_PI_LEN` (103) limbs; each limb MUST equal the expected limb (strict equality, no
+    ///      `CLOSE_PI_LEN` (111) limbs; each limb MUST equal the expected limb (strict equality, no
     ///      masking) AND be a canonical u32 (`< 2**32`). Reverts on any violation — there is no
     ///      partial / masked match.
     function _bindCloseLimbsStrict(uint256[] memory pi, uint256[] memory expected) internal pure {
@@ -263,7 +270,7 @@ contract ChannelSettlementVerifier is IChannelSettlementVerifier {
         }
     }
 
-    /// @notice TEST-INTROSPECTION HELPER: public view passthrough exposing the EXPECTED 103-limb
+    /// @notice TEST-INTROSPECTION HELPER: public view passthrough exposing the EXPECTED 111-limb
     ///         close public-input vector for `fields`. Lets the manager-lifecycle tests build a
     ///         authenticated close public-input vector whose limbs equal exactly what
     ///         `verifyCloseIntent`'s `_bindCloseLimbsStrict` will require. It is a pure view of the
@@ -311,7 +318,7 @@ contract ChannelSettlementVerifier is IChannelSettlementVerifier {
         return keccak256(pre);
     }
 
-    /// @dev Build the EXPECTED 103-limb close public-input vector from `fields`, in the EXACT order
+    /// @dev Build the EXPECTED 111-limb close public-input vector from `fields`, in the EXACT order
     ///      of the Rust `ChannelClosePublicInputs::to_u64_vec()` (layout pinned by the Rust
     ///      `close_public_inputs_roundtrip` limb-index assertions and the Solidity
     ///      `test_expectedCloseLimbs_goldenVector`). Each multi-limb field is split into big-endian
@@ -321,7 +328,8 @@ contract ChannelSettlementVerifier is IChannelSettlementVerifier {
     ///      (tokenRegistry, tokenCount, channelFundAmounts) — neither is a caller-suppliable digest,
     ///      so the strict bind forces the proof's in-circuit digests to equal recomputes over the
     ///      vectors the Manager will settle with (TM-11). `memberSetCommitment` (limbs 85..92) is
-    ///      the channel-registered value the manager passes.
+    ///      the channel-registered value the manager passes, and `deployment` (limbs 103..110) is
+    ///      the manager's immutable deployment digest.
     ///
     ///      Layout (limb index → field):
     ///        [0]      channelId
@@ -347,6 +355,16 @@ contract ChannelSettlementVerifier is IChannelSettlementVerifier {
     ///        [94]     delegateCount                  (shifted +8; B-2: the caller-VALIDATED value,
     ///                 see `delegateCount` below)
     ///        [95..102] tokenFundsDigest              (multi-token §N-6, RECOMPUTED, appended)
+    ///        [103..110] deployment                   (hunt-2 T1-7, appended; MANAGER-INJECTED)
+    ///
+    ///      SECURITY (hunt-2 T1-7): limbs 103..110 are the deployment digest D
+    ///      (`DeploymentDigest.ofRollup(rollup)`) that ends the member-signed IMCH preimage of the
+    ///      closing head; the close circuit registers the same wires that feed that preimage, in
+    ///      the signature mode and in the posted-head mode. The expected value is
+    ///      `fields.deployment`, which `ChannelSettlementManager._runCloseVerify` fills from its
+    ///      immutable `deploymentDigest` and no caller field reaches. Strict equality like every
+    ///      other limb: a head the registered members signed for another Rollup or chain (same
+    ///      keys, same channel id) carries another D and fails `"close limb mismatch"`.
     ///
     /// @param delegateCount B-2: the already-validated limb-94 value. The binding path first
     ///        requires it to equal the Manager's immutable snapshot count and satisfy capacity,
@@ -390,6 +408,8 @@ contract ChannelSettlementVerifier is IChannelSettlementVerifier {
         // the very end. The strict bind then forces the proof's member-signed in-circuit TFD to
         // equal this recompute, proof-binding the (registry, count, amounts) the Manager stores.
         c = _putBytes32(limbs, c, tokenFundsDigest(fields.tokenRegistry, fields.tokenCount, fields.channelFundAmounts));
+        // Hunt-2 T1-7: the Manager-injected deployment digest, appended at the very end.
+        c = _putBytes32(limbs, c, fields.deployment);
         require(c == CLOSE_PI_LEN, "close limb count");
     }
 
@@ -441,7 +461,7 @@ contract ChannelSettlementVerifier is IChannelSettlementVerifier {
     // pinned adapter. There is no post-deployment initializer and no verification-disabled seam.
     // =======================================================================
 
-    /// @dev Build the EXPECTED 29-limb cancel-close PI vector, in the EXACT order of the Rust
+    /// @dev Build the EXPECTED 37-limb cancel-close PI vector, in the EXACT order of the Rust
     ///      `CancelClosePublicInputs::to_u64_vec()` (pinned by the Rust↔Solidity golden vector
     ///      `cancel_close_public_inputs_match_solidity_shared_vector`). Layout:
     ///        [0]      channelId                  (u32 value)
@@ -450,19 +470,30 @@ contract ChannelSettlementVerifier is IChannelSettlementVerifier {
     ///        [17..19] closeFinalStateVersion     (hi, lo; Manager pending-close value)
     ///        [19..21] revivedStateVersion        (hi, lo)
     ///        [21..29] revivedChannelStateDigest  (8 BE u32)
+    ///        [29..37] deployment                 (8 BE u32) — the Manager's deployment digest
+    ///                                            (manager-injected; hunt-2 T1-7, appended)
     ///
     ///      SECURITY (Finding D fix): `memberSetCommitment` is NOT a caller-supplied request field —
     ///      `ChannelSettlementManager.cancelClose` passes `registeredMemberSetCommitment()` here, the
     ///      SAME mechanism the close path uses (`_runCloseVerify`). The strict bind then forces the
     ///      proof's in-circuit member-set commitment to equal the channel's registered member set, so
     ///      a third party cannot forge a cancel with their own keys.
+    ///
+    ///      SECURITY (hunt-2 T1-7): `deployment` is not a request field either —
+    ///      `ChannelSettlementManager.cancelClose` passes its immutable `deploymentDigest`. The
+    ///      cancel circuit registers, as limbs 29..37, the deployment words that end the IMCH
+    ///      preimage of the revived head whose N-of-N signatures it verified, so the strict bind
+    ///      accepts only a head signed for the Manager's own (chain, Rollup). The member-set bind
+    ///      alone did not give this: one key set registered for one channel id on two deployments
+    ///      has one commitment, and its heads cancelled closes on both.
     function _expectedCancelCloseLimbs(
         bytes4 channelId,
         bytes32 closeIntentDigest,
         bytes32 memberSetCommitment,
         uint64 closeFinalStateVersion,
         uint64 revivedStateVersion,
-        bytes32 revivedChannelStateDigest
+        bytes32 revivedChannelStateDigest,
+        bytes32 deployment
     ) internal pure returns (uint256[] memory limbs) {
         limbs = new uint256[](CANCEL_CLOSE_PI_LEN);
         uint256 c = 0;
@@ -472,6 +503,7 @@ contract ChannelSettlementVerifier is IChannelSettlementVerifier {
         c = _putU64(limbs, c, closeFinalStateVersion);
         c = _putU64(limbs, c, revivedStateVersion);
         c = _putBytes32(limbs, c, revivedChannelStateDigest);
+        c = _putBytes32(limbs, c, deployment);
         require(c == CANCEL_CLOSE_PI_LEN, "cancel limb count");
     }
 
@@ -662,11 +694,11 @@ contract ChannelSettlementVerifier is IChannelSettlementVerifier {
     /// @dev SECURITY: replaces the former forgeable `cancelPIHash`+`_matches` stub (the legacy
     ///      41-limb revived-tx design had no member binding — Finding D — and an unsound staleness
     ///      predicate — Finding B). Two mandatory checks:
-    ///        1. `_bindLimbsStrict` binds ALL 29 raw Goldilocks limbs limb-by-limb (strict eq,
+    ///        1. `_bindLimbsStrict` binds ALL 37 raw Goldilocks limbs limb-by-limb (strict eq,
     ///           <2**32, no mask) to the expected vector. This binds channelId(0),
     ///           closeIntentDigest(1..8), memberSetCommitment(9..16),
-    ///           closeFinalStateVersion(17..18), revivedStateVersion(19..20), and
-    ///           revivedChannelStateDigest(21..28) — NONE are left free. The in-circuit
+    ///           closeFinalStateVersion(17..18), revivedStateVersion(19..20),
+    ///           revivedChannelStateDigest(21..28) and deployment(29..36) — NONE are left free. The in-circuit
     ///           constraints prove `revivedStateVersion > closeFinalStateVersion` and the era
     ///           fence against the canonical close state whose legacy ABI key is
     ///           `closeIntentDigest`.
@@ -677,6 +709,13 @@ contract ChannelSettlementVerifier is IChannelSettlementVerifier {
     ///      (NOT a caller request field). The strict bind forces the proof's in-circuit member-set
     ///      commitment to equal it, so the verified signing keys are the channel's registered
     ///      members — a third party cannot forge a cancel with their own keys.
+    ///      HUNT-2 T1-7 FIX: `deployment` is the Manager's immutable deployment digest
+    ///      (`DeploymentDigest.ofRollup(rollup)`), passed by `ChannelSettlementManager.cancelClose` and
+    ///      NOT a caller request field. The strict bind forces the deployment words of the revived
+    ///      head's signed IMCH preimage (limbs 29..36) to equal it, so a head signed for another
+    ///      deployment by the same registered keys is refused (`"claim limb mismatch"`).
+    ///      This function is stateless: it answers for the `deployment` it is handed. The
+    ///      authority is the Manager, which hands over only its own immutable.
     ///      The adapter is fixed in the constructor: there is no verification-disabled window.
     function verifyCancelClose(
         bytes4 channelId,
@@ -685,6 +724,7 @@ contract ChannelSettlementVerifier is IChannelSettlementVerifier {
         uint64 closeFinalStateVersion,
         uint64 revivedStateVersion,
         bytes32 revivedChannelStateDigest,
+        bytes32 deployment,
         bytes calldata compactProof
     ) external view returns (bool) {
         uint256[] memory publicInputs = cancelCloseMleVerifier.verifyCompactPublicInputs(compactProof);
@@ -696,13 +736,14 @@ contract ChannelSettlementVerifier is IChannelSettlementVerifier {
                 memberSetCommitment,
                 closeFinalStateVersion,
                 revivedStateVersion,
-                revivedChannelStateDigest
+                revivedChannelStateDigest,
+                deployment
             )
         );
         return true;
     }
 
-    /// @notice TEST-INTROSPECTION HELPER: public view of the EXPECTED 29-limb cancel-close PI vector
+    /// @notice TEST-INTROSPECTION HELPER: public view of the EXPECTED 37-limb cancel-close PI vector
     ///         (lets tests compare fixture public inputs with the strict bind). No
     ///         security impact (reveals nothing a caller cannot recompute).
     function expectedCancelCloseLimbs(
@@ -711,7 +752,8 @@ contract ChannelSettlementVerifier is IChannelSettlementVerifier {
         bytes32 memberSetCommitment,
         uint64 closeFinalStateVersion,
         uint64 revivedStateVersion,
-        bytes32 revivedChannelStateDigest
+        bytes32 revivedChannelStateDigest,
+        bytes32 deployment
     ) external pure returns (uint256[] memory) {
         return _expectedCancelCloseLimbs(
             channelId,
@@ -719,7 +761,8 @@ contract ChannelSettlementVerifier is IChannelSettlementVerifier {
             memberSetCommitment,
             closeFinalStateVersion,
             revivedStateVersion,
-            revivedChannelStateDigest
+            revivedChannelStateDigest,
+            deployment
         );
     }
 
@@ -796,7 +839,7 @@ contract ChannelSettlementVerifier is IChannelSettlementVerifier {
     }
 
     // NOTE (multitoken Phase 3): the legacy `closePIHash` outer-keccak mirror was REMOVED. It had
-    // no remaining caller (the live close path strict-binds the 103 raw limbs via
+    // no remaining caller (the live close path strict-binds the 111 raw limbs via
     // `_bindCloseLimbsStrict`, never a keccak of them), and keeping a second, parallel preimage
     // mirror in sync with every PI-layout change is exactly the stale-mirror hazard class TM-11
     // warns about. The canonical IMCS state-identity keccak lives on as `_closeIntentDigest`.

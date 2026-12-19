@@ -1586,6 +1586,15 @@ fn verify_state_linkage(
             "next prev_digest must equal prev digest".to_string(),
         ));
     }
+    // SECURITY (hunt-2 T1-7): the deployment word is chosen once, at genesis, and every
+    // transition kind keeps it (this check is shared by all seven witnesses). Without it a
+    // successor could re-point a channel's signed history at another Rollup or chain: its
+    // digest would still chain to `prev` through `prev_digest`.
+    if next_state.deployment != prev_state.deployment {
+        return Err(ChannelStateUpdateError::InvalidStateLinkage(
+            "deployment must remain unchanged across every transition".to_string(),
+        ));
+    }
     if prev_state.digest != prev_state.signing_digest() {
         return Err(ChannelStateUpdateError::InvalidStateLinkage(
             "prev digest must match signing digest".to_string(),
@@ -2446,6 +2455,7 @@ mod tests {
             shared_native_nullifier_root: Bytes32::default(),
             unallocated_confirmed_incoming: U256::zero(),
             prev_digest: Bytes32::default(),
+            deployment: crate::common::channel::devnet_deployment(),
             digest: Bytes32::default(),
             member_signatures: signatures_for(&record),
         }
@@ -2686,6 +2696,50 @@ mod tests {
         assert!(matches!(
             fixture.witness.verify(&VERIFIER),
             Err(ChannelStateUpdateError::InvalidStateVersion(_))
+        ));
+    }
+
+    /// hunt-2 T1-7: the shared linkage check refuses a successor that names another deployment,
+    /// or none, even though its digest is self-consistent and chains to the predecessor.
+    #[test]
+    fn a_transition_never_changes_the_deployment() {
+        let other = crate::common::channel::deployment_digest(
+            1,
+            Address::from_u32_slice(&[0x1111_1111; 5]).unwrap(),
+        );
+        for word in [other, Bytes32::default()] {
+            let mut fixture = in_channel_fixture();
+            assert_eq!(
+                fixture.witness.prev_state.deployment,
+                crate::common::channel::devnet_deployment()
+            );
+            assert_eq!(
+                fixture.witness.next_state.deployment,
+                fixture.witness.prev_state.deployment
+            );
+            fixture.witness.next_state.deployment = word;
+            fixture.witness.next_state = fixture.witness.next_state.clone().with_computed_digest();
+            assert_eq!(
+                fixture.witness.next_state.prev_digest,
+                fixture.witness.prev_state.digest
+            );
+            match fixture.witness.verify(&VERIFIER) {
+                Err(ChannelStateUpdateError::InvalidStateLinkage(reason)) => {
+                    assert!(reason.contains("deployment"), "{reason}")
+                }
+                other => panic!("expected a deployment linkage refusal, got {other:?}"),
+            }
+        }
+        // The linkage rule itself, on its own.
+        let fixture = in_channel_fixture();
+        let prev = fixture.witness.prev_state.clone();
+        let mut next = fixture.witness.next_state.clone();
+        verify_state_linkage(&prev, &next).expect("honest linkage");
+        next.deployment = other;
+        let next = next.with_computed_digest();
+        assert!(matches!(
+            verify_state_linkage(&prev, &next),
+            Err(ChannelStateUpdateError::InvalidStateLinkage(_))
         ));
     }
 
@@ -3018,6 +3072,7 @@ mod tests {
             shared_native_nullifier_root: Bytes32::default(),
             unallocated_confirmed_incoming: U256::zero(),
             prev_digest: Bytes32::default(),
+            deployment: crate::common::channel::devnet_deployment(),
             digest: Bytes32::default(),
             member_signatures: signatures_for(&record),
         }
@@ -3567,6 +3622,7 @@ mod tests {
             shared_native_nullifier_root: prev_nullifier_root,
             unallocated_confirmed_incoming: prev_unalloc,
             prev_digest: Bytes32::default(),
+            deployment: crate::common::channel::devnet_deployment(),
             digest: Bytes32::default(),
             member_signatures: signatures_for(&record),
         }
@@ -4009,6 +4065,7 @@ mod tests {
             shared_native_nullifier_root: Bytes32::default(),
             unallocated_confirmed_incoming: U256::zero(),
             prev_digest: Bytes32::default(),
+            deployment: crate::common::channel::devnet_deployment(),
             digest: Bytes32::default(),
             member_signatures: signatures_for(&record),
         }

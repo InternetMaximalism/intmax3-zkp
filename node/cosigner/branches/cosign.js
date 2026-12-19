@@ -81,7 +81,14 @@ async function handleInterChannel(event, ctx) {
     const result = cli.readJson(ch.workDir, outFile);
     store.completeAction(actionId, 'ok');
     log.info({ event: 'COSIGN_OK', branch: BRANCHES.PEER_INTER_REQUEST, channel: ch.id, actionId });
-    return { ok: true, status: 200, body: { sourceHead: result.aHead || result, destSnapshot: result.bSnapshot || null } };
+    // Since 2026-12-18 `cosign-inter-transfer` signs the SOURCE debit only. The destination
+    // imports the credit later (`cosign-inter-credit`, run by the destination's sig-cluster once
+    // it reads on L1 that the source block is posted), from the package this command wrote to
+    // `../ch<destination>/pending_inter_credits/`. There is no destination snapshot at send time.
+    const credit = result.pendingCredit
+      ? { status: 'pending', txHash: result.pendingCredit.txHash, destinationChannelId: result.pendingCredit.destinationChannelId }
+      : null;
+    return { ok: true, status: 200, body: { sourceHead: result.aHead || result, destSnapshot: result.bSnapshot || null, ...(credit ? { credit } : {}) } };
   } catch (e) {
     if (!invocationStarted) {
       if (reservedNonce != null) store.releaseOutgoingBaseNonce(reservedNonce, actionId);

@@ -72,6 +72,9 @@ test('a token registration is proposed, proved, then signed with the envelope bo
   assert.equal(events[2].proposing, false);
   assert.equal(events[2].env.INTMAX_PREPARED_EXIT_KIT, 'prepared_exit_kit.json');
   assert.equal(events[2].env.X, '1');
+  // Exit-kit anchor (hunt-2 T1-4): the signing run names the journal THIS host's signer replays
+  // (its own daemon's), so the CLI can refuse a kit proved over another history.
+  assert.equal(events[2].env.INTMAX_SIGNER_PRODUCER_JOURNAL, producer.JOURNAL);
   const envelope = read(7, 'prepared_exit_kit.json');
   assert.equal(envelope.schemaVersion, 3);
   assert.equal(envelope.source, 'liveBalanceService');
@@ -123,9 +126,27 @@ test('installHeadExitKit archives the live kit for the current head', async () =
   write(9, 'channel_backing.json', { rollup: '0x' + '44'.repeat(20) });
   await exitKit.installHeadExitKit(9);
   assert.deepEqual(events[0], { backing: 9 });
-  assert.deepEqual(events[1].env, null);
+  assert.deepEqual(events[1].env, { INTMAX_SIGNER_PRODUCER_JOURNAL: producer.JOURNAL });
   assert.equal(events[1].cmd, 'install-exit-kit');
   assert.equal(read(9, 'installed_exit_kit.json').signedHead.digest, 'head');
+});
+
+test('an operator-configured signer journal is never replaced by a request value', async () => {
+  events.length = 0;
+  const previous = process.env.INTMAX_SIGNER_PRODUCER_JOURNAL;
+  process.env.INTMAX_SIGNER_PRODUCER_JOURNAL = '/replica/from/the/block-producer/journal.json';
+  try {
+    write(11, 'channel_backing.json', { rollup: '0x' + '44'.repeat(20) });
+    // A caller-supplied extraEnv cannot redirect the journal the signer anchors against.
+    await exitKit.cliWithPreparedExitKit(11, ['register-token', '7', 'out.json'],
+      { INTMAX_SIGNER_PRODUCER_JOURNAL: '/attacker/journal.json' });
+    assert.equal(events[2].env.INTMAX_SIGNER_PRODUCER_JOURNAL, '/replica/from/the/block-producer/journal.json');
+    await exitKit.installHeadExitKit(11);
+    assert.equal(events.at(-1).env.INTMAX_SIGNER_PRODUCER_JOURNAL, '/replica/from/the/block-producer/journal.json');
+  } finally {
+    if (previous === undefined) delete process.env.INTMAX_SIGNER_PRODUCER_JOURNAL;
+    else process.env.INTMAX_SIGNER_PRODUCER_JOURNAL = previous;
+  }
 });
 
 test('producer-accepted output closes a lost local signing acknowledgement without reproving', () => {

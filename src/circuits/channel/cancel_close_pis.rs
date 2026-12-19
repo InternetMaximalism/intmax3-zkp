@@ -33,11 +33,20 @@ use crate::{
 //    against `pendingClose.closeIntentDigest`. The circuit recomputes it from channel id, closing
 //    IMCH digest, and close freeze nonce; the latter is the same wire used in the era fence.
 //
+//  - `deployment` (8; hunt-2 T1-7) — the revived state's deployment word
+//    (`ChannelState::deployment`), APPENDED at the end. In-circuit these limbs are the tail of the
+//    revived IMCH preimage, so the exposed word is the one the members signed. L1 strict-binds it
+//    to the deployment digest the Manager injects (its own immutable, never a caller field): a head
+//    the same keys signed for the same channel id on another Rollup or chain carries another word
+//    and cancels nothing here. This is the lane the hunt-2 T1-7 PoC executed.
+//
 // Limb order (pinned by the Solidity `_expectedCancelCloseLimbs`, one BE u32 word per limb):
 //   channelId(1) | closeIntentDigest(8) | memberSetCommitment(8) |
 //   closeFinalStateVersion(2 hi,lo) | revivedStateVersion(2 hi,lo) |
-//   revivedChannelStateDigest(8)
-pub const CANCEL_CLOSE_PUBLIC_INPUTS_LEN: usize = 29;
+//   revivedChannelStateDigest(8) | deployment(8)
+pub const CANCEL_CLOSE_PUBLIC_INPUTS_LEN: usize = 37;
+/// Limb offset of the deployment word in the cancel-close public inputs (the last eight limbs).
+pub const CANCEL_CLOSE_DEPLOYMENT_OFFSET: usize = 29;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -65,6 +74,11 @@ pub struct CancelClosePublicInputs {
     /// IMCH digest of the revived channel state the members N-of-N signed. Recomputed in-circuit
     /// (`ChannelState::signing_digest`) and bound to the verified member signatures.
     pub revived_channel_state_digest: Bytes32,
+    /// hunt-2 T1-7: the revived state's deployment word, the last eight limbs (29..37). The
+    /// tail of the revived IMCH preimage on the same wires; L1 compares it with its own
+    /// deployment digest.
+    #[serde(default)]
+    pub deployment: Bytes32,
 }
 
 #[derive(Debug, Error)]
@@ -139,6 +153,7 @@ impl CancelCloseWitness {
             close_final_state_version: self.close_intent.final_state_version,
             revived_state_version: revived_version,
             revived_channel_state_digest: self.revived_state.signing_digest(),
+            deployment: self.revived_state.deployment,
         })
     }
 }
@@ -160,6 +175,7 @@ impl CancelClosePublicInputs {
             split_u64(self.close_final_state_version),
             split_u64(self.revived_state_version),
             self.revived_channel_state_digest.to_u64_vec(),
+            self.deployment.to_u64_vec(),
         ]
         .concat()
     }
@@ -181,6 +197,10 @@ impl CancelClosePublicInputs {
             revived_state_version: join_u64(&values[19..21]),
             revived_channel_state_digest: Bytes32::from_u64_slice(&values[21..29])
                 .map_err(|e| e.to_string())?,
+            deployment: Bytes32::from_u64_slice(
+                &values[CANCEL_CLOSE_DEPLOYMENT_OFFSET..CANCEL_CLOSE_PUBLIC_INPUTS_LEN],
+            )
+            .map_err(|e| e.to_string())?,
         })
     }
 }
@@ -266,6 +286,7 @@ mod tests {
             shared_native_nullifier_root: Bytes32::default(),
             unallocated_confirmed_incoming: U256::zero(),
             prev_digest: Bytes32::default(),
+            deployment: crate::common::channel::devnet_deployment(),
             digest: Bytes32::default(),
             member_signatures: vec![MemberSignature {
                 member_slot: 0,
@@ -408,8 +429,10 @@ mod tests {
     }
 
     /// GOLDEN VECTOR: the Rust `CancelClosePublicInputs::to_u64_vec()` must produce the SAME
-    /// 29-limb vector as the Solidity `_expectedCancelCloseLimbs` (pinned by the Solidity
-    /// `test_expectedCancelCloseLimbs_goldenVector`, same sentinels). One BE u32 word per limb.
+    /// 37-limb vector as the Solidity `_expectedCancelCloseLimbs` (pinned by the Solidity
+    /// `test_expectedCancelCloseLimbs_goldenVector`, same sentinels for limbs 0..29). One BE u32
+    /// word per limb. Limbs 29..37 are the deployment word: here the sentinel `b32(0x4000)`; on
+    /// L1 the Manager injects its own deployment digest there.
     #[test]
     fn cancel_close_public_inputs_match_solidity_shared_vector() {
         // `b32(tag)` = the 8 BE u32 words [tag, tag+1, ..., tag+7] — mirror of Solidity `_b32`.
@@ -433,9 +456,12 @@ mod tests {
             close_final_state_version: 0x0000_0033_0000_0044,
             revived_state_version: 0x0000_0011_0000_0022,
             revived_channel_state_digest: b32(0x3000),
+            deployment: b32(0x4000),
         };
         let v = pis.to_u64_vec();
         assert_eq!(v.len(), CANCEL_CLOSE_PUBLIC_INPUTS_LEN);
+        assert_eq!(CANCEL_CLOSE_PUBLIC_INPUTS_LEN, 37);
+        assert_eq!(CANCEL_CLOSE_DEPLOYMENT_OFFSET, 29);
         assert_eq!(v[0], 0x0a0b_0c0d, "channel_id");
         for i in 0..8 {
             assert_eq!(v[1 + i], (0x1000 + i as u64), "close_intent_digest");
@@ -445,7 +471,11 @@ mod tests {
                 (0x3000 + i as u64),
                 "revived_channel_state_digest"
             );
+            // hunt-2 T1-7: appended, the last eight limbs; nothing before it moved.
+            assert_eq!(v[29 + i], (0x4000 + i as u64), "deployment");
         }
+        assert_eq!(CancelClosePublicInputs::from_u64_slice(&v).unwrap(), pis);
+        assert!(CancelClosePublicInputs::from_u64_slice(&v[..29]).is_err());
         assert_eq!(v[17], 0x33, "close_final_state_version hi");
         assert_eq!(v[18], 0x44, "close_final_state_version lo");
         assert_eq!(v[19], 0x11, "revived_state_version hi");

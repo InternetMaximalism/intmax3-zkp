@@ -35,9 +35,17 @@
 //!
 //! REPLAY. `channel_id` is one target feeding the H1 header, both channel limbs of the IMCH
 //! preimage and the public input, so a head of another channel cannot be passed off for this
-//! one even when two channels share a sig-cluster. Neither IMCH nor IMCM commits a chain id or a
-//! rollup address (true of the close and cancel statements as well): a sig-cluster that reuses
-//! its Falcon keys AND its channel id on another deployment signs heads that verify on both.
+//! one even when two channels share a sig-cluster.
+//!
+//! DEPLOYMENT (hunt-2 T1-7). The IMCH preimage ends in the head's deployment word
+//! (`ChannelState::deployment` = `deployment_digest(chain id, Rollup)`), and this circuit
+//! exposes that word as its last eight public inputs, on the same wires that feed the keccak. A
+//! verified proof therefore says "the members signed a head OF DEPLOYMENT `deployment`". The
+//! late-incoming circuit copies the word into its own statement and
+//! `CloseFundingMaterializer` requires it to equal its immutable deployment digest, so a head a
+//! sig-cluster signed with the same keys and the same channel id on another Rollup or chain is
+//! not accepted as late-claim authority here. IMCM itself still commits no deployment (it is a
+//! hash of keys); the deployment binding is the IMCH word.
 //!
 //! CONFIGURATION. Unlike the L1-facing close/cancel circuits this one is built WITHOUT the
 //! zero-knowledge blinding: its proof is never published, it is only a private witness of the
@@ -92,11 +100,13 @@ use crate::{
 const CHANNEL_STATE_DOMAIN: u32 = 0x494d4348; // "IMCH"
 const MEMBER_SET_DOMAIN: u32 = 0x494d434d; // "IMCM" (the close/cancel member-set domain)
 
-/// `channel_id(1) | balance_state_h1(8) | member_set_commitment(8)`.
-pub const SIGNED_HEAD_PUBLIC_INPUTS_LEN: usize = 1 + BYTES32_LEN + BYTES32_LEN;
+/// `channel_id(1) | balance_state_h1(8) | member_set_commitment(8) | deployment(8)`: 25 limbs.
+pub const SIGNED_HEAD_PUBLIC_INPUTS_LEN: usize = 1 + 3 * BYTES32_LEN;
 pub const SIGNED_HEAD_CHANNEL_ID_OFFSET: usize = 0;
 pub const SIGNED_HEAD_H1_OFFSET: usize = 1;
 pub const SIGNED_HEAD_MEMBER_SET_OFFSET: usize = 1 + BYTES32_LEN;
+/// Limbs 17..25: the signed head's deployment word (hunt-2 T1-7), appended; no offset moved.
+pub const SIGNED_HEAD_DEPLOYMENT_OFFSET: usize = 1 + 2 * BYTES32_LEN;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SignedHeadPublicInputs {
@@ -105,6 +115,8 @@ pub struct SignedHeadPublicInputs {
     pub balance_state_h1: Bytes32,
     /// IMCM commitment of the keys that signed (`common::channel::close_member_set_commitment`).
     pub member_set_commitment: Bytes32,
+    /// `ChannelState::deployment` of the signed head: the deployment the signatures name.
+    pub deployment: Bytes32,
 }
 
 impl SignedHeadPublicInputs {
@@ -113,6 +125,7 @@ impl SignedHeadPublicInputs {
             self.channel_id.to_u64_vec(),
             self.balance_state_h1.to_u64_vec(),
             self.member_set_commitment.to_u64_vec(),
+            self.deployment.to_u64_vec(),
         ]
         .concat();
         debug_assert_eq!(v.len(), SIGNED_HEAD_PUBLIC_INPUTS_LEN);
@@ -133,6 +146,7 @@ impl SignedHeadPublicInputs {
                 .map_err(|e| SignedHeadCircuitError::InvalidWitness(e.to_string()))?,
             balance_state_h1: word(SIGNED_HEAD_H1_OFFSET)?,
             member_set_commitment: word(SIGNED_HEAD_MEMBER_SET_OFFSET)?,
+            deployment: word(SIGNED_HEAD_DEPLOYMENT_OFFSET)?,
         })
     }
 }
@@ -220,6 +234,7 @@ where
             channel_id: head.channel_id,
             balance_state_h1: head.balance_state.h1(),
             member_set_commitment: close_member_set_commitment(&hashes, member_count as u8),
+            deployment: head.deployment,
         })
     }
 }
@@ -234,6 +249,8 @@ where
     channel_id: Target,
     balance_state_h1: Bytes32Target,
     member_set_commitment: Bytes32Target,
+    /// The head's deployment word: public input AND tail of the IMCH preimage (same wires).
+    deployment: Bytes32Target,
     // ── signed ChannelState header (drives the H1 / IMCH recompute) ──
     member_count: Target,
     delegate_count: Target,
@@ -285,6 +302,7 @@ where
         let channel_id = u32_limb(&mut builder);
         let balance_state_h1_pi = Bytes32Target::new(&mut builder, true);
         let member_set_commitment_pi = Bytes32Target::new(&mut builder, true);
+        let deployment_pi = Bytes32Target::new(&mut builder, true);
 
         let member_count = u32_limb(&mut builder);
         let delegate_count = u32_limb(&mut builder);
@@ -350,6 +368,12 @@ where
         balance_state_h1.connect(&mut builder, balance_state_h1_pi);
 
         // ── (b) IMCH recompute, element-identical to `common::channel::imch_digest`. ──
+        //
+        // SECURITY (hunt-2 T1-7): the preimage ends in `deployment_pi`, the SAME wires that are
+        // registered as the last eight public inputs. The aggregation proof is over this digest,
+        // so the exposed deployment is the one the members signed; a prover cannot expose
+        // another word without changing the digest to one nobody signed. 588 bytes, five keccak
+        // blocks (the 556-byte preimage also took five).
         let channel_state_domain = builder.constant(F::from_canonical_u32(CHANNEL_STATE_DOMAIN));
         let fund_amounts_flat: Vec<Target> = channel_fund_amounts
             .iter()
@@ -372,6 +396,7 @@ where
             prev_digest.to_vec(),
             h2_tag.to_vec(),
             state_version.to_vec(),
+            deployment_pi.to_vec(),
         ]
         .concat();
         let state_digest = Bytes32Target::from_slice(&builder.keccak256::<C>(&state_digest_inputs));
@@ -441,6 +466,7 @@ where
             vec![channel_id],
             balance_state_h1_pi.to_vec(),
             member_set_commitment_pi.to_vec(),
+            deployment_pi.to_vec(),
         ]
         .concat();
         assert_eq!(public_inputs.len(), SIGNED_HEAD_PUBLIC_INPUTS_LEN);
@@ -457,6 +483,7 @@ where
             channel_id,
             balance_state_h1: balance_state_h1_pi,
             member_set_commitment: member_set_commitment_pi,
+            deployment: deployment_pi,
             member_count,
             delegate_count,
             token_count,
@@ -525,6 +552,8 @@ where
             .set_witness(&mut witness, public_inputs.balance_state_h1);
         self.member_set_commitment
             .set_witness(&mut witness, public_inputs.member_set_commitment);
+        self.deployment
+            .set_witness(&mut witness, public_inputs.deployment);
 
         witness
             .set_target(self.member_count, F::from_canonical_u8(bs.member_count))
@@ -691,6 +720,7 @@ pub(crate) mod test_fixture {
             shared_native_nullifier_root: Bytes32::default(),
             unallocated_confirmed_incoming: U256::default(),
             prev_digest: Bytes32::default(),
+            deployment: crate::common::channel::devnet_deployment(),
             digest: Bytes32::default(),
             member_signatures: Vec::new(),
         }
@@ -833,6 +863,66 @@ mod tests {
         assert_eq!(pis.balance_state_h1, state.balance_state.h1());
         assert_eq!(pis.member_set_commitment, registered_member_set(&keys));
         assert_eq!(pis, witness.to_public_inputs().unwrap());
+        // hunt-2 T1-7: ... and the deployment the head names, as the last eight limbs.
+        assert_eq!(proof.public_inputs.len(), 25);
+        assert_eq!(pis.deployment, state.deployment);
+        assert_eq!(pis.deployment, crate::common::channel::devnet_deployment());
+        assert_eq!(
+            proof.public_inputs.to_u64_vec()[super::SIGNED_HEAD_DEPLOYMENT_OFFSET..],
+            state.deployment.to_u64_vec()[..]
+        );
+
+        // 1b. Another deployment (hunt-2 T1-7). (a) The same signed head offered as a head of
+        // another Rollup, or of none: the exposed word is the tail of the signed preimage.
+        let other_deployment = crate::common::channel::deployment_digest(
+            1,
+            Address::from_u32_slice(&[0x1111_1111; 5]).unwrap(),
+        );
+        for foreign in [other_deployment, Bytes32::default()] {
+            let mut p = pis.clone();
+            p.deployment = foreign;
+            assert!(raw_prove(&p, &witness).is_none(), "deployment PI is bound");
+        }
+        // (b) The head re-worded for the other deployment under the genuine signatures: its
+        // digest is one the members never signed, so neither word has a proof.
+        let mut reworded_state = state.clone();
+        reworded_state.deployment = other_deployment;
+        let reworded_state = reworded_state.with_computed_digest();
+        assert_ne!(reworded_state.digest, state.digest);
+        let mut reworded = witness.clone();
+        reworded.head = reworded_state.header();
+        assert!(matches!(
+            fx.circuit.prove(&reworded),
+            Err(SignedHeadCircuitError::InvalidMemberAuth(_))
+        ));
+        let mut p = pis.clone();
+        p.deployment = other_deployment;
+        assert!(raw_prove(&p, &reworded).is_none(), "re-worded head");
+        // The circuit takes the deployment word from the public-input wires alone (there is no
+        // second witness for it). Driving it with the signers' own word therefore gives the
+        // HONEST statement again, whatever the witness struct's `head.deployment` says: the
+        // only provable statement about these signatures names the deployment they signed.
+        let honest_again = raw_prove(&pis, &reworded).expect("the signers' own deployment");
+        assert_eq!(honest_again.public_inputs, proof.public_inputs);
+        // (c) A head that the members DID sign for the other deployment proves, and names it.
+        let other_witness = signed_head_witness(&reworded_state, &keys);
+        let other_proof = fx
+            .circuit
+            .prove(&other_witness)
+            .expect("head of the other deployment");
+        fx.circuit.data.verify(other_proof.clone()).expect("verify");
+        let other_pis =
+            SignedHeadPublicInputs::from_u64_slice(&other_proof.public_inputs.to_u64_vec())
+                .expect("decode");
+        assert_eq!(other_pis.deployment, other_deployment);
+        assert_eq!(
+            SignedHeadPublicInputs {
+                deployment: state.deployment,
+                ..other_pis.clone()
+            },
+            pis,
+            "the two statements differ in the deployment word only"
+        );
 
         // 2. Another channel. (a) The same signed head offered for channel 8.
         let mut other = pis.clone();
@@ -917,6 +1007,7 @@ mod tests {
             channel_id: solo_state.channel_id,
             balance_state_h1: solo_state.balance_state.h1(),
             member_set_commitment: registered_member_set(&keys[..1]),
+            deployment: solo_state.deployment,
         };
         assert!(raw_prove(&solo_pis, &solo).is_none(), "one-signer head");
         // (d) One member signs twice in place of a missing one.

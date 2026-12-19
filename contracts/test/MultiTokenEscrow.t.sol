@@ -66,7 +66,8 @@ contract MultiTokenEscrowTest is Test {
             withdrawalMle,
             bytes32(0),
             0.1 ether,
-            0.001 ether
+            0.001 ether,
+            0
         );
         rollup.setKzgVerifier(BlobKZGVerifierExt(address(new TestProofDaVerifier())));
 

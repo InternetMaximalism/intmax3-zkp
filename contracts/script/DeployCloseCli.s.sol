@@ -275,7 +275,8 @@ contract DeployCloseCli is Script {
                 IPinnedMleVerifierV2(address(withdrawalVerifier)),
                 genesis,
                 0.1 ether,
-                0.001 ether
+                0.001 ether,
+                FixtureLib.depositFeeWei()
             );
             // Pin the KZG blob-binding satellite (EIP-170 relief; fraudProof binding is fail-closed until set).
             rollup.setKzgVerifier(new BlobKZGVerifierExt());

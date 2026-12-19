@@ -121,20 +121,48 @@ function materializerOf(ch) {
 const ZERO_ADDRESS = /^0x0{40}$/i, ZERO_WORD = /^0x0{64}$/i;
 const view = (address, sig, arg) => cli.sh('cast', ['call', address, sig, String(arg), '--rpc-url', cli.RPC]).trim().split(/\s+/)[0];
 
-// M7 liveness gap (2): `IntmaxRollup._postBlock` calls the materializer's `recordPost` for every
-// sub-block and bubbles its revert, so a candidate whose span still carries a sub-block of a
-// channel the Manager has frozen (`ChannelExitAlreadyFrozen`) or materialized
-// (`ChannelAlreadyExited`) can never post — and the append-only producer journal cannot drop that
-// block (tests/block_producer_service.rs). Returns every such channel with the span blocks it
-// owns, so the publish step refuses with an operator-readable error instead of reverting on L1
-// and retrying forever.
+// Which sub-blocks of a candidate L1 refuses NOW (hunt-2 T1-1, off-chain half).
+//
+// `IntmaxRollup._postBlock` calls the materializer's `recordPost` for every sub-block and bubbles
+// its revert. Two refusals exist:
+//   * `ChannelAlreadyExited`: the channel's close has materialized. Permanent.
+//   * `ChannelExitAlreadyFrozen`: the channel is frozen AND L1 does not take its posts. On a
+//     materializer with the hunt-2 rule that is only a freeze older than its post window
+//     (`frozenPostDeadline`); on a materializer deployed before it, every freeze.
+// A freeze by itself is therefore NOT a reason to hold a block back: before hunt-2 this function
+// reported every frozen channel and the publish step refused the whole candidate, so one
+// participant of ANY channel could keep every other channel's blocks off L1 by freezing (zero
+// publish attempts for as long as the freeze lasted; node/test/wallet-l1-sibling-freeze.test.js).
+// The relay does not re-implement the L1 rule: for a frozen channel it asks L1 itself, with an
+// `eth_call` of `recordPost(channel, block)` sent as the rollup (the only caller the materializer
+// accepts). L1 accepts => the block is posted like any other. L1 reverts => the block is reported
+// here and withheld, exactly as before, so the relay never sends a transaction that must revert.
+// An RPC failure of the probe is thrown, never read as either answer.
+const RECORD_POST_REFUSAL = /ChannelExitAlreadyFrozen|ChannelAlreadyExited|0x13d6fe1a|0x93914da9|execution reverted|revert/i;
+function frozenPostAccepted(materializer, rollup, channelId, block) {
+  try {
+    cli.sh('cast', ['call', materializer, 'recordPost(uint32,uint64)', String(channelId), String(block), '--from', rollup, '--rpc-url', cli.RPC], { stdio: 'pipe' });
+    return true;
+  } catch (e) {
+    const text = [e && e.message, e && e.stdout, e && e.stderr].filter(Boolean).map(String).join('\n');
+    if (RECORD_POST_REFUSAL.test(text)) return false;
+    throw e;
+  }
+}
+
+// Every channel of the candidate whose sub-block L1 refuses now, with the span blocks it owns:
+// `state: 'exited'` (permanent) or `state: 'frozen'` (refused until the freeze lifts). A frozen
+// channel whose post L1 accepts is not listed.
 function frozenChannelsInCandidate(ch, posting) {
   const materializer = materializerOf(ch);
   if (!materializer) return [];
+  const rollup = cli.rollupOf(ch);
   const blocksByChannel = new Map();
   const first = Number(posting.receipt.initialBlockNumber || 0) + 1;
   posting.subBlocks.forEach((sub, index) => {
     const id = Number(sub.channelId);
+    // Channel id 0 is the keyless deposit / registration block: `recordPost` ignores it.
+    if (id === 0) return;
     if (!blocksByChannel.has(id)) blocksByChannel.set(id, []);
     blocksByChannel.get(id).push(first + index);
   });
@@ -144,7 +172,9 @@ function frozenChannelsInCandidate(ch, posting) {
     const exited = view(materializer, 'materializedChannelExit(uint32)(bytes32)', channelId);
     const frozen = view(materializer, 'frozenGeneration(uint32)(uint64)', channelId);
     if (!ZERO_WORD.test(exited)) stuck.push({ channelId, blocks, state: 'exited', revert: 'ChannelAlreadyExited', materializedChannelExit: exited });
-    else if (frozen !== '0') stuck.push({ channelId, blocks, state: 'frozen', revert: 'ChannelExitAlreadyFrozen', frozenGeneration: frozen });
+    else if (frozen !== '0' && !frozenPostAccepted(materializer, rollup, channelId, blocks[0])) {
+      stuck.push({ channelId, blocks, state: 'frozen', revert: 'ChannelExitAlreadyFrozen', frozenGeneration: frozen });
+    }
   }
   return stuck;
 }
@@ -155,14 +185,18 @@ function refuseFrozenChannels(ch, posting) {
   const detail = stuck.map(s => `channel ${s.channelId} is ${s.state} on L1 (${s.revert}; blocks ${s.blocks.join(',')})`).join('; ');
   const recoverable = stuck.every(s => s.state === 'frozen');
   const error = new Error(
-    `validity candidate ${posting.receipt.candidateId} can never post: ${detail}. IntmaxRollup reverts ` +
+    `validity candidate ${posting.receipt.candidateId} cannot post now: ${detail}. IntmaxRollup reverts ` +
     'the whole batch on the first such sub-block, and the producer journal cannot drop a committed block. ' +
     (recoverable
-      ? 'A holder of a newer signed head must cancel the pending close (cancelClose unfreezes the channel and opens ' +
+      ? 'L1 refuses posts of this frozen channel (its post window is over, or the materializer predates the window): ' +
+        'a holder of a newer signed head must cancel the pending close (cancelClose unfreezes the channel and opens ' +
         'the thaw window, closeThawUntil); this relay watches the freeze and republishes this exact candidate by ' +
         'itself as soon as it lifts.'
-      : 'The channel has exited: this span is permanently unpostable. The producer is halted at this candidate; see doc/architecture-audit/detail2.md §K.1 (M7, 2026-10-15) for the owner decision.'));
-  error.code = 'VALIDITY_CANDIDATE_CONTAINS_FROZEN_CHANNEL_BLOCK';
+      : 'The channel has exited: this candidate, and every block journaled behind it, is permanently unpostable. ' +
+        'The block producer is halted at this candidate and nothing in the tree can drop the block ' +
+        '(a drop must re-anchor every later exit kit; see doc/architecture-audit/detail2.md §K.1 and the hunt-2 ' +
+        'PRODUCER report). The producer admits no further block of an exited channel (api/lib/producer-admission.js).'));
+  error.code = recoverable ? 'VALIDITY_CANDIDATE_CONTAINS_FROZEN_CHANNEL_BLOCK' : 'VALIDITY_CANDIDATE_CONTAINS_EXITED_CHANNEL_BLOCK';
   error.frozenChannels = stuck;
   if (recoverable) watchWithheld(ch, posting.receipt.candidateId, stuck.map(s => s.channelId));
   throw error;
@@ -179,8 +213,11 @@ function refuseFrozenChannels(ch, posting) {
 // (producer/wallet-l1-withheld.json) and ends when the candidate is published or a channel in it
 // has exited (then the span is permanently unpostable, as before).
 //
-// Limit (not fixable here): a candidate that also carries a block of ANOTHER channel that is
-// still frozen stays withheld until that channel thaws too (IntmaxRollup reverts the whole batch).
+// Since hunt-2 this watch only ever holds a candidate whose frozen channel L1 really refuses (see
+// `frozenChannelsInCandidate`): a freeze whose posts L1 accepts is published at once. A candidate
+// carries at most one channel's signed sub-block (the validity prover ends a candidate at every
+// signed block), so a refused channel no longer holds a sibling channel's block that is journaled
+// AHEAD of it; blocks journaled BEHIND it still wait, because L1 block numbers are sequential.
 const THAW_POLL_MS = Number(process.env.WALLET_L1_THAW_POLL_MS || 15_000);
 const THAW_REPUBLISH_RETRY_MS = Number(process.env.WALLET_L1_THAW_REPUBLISH_RETRY_MS || 60_000);
 const THAW_REPUBLISH_ATTEMPTS = Number(process.env.WALLET_L1_THAW_REPUBLISH_ATTEMPTS || 5);
@@ -239,6 +276,7 @@ function pollWithheld(key, entry) {
   try {
     if (!materializer) throw new Error('no close materializer is recorded for this rollup');
     exited = entry.channels.filter(id => !ZERO_WORD.test(view(materializer, 'materializedChannelExit(uint32)(bytes32)', id)));
+    // Still refused = still frozen. Whether L1 takes the post is asked again by the publish below.
     frozen = entry.channels.filter(id => view(materializer, 'frozenGeneration(uint32)(uint64)', id) !== '0');
   } catch (e) {
     // An RPC read failed: this is a watch, keep its cadence.
@@ -261,6 +299,12 @@ function pollWithheld(key, entry) {
     console.log(`[wallet-l1] channel ${key}: withheld candidate ${entry.candidateId} is posted and finalized; the head before it can no longer be closed`);
   }, (e) => {
     if (withheld.get(key) !== entry) return; // a newer candidate took over the watch
+    if (e && e.code === 'VALIDITY_CANDIDATE_CONTAINS_EXITED_CHANNEL_BLOCK') {
+      forgetWithheld(key, entry);
+      console.error(`[wallet-l1] channel ${key}: a channel of the withheld candidate ${entry.candidateId} exited; ` +
+        'its span is permanently unpostable (operator decision needed)');
+      return;
+    }
     if (e && e.code === 'VALIDITY_CANDIDATE_CONTAINS_FROZEN_CHANNEL_BLOCK') {
       // Frozen again before the post landed (or another channel of the span is frozen): keep watching.
       return later(THAW_POLL_MS, () => pollWithheld(key, entry));
@@ -280,12 +324,35 @@ function pollWithheld(key, entry) {
 }
 function withheldCandidate(ch) { const w = withheld.get(Number(ch)); return w ? { candidateId: w.candidateId, channels: [...w.channels], since: w.since } : null; }
 
+// One publish = prove, post, finalize and acknowledge candidates until the producer head is the
+// L1-finalized cursor. The validity prover ends a candidate at every block that applied a channel
+// signature (hunt-2 T1-6: that block's root must be a finalized root, or the debit head's exit kit
+// can never be attested), so a head that is several signed blocks ahead takes several candidates.
+// `prove: false` publishes the one pending candidate and proves nothing.
+const MAX_CANDIDATES_PER_PUBLISH = Number(process.env.WALLET_L1_MAX_CANDIDATES_PER_PUBLISH || 32);
 async function publishCandidate(ch, prove) {
     await producer.enableLocalValidity();
-    const state = await producer.validityStatus();
-    const head = await producer.status();
-    if (!state.candidate && (!prove || Number(state.finalizedBlockNumber) === Number(head.blockNumber))) return;
-    if (!state.candidate) await producer.proveValidity(producer.stableRequestId('wallet-validity', {generation: head.generation, root: head.extendedStateCommitment}));
+    let finalizedBefore = null;
+    for (let round = 0; round < MAX_CANDIDATES_PER_PUBLISH; round++) {
+      const state = await producer.validityStatus();
+      const head = await producer.status();
+      const finalized = Number(state.finalizedBlockNumber);
+      if (!state.candidate && (!prove || finalized === Number(head.blockNumber))) return;
+      // A second round is only for the NEXT span: the cursor must have advanced past the candidate
+      // this call just acknowledged. Anything else is left to the next publish.
+      if (round > 0 && (state.candidate || !(finalized > finalizedBefore))) return;
+      finalizedBefore = finalized;
+      if (!state.candidate) {
+        await producer.proveValidity(producer.stableRequestId('wallet-validity',
+          { generation: head.generation, root: head.extendedStateCommitment, from: finalized }));
+      }
+      await publishPendingCandidate(ch);
+      if (!prove) return;
+    }
+    console.error(`[wallet-l1] channel ${ch}: ${MAX_CANDIDATES_PER_PUBLISH} candidates published in one request and the producer head is still ahead; the next publish continues`);
+}
+
+async function publishPendingCandidate(ch) {
     const posting = await producer.validityPostingArtifact();
     if (!posting || !/^0x[0-9a-f]{64}$/i.test(posting.receipt.candidateId)) throw new Error('validity candidate missing');
     refuseFrozenChannels(ch, posting);

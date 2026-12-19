@@ -30,10 +30,15 @@ use std::{
 
 #[path = "channel_member/burn_recovery.rs"]
 mod burn_recovery;
+#[cfg(test)]
+#[path = "channel_member/credit_source_evidence_tests.rs"]
+mod credit_source_evidence_tests;
 #[path = "channel_member/deposit_capacity.rs"]
 mod deposit_capacity;
 #[path = "channel_member/deposit_recovery.rs"]
 mod deposit_recovery;
+#[path = "channel_member/inter_credit.rs"]
+mod inter_credit;
 #[path = "channel_member/inter_transfer_recovery_codec.rs"]
 mod inter_transfer_recovery_codec;
 #[path = "channel_member/send_receipts.rs"]
@@ -82,8 +87,8 @@ use intmax3_zkp::{
     common::{
         balance_state::{BalanceState, tx_leaf_hash},
         channel::{
-            ChannelRecord, ChannelState, CloseIntent, CloseWithdrawal, MemberSignature,
-            burn_descriptor, close_member_set_commitment, token_funds_digest,
+            ChannelFund, ChannelRecord, ChannelState, CloseIntent, CloseWithdrawal,
+            MemberSignature, burn_descriptor, close_member_set_commitment, token_funds_digest,
         },
         channel_id::ChannelId,
         deposit::Deposit,
@@ -143,6 +148,16 @@ use plonky2_mle::fixture_v2::MleVerifierV2ConfigFixture;
 use rand010::{SeedableRng, rngs::StdRng};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
+
+// Exit-kit anchor (hunt-2 T1-4 / T1-5 / T1-6). Kept as its own `use` so the list above stays
+// untouched.
+use intmax3_zkp::{
+    block_producer_service::{ReplayedJournal, replay_journal_read_only},
+    wallet_core::{
+        ExitKitAnchor, ExitKitL1View, anchor_exit_kit_root, verify_debit_exit_kit_funding,
+        verify_inter_channel_credit_source_evidence, verify_inter_channel_credit_source_posted,
+    },
+};
 
 // Base-layer proof config (matches `BalanceProcessor` / `wallet_core`).
 type BF = GoldilocksField;
@@ -342,6 +357,15 @@ const PREPARED_EXIT_KIT_ENV: &str = "INTMAX_PREPARED_EXIT_KIT";
 const EXIT_KIT_PROPOSAL_FILE: &str = "exit_kit_proposal.json";
 const PROPOSE_EXIT_KIT_FLAG: &str = "--propose-exit-kit";
 const SIGNER_EXIT_KIT_RECEIPT_SCHEMA_VERSION: u32 = 1;
+/// Path of the producer journal THIS signer replays to anchor an exit kit: the journal of its own
+/// balance service, or a replica it obtained from the block producer. Signer configuration, never
+/// a value taken from the party that proposes the transition (hunt-2 T1-4).
+const SIGNER_PRODUCER_JOURNAL_ENV: &str = "INTMAX_SIGNER_PRODUCER_JOURNAL";
+/// Storage slot of `IntmaxRollup._pendingChainsCheckpoints` in the current layout. Only a hint:
+/// `CastExitKitL1View` proves the slot against the constructor's zero-pair checkpoint before it
+/// trusts any read, and searches the neighbouring slots when the hint is wrong.
+const PENDING_CHAINS_CHECKPOINTS_SLOT_HINT: u64 = 14;
+const PENDING_CHAINS_CHECKPOINTS_SLOT_SEARCH: u64 = 64;
 const SIGNER_EXIT_KIT_ARCHIVE_DIR: &str = ".signer-exit-kits";
 
 /// Why a member key signed a particular child. This is durable security metadata, not a display
@@ -442,10 +466,43 @@ struct SignerExitKitReceipt {
     backing_root: Bytes32,
     #[serde(default)]
     backing_anchor_block_number: u64,
-    /// Written by the 2026-11-09 signing gate, removed 2026-11-25 (no signature waits for L1).
-    /// Never read; kept so receipts written in between still parse.
+    /// The kit's `processed_send_block_number` (the Balance `block_r`). Zero in receipts written
+    /// before 2026-12-18; resolved from the archived envelope on re-verification.
     #[serde(default)]
-    backing_root_finalized: bool,
+    backing_processed_send_block_number: u64,
+    /// How THIS signer tied `backing_root` to the real chain when it accepted the kit (hunt-2
+    /// T1-4). Replaces `backingRootFinalized`, the flag of the 2026-11-09 gate that was always
+    /// written `false` after 2026-11-25. A receipt that still carries the old boolean, or
+    /// neither key, reads as `Unanchored`: the old flag is not evidence this build can check.
+    ///
+    /// SECURITY: a signature that moves assets out of the channel, or that the block producer
+    /// posts, is released only over a receipt whose anchor was established in THIS process
+    /// (`verified_prepared_exit_kit_receipt`). The stored value is a record, not an authority.
+    #[serde(
+        default,
+        alias = "backingRootFinalized",
+        deserialize_with = "deserialize_exit_kit_anchor"
+    )]
+    backing_root_anchor: ExitKitAnchor,
+}
+
+/// Accept the provenance object, or the retired `backingRootFinalized` boolean (any value) as
+/// `Unanchored`.
+fn deserialize_exit_kit_anchor<'de, D>(deserializer: D) -> Result<ExitKitAnchor, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Wire {
+        // The old flag's value is deliberately ignored: either value reads as `Unanchored`.
+        Legacy(#[allow(dead_code)] bool),
+        Anchor(ExitKitAnchor),
+    }
+    Ok(match Wire::deserialize(deserializer)? {
+        Wire::Legacy(_) => ExitKitAnchor::Unanchored,
+        Wire::Anchor(anchor) => anchor,
+    })
 }
 
 /// A verified, fsynced exit kit for a PROPOSED successor the signer has not released a
@@ -508,9 +565,24 @@ fn require_prepared_exit_kit(
     if let Some(prepared) = cli.prepared_exit_kit_receipt.clone() {
         if matches(&prepared) {
             if !cli.prepared_exit_kit_receipt_verified {
-                verify_persisted_prepared_exit_kit(cli, &prepared)?;
+                // Re-verifies the archive AND re-anchors it against the chain as it is now: an
+                // exact replay is still a release and passes the current gate (hunt-2 T1-4).
+                let reverified = verify_persisted_prepared_exit_kit(cli, &prepared)?;
+                if reverified != prepared.receipt {
+                    cli.prepared_exit_kit_receipt = Some(PreparedExitKitReceipt {
+                        predecessor_digest: prepared.predecessor_digest,
+                        receipt: reverified,
+                    });
+                    save_state(cli);
+                }
                 cli.prepared_exit_kit_receipt_verified = true;
             }
+            let receipt = &cli
+                .prepared_exit_kit_receipt
+                .as_ref()
+                .expect("prepared receipt matched above")
+                .receipt;
+            require_anchored_exit_kit_receipt(receipt, successor)?;
             return Ok(());
         }
     }
@@ -618,6 +690,94 @@ fn require_credit_only_successor_with_head_exit_kit(
         verify_persisted_signer_exit_kit(cli)?;
         cli.signer_exit_kit_receipt_verified = true;
     }
+    // SECURITY (hunt-2 T1-5): a credit changes this channel's exit statement on the word of
+    // ANOTHER sig-cluster. Before any signature exists, this process must have checked the
+    // source now (`admit_credit_source`): it is the channel registered on L1 with that
+    // sig-cluster, its debit head is backed by a kit this signer anchored, and the Rollup
+    // records that very head as the signed head of a POSTED block. A debit that exists nowhere,
+    // that the source's base pool cannot pay, or whose block is not on L1 yet is not admitted.
+    if !cli.admitted_credit_sources.contains(&successor.digest) {
+        return Err(format!(
+            "CREDIT SOURCE EVIDENCE REQUIRED: refusing {purpose:?} for successor {}; this process \
+             has not verified that the source channel is registered on L1 with the presented \
+             sig-cluster, that its debit head is backed by an anchored exit kit, and that the \
+             Rollup has posted the source block with that head",
+            successor.digest
+        ));
+    }
+    Ok(())
+}
+
+/// What the destination's signer read from the Rollup, at one L1 block, about the block the
+/// source debit of an inter-channel credit landed in (hunt-2 T1-5 posted-block rule).
+#[derive(Clone, Copy, Debug)]
+struct CreditSourcePostedRead {
+    /// The block number named for the source debit (its exit kit's anchor block, or the block
+    /// producer's receipt). Untrusted: only the L1 equality below gives it meaning.
+    source_block_number: u64,
+    /// `IntmaxRollup.blockNumber()`.
+    l1_block_number: u64,
+    /// `IntmaxRollup.postedHeadDigest(source_block_number)`.
+    l1_posted_head_digest: Bytes32,
+}
+
+/// Verify the SOURCE evidence of an inter-channel credit and admit exactly `successors` (the fund
+/// import and the bundle apply built from that source debit) for signing in this process.
+///
+/// `l1_member_set_commitment` is `IntmaxRollup.channelMemberSetCommitment(source)` as THIS
+/// signer read it now; `source_kit` is the receipt of the source's pre-sign debit kit, verified
+/// and anchored by THIS signer (`verified_prepared_exit_kit_receipt`). In the shipped
+/// single-process transfer that receipt is the one the debit leg just produced; a destination
+/// run by another party builds it from the kit envelope the source presents with its debit.
+///
+/// `posted` is what THIS signer read from the Rollup now about the source's block: the import is
+/// admitted only once `postedHeadDigest(n)` is the source debit head and `n` is at or below the
+/// Rollup's block number (owner decision 2026-12-18, the one signature that follows a block
+/// post). Nothing here waits: a credit whose source block is not posted is refused and
+/// presented again later.
+///
+/// SECURITY: see `wallet_core::verify_inter_channel_credit_source_evidence` and
+/// `wallet_core::verify_inter_channel_credit_source_posted` for what this proves and for the
+/// exposure that remains (a posted block whose batch is never finalized). A refusal admits
+/// nothing and changes nothing in `cli`.
+fn admit_credit_source(
+    cli: &mut CliState,
+    a_signed_state: &ChannelState,
+    a_trusted_record: &ChannelRecord,
+    l1_member_set_commitment: Bytes32,
+    source_kit: &SignerExitKitReceipt,
+    posted: &CreditSourcePostedRead,
+    successors: &[&ChannelState],
+) -> Result<(), String> {
+    if source_kit.source_signed_head_digest != a_signed_state.digest {
+        return Err(
+            "CREDIT SOURCE: the presented source exit kit was verified for another head".into(),
+        );
+    }
+    verify_inter_channel_credit_source_posted(
+        a_signed_state,
+        posted.source_block_number,
+        posted.l1_block_number,
+        posted.l1_posted_head_digest,
+    )
+    .map_err(|error| error.0)?;
+    verify_inter_channel_credit_source_evidence(
+        a_signed_state,
+        a_trusted_record,
+        l1_member_set_commitment,
+        (
+            source_kit.channel_id,
+            source_kit.settled_tx_chain,
+            source_kit.token_funds_digest,
+        ),
+        source_kit.backing_processed_send_block_number,
+        source_kit.backing_anchor_block_number,
+        &source_kit.backing_root_anchor,
+    )
+    .map_err(|error| error.0)?;
+    for successor in successors {
+        cli.admitted_credit_sources.insert(successor.digest);
+    }
     Ok(())
 }
 
@@ -700,7 +860,9 @@ fn enforce_exit_kit_before_signature_release(
     successor: &ChannelState,
     purpose: StateSigningPurpose,
 ) -> Result<(), String> {
-    // No signature waits for L1 (owner decision 2026-11-25). The 2026-11-09 gate that refused
+    // No signature waits for L1 (owner decision 2026-11-25), with ONE exception (owner decision
+    // 2026-12-18): a destination's inter-channel import is admitted only once the source block
+    // is posted (`admit_credit_source`). The 2026-11-09 gate that refused
     // every successor of a head whose block was not yet finalized ("HEAD BACKING NOT FINALIZED")
     // is removed: a co-signed successor is final when the sig-cluster signs it. The block producer
     // posts the head's block (wallet-l1 `publishLater`), the close picks the newest head whose
@@ -932,6 +1094,12 @@ struct CliState {
     prepared_exit_kit_receipt: Option<PreparedExitKitReceipt>,
     #[serde(skip)]
     prepared_exit_kit_receipt_verified: bool,
+    /// Process-local, never serialized: digests of the inter-channel CREDIT successors whose
+    /// SOURCE evidence this process verified (`admit_credit_source`, hunt-2 T1-5). The signing
+    /// primitive refuses a credit that is not in this set, so no caller can sign a credit for a
+    /// source it did not check, and a restart never inherits yesterday's admission.
+    #[serde(skip)]
+    admitted_credit_sources: HashSet<Bytes32>,
     /// REPLAY LEDGER (inter-channel invariant 6): the set of inter-channel REPLAY IDENTITIES
     /// (`InterChannelTx::replay_identity()` — the token-FREE fold over
     /// `(source, dest, tx_tree_root, tx_leaf)`) already CREDITED into THIS channel (the
@@ -1342,6 +1510,21 @@ where
     }
     if successor.digest != successor.signing_digest() {
         return Err("state-signing request digest does not match its signed preimage".into());
+    }
+    // SECURITY (hunt-2 T1-7): every signature this binary releases names THIS channel's
+    // deployment. The IMCH digest ends in the state's deployment word, and L1 accepts a head on
+    // the validity, close, cancel and signed-head lanes only when that word is its own. A state
+    // that names another Rollup or chain (a proposer's doctored successor, a head replayed from
+    // a second deployment of the same keys and channel id), or no deployment at all, is refused
+    // before the ledger lookup and before any signer call: a stored signature over such a state
+    // must not be released either. `channel_deployment` never returns the zero word.
+    let deployment = channel_deployment()?;
+    if successor.deployment != deployment {
+        return Err(format!(
+            "DEPLOYMENT REFUSAL: successor {} names deployment {}, this channel directory signs \
+             only for {deployment}",
+            successor.digest, successor.deployment
+        ));
     }
     if controlled.slot >= u32::from(record.member_count) {
         return Err(format!(
@@ -1920,6 +2103,867 @@ fn derive_key_seed(master: &[u8; 32], label: u64) -> zeroize::Zeroizing<[u8; 32]
     seed
 }
 
+/// Domain tag of the DEPLOYMENT-BOUND per-label derivation (derivation version 2).
+///
+/// SECURITY: distinct from `KDF_SLOT_DOMAIN` (version 1), so a v1 seed and a v2 seed of one master
+/// can never coincide whatever the deployment words are.
+const KDF_SLOT_DOMAIN_V2: &[u8] = b"INTMAX3/CLI-COSIGNER-KEYS/v2";
+
+/// The legacy derivation: `keccak(KDF_SLOT_DOMAIN ‖ master ‖ label)`. One keyfile gives the SAME
+/// Falcon/BabyBear/Regev keys for slot `s` in every channel and on every deployment.
+const KEY_DERIVATION_LEGACY_V1: u32 = 1;
+/// The deployment-bound derivation: the preimage also carries (chain id, Rollup, channel id).
+const KEY_DERIVATION_DEPLOYMENT_BOUND_V2: u32 = 2;
+
+/// Which derivation the keys of THIS channel directory use, as recorded in `channel_backing.json`
+/// by `setup-backing` (the command that pins the channel's Rollup, and the first one of every
+/// channel's life).
+///
+/// SECURITY (hunt-2 T1-7). Nothing a channel member signs names a deployment: the IMCH head digest,
+/// the IMCM member-set commitment and the IMCS close id carry no chain id and no contract address.
+/// A sig-cluster that has the same keys and the same channel id on two deployments therefore signs
+/// heads that verify on both (executed: one cancel proof took effect on two Rollups). Closing that
+/// in the protocol needs a deployment word in the signed preimage, i.e. a circuit change. This
+/// record is the mitigation that needs none: under version 2 the keys are a function of
+/// (master, chain id, Rollup, channel id, label), so a cluster that derives its keys with this
+/// binary never has one key on two deployments, and a foreign signature fails the registered IMCM
+/// everywhere. It is a rule of the shipped software, not of the protocol: an operator who derives
+/// keys elsewhere, or imports them, is not covered.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct KeyDerivationRecord {
+    version: u32,
+    /// L1 chain id the Rollup lives on, read from the RPC `setup-backing` deposited through.
+    chain_id: u64,
+    /// The Rollup `setup-backing` pinned (`ChannelBacking.rollup`), 20-byte hex.
+    rollup: String,
+    channel_id: u32,
+}
+
+/// The deployment words of a version-2 derivation, parsed and validated.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct KeyDeployment {
+    chain_id: u64,
+    rollup: [u8; 20],
+    channel_id: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum KeyDerivation {
+    LegacyV1,
+    DeploymentBoundV2(KeyDeployment),
+}
+
+impl KeyDerivationRecord {
+    fn deployment_bound(chain_id: u64, rollup: &str, channel_id: u32) -> Result<Self, String> {
+        let record = Self {
+            version: KEY_DERIVATION_DEPLOYMENT_BOUND_V2,
+            chain_id,
+            rollup: format!("0x{}", strip0x(rollup.trim())),
+            channel_id,
+        };
+        record.derivation()?;
+        Ok(record)
+    }
+
+    /// FAIL CLOSED: an unknown version, a malformed or zero Rollup and a zero chain id are errors,
+    /// never a fallback to the legacy derivation.
+    fn derivation(&self) -> Result<KeyDerivation, String> {
+        match self.version {
+            KEY_DERIVATION_LEGACY_V1 => Ok(KeyDerivation::LegacyV1),
+            KEY_DERIVATION_DEPLOYMENT_BOUND_V2 => {
+                let bytes = hex::decode(strip0x(self.rollup.trim()))
+                    .map_err(|_| "key derivation record: rollup is not hex".to_string())?;
+                let rollup: [u8; 20] = bytes.try_into().map_err(|_| {
+                    "key derivation record: rollup is not a 20-byte address".to_string()
+                })?;
+                if rollup == [0u8; 20] {
+                    return Err("key derivation record: zero rollup".into());
+                }
+                if self.chain_id == 0 {
+                    return Err("key derivation record: zero chain id".into());
+                }
+                Ok(KeyDerivation::DeploymentBoundV2(KeyDeployment {
+                    chain_id: self.chain_id,
+                    rollup,
+                    channel_id: self.channel_id,
+                }))
+            }
+            other => Err(format!(
+                "key derivation record: version {other} is not known to this build (known: \
+                 {KEY_DERIVATION_LEGACY_V1}, {KEY_DERIVATION_DEPLOYMENT_BOUND_V2}); refusing to guess"
+            )),
+        }
+    }
+}
+
+/// Version-2 seed: `keccak(KDF_SLOT_DOMAIN_V2 ‖ master ‖ chain id ‖ Rollup ‖ channel id ‖ label)`.
+///
+/// SECURITY: every field is fixed-width (8-byte LE chain id, 20-byte address, 8-byte LE channel
+/// id, 8-byte LE label), so two different (deployment, label) tuples never share a preimage.
+fn derive_key_seed_v2(
+    master: &[u8; 32],
+    deployment: &KeyDeployment,
+    label: u64,
+) -> zeroize::Zeroizing<[u8; 32]> {
+    let mut buf = Vec::with_capacity(KDF_SLOT_DOMAIN_V2.len() + 32 + 8 + 20 + 8 + 8);
+    buf.extend_from_slice(KDF_SLOT_DOMAIN_V2);
+    buf.extend_from_slice(master);
+    buf.extend_from_slice(&deployment.chain_id.to_le_bytes());
+    buf.extend_from_slice(&deployment.rollup);
+    buf.extend_from_slice(&(deployment.channel_id as u64).to_le_bytes());
+    buf.extend_from_slice(&label.to_le_bytes());
+    let seed = zeroize::Zeroizing::new(keccak_hash::keccak(&buf).0);
+    zeroize::Zeroize::zeroize(&mut buf);
+    seed
+}
+
+/// The keygen seed of `label` under `derivation`.
+fn derive_member_key_seed(
+    master: &[u8; 32],
+    derivation: &KeyDerivation,
+    label: u64,
+) -> zeroize::Zeroizing<[u8; 32]> {
+    match derivation {
+        KeyDerivation::LegacyV1 => derive_key_seed(master, label),
+        KeyDerivation::DeploymentBoundV2(deployment) => {
+            derive_key_seed_v2(master, deployment, label)
+        }
+    }
+}
+
+/// The record `channel_backing.json` carries, if that file exists and has one. Reads the JSON
+/// value only (not the whole `ChannelBacking`), so a derivation lookup never depends on the rest
+/// of that file's shape.
+fn stored_key_derivation_record() -> Result<Option<KeyDerivationRecord>, String> {
+    stored_key_derivation_record_at(Path::new(BACKING_FILE))
+}
+
+/// [`stored_key_derivation_record`] of the channel directory whose backing file is `path`.
+fn stored_key_derivation_record_at(path: &Path) -> Result<Option<KeyDerivationRecord>, String> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let raw = fs::read_to_string(path).map_err(|e| format!("read {BACKING_FILE}: {e}"))?;
+    let value: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|e| format!("parse {BACKING_FILE}: {e}"))?;
+    match value.get(KEY_DERIVATION_FIELD) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(record) => {
+            let record: KeyDerivationRecord = serde_json::from_value(record.clone())
+                .map_err(|e| format!("parse {BACKING_FILE} `{KEY_DERIVATION_FIELD}`: {e}"))?;
+            if record.version == KEY_DERIVATION_DEPLOYMENT_BOUND_V2 {
+                let backing_rollup = value.get("rollup").and_then(|v| v.as_str()).unwrap_or("");
+                if strip0x(backing_rollup.trim()) != strip0x(record.rollup.trim()) {
+                    return Err(format!(
+                        "{BACKING_FILE}: `{KEY_DERIVATION_FIELD}` names rollup {} but the backing \
+                         names rollup {backing_rollup:?}; the file was edited or mixed from two \
+                         channels",
+                        record.rollup
+                    ));
+                }
+            }
+            Ok(Some(record))
+        }
+    }
+}
+
+/// JSON key of the record inside `channel_backing.json`.
+const KEY_DERIVATION_FIELD: &str = "key_derivation";
+
+/// Pure resolution rule, shared by the process-global below and the tests.
+///
+///   record present          -> that derivation, after checking it is THIS channel's;
+///   no record, channel made -> legacy v1 (a channel created before the record existed; its keys
+///                              are already registered on L1 and must keep working);
+///   no record, no channel   -> error. A new channel must not silently get deployment-free keys,
+///                              and a directory with no channel context gives no way to tell.
+fn resolve_key_derivation(
+    record: Option<&KeyDerivationRecord>,
+    channel_state_exists: bool,
+    channel_id: u32,
+) -> Result<KeyDerivation, String> {
+    match record {
+        Some(record) => {
+            let derivation = record.derivation()?;
+            if let KeyDerivation::DeploymentBoundV2(deployment) = &derivation {
+                if deployment.channel_id != channel_id {
+                    return Err(format!(
+                        "{BACKING_FILE} records keys derived for channel {} but this process \
+                         operates channel {channel_id} (INTMAX_CHANNEL)",
+                        deployment.channel_id
+                    ));
+                }
+            }
+            Ok(derivation)
+        }
+        None if channel_state_exists => Ok(KeyDerivation::LegacyV1),
+        None => Err(format!(
+            "no key derivation is recorded for this directory: {BACKING_FILE} has no \
+             `{KEY_DERIVATION_FIELD}` and no channel ({STATE_FILE}) exists here yet. Keys of a new \
+             channel are bound to its deployment (chain id, Rollup, channel id), which \
+             `setup-backing <rpc_url> <rollup_addr>` records. Run it with this build, in this \
+             directory, before any command that derives a key. Refusing to derive \
+             deployment-free keys for a new channel (hunt-2 T1-7)."
+        )),
+    }
+}
+
+/// Env var naming the host-local registry of co-signer keys this keyfile has put into channels.
+/// Default: `<INTMAX_COSIGNER_KEYFILE>.registry.json`. It holds public values only (key digests
+/// and deployment words).
+const COSIGNER_KEY_REGISTRY_ENV: &str = "INTMAX_COSIGNER_KEY_REGISTRY";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RegisteredCosignerKey {
+    derivation: u32,
+    /// 0 for a legacy v1 channel whose chain id is not recorded anywhere local.
+    chain_id: u64,
+    rollup: String,
+    channel_id: u32,
+    slot: u32,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CosignerKeyRegistry {
+    schema_version: u32,
+    /// `pk_g` hex -> where this host registered it.
+    keys: BTreeMap<String, RegisteredCosignerKey>,
+}
+
+/// Pure half of the registry guard: `Err` names the first key that is already registered for a
+/// different (chain id, Rollup, channel id); otherwise the registry gains the missing entries.
+///
+/// SECURITY (hunt-2 T1-7, requirement "the same keys are never registered twice"): under the v2
+/// derivation two deployments cannot yield one key, so a hit here means the derivation was
+/// bypassed, the record was edited, or a legacy v1 keyfile is being reused. Whatever the cause,
+/// the outcome it prevents is the one the PoC executed.
+fn register_cosigner_keys(
+    registry: &mut CosignerKeyRegistry,
+    pk_gs: &[String],
+    place: &RegisteredCosignerKey,
+) -> Result<(), String> {
+    for (slot, pk_g) in pk_gs.iter().enumerate() {
+        let key = format!("0x{}", strip0x(pk_g));
+        if let Some(existing) = registry.keys.get(&key) {
+            // A legacy entry has chain id 0 (unknown): it matches on Rollup and channel only.
+            let same_chain = existing.chain_id == place.chain_id
+                || existing.chain_id == 0
+                || place.chain_id == 0;
+            if !same_chain
+                || strip0x(&existing.rollup) != strip0x(&place.rollup)
+                || existing.channel_id != place.channel_id
+            {
+                return Err(format!(
+                    "co-signer key {key} (slot {slot}) is already registered by this keyfile for \
+                     chain {} rollup {} channel {} and would now be registered for chain {} rollup \
+                     {} channel {}",
+                    existing.chain_id,
+                    existing.rollup,
+                    existing.channel_id,
+                    place.chain_id,
+                    place.rollup,
+                    place.channel_id
+                ));
+            }
+        }
+    }
+    registry.schema_version = 1;
+    for (slot, pk_g) in pk_gs.iter().enumerate() {
+        registry
+            .keys
+            .entry(format!("0x{}", strip0x(pk_g)))
+            .or_insert_with(|| RegisteredCosignerKey {
+                slot: slot as u32,
+                ..place.clone()
+            });
+    }
+    Ok(())
+}
+
+/// Run the registry guard for the co-signer keys of the channel in this directory.
+///
+/// `enforce = true` (channel creation): a conflict, or a registry that cannot be read or written,
+/// is fatal. `enforce = false` (a delegate join into a legacy v1 channel that already exists on
+/// L1): the same findings are printed as a SECURITY warning and the join goes on, because refusing
+/// would stop a live channel whose keys cannot be changed any more.
+///
+/// Test keys (`INTMAX_INSECURE_DETERMINISTIC_KEYS`) are public and shared by design: no registry.
+fn guard_cosigner_keys_against_reuse(cosigner_pk_gs: &[String], enforce: bool) {
+    if !matches!(key_provenance(), KeyProvenance::Master(_)) {
+        return;
+    }
+    let fail = |message: String| {
+        if enforce {
+            die(format!(
+                "REFUSING to create this channel: {message}. The same co-signer keys on two \
+                 deployments let a head signed on one take effect on the other (hunt-2 T1-7). \
+                 The registry is {COSIGNER_KEY_REGISTRY_ENV} (default: <keyfile>.registry.json)."
+            ));
+        }
+        eprintln!("[keys] SECURITY WARNING (hunt-2 T1-7): {message}");
+    };
+    let record = match stored_key_derivation_record() {
+        Ok(record) => record,
+        Err(error) => return fail(error),
+    };
+    let backing_rollup = fs::read_to_string(BACKING_FILE)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|value| {
+            value
+                .get("rollup")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned)
+        })
+        .unwrap_or_default();
+    let place = match &record {
+        Some(record) => RegisteredCosignerKey {
+            derivation: record.version,
+            chain_id: record.chain_id,
+            rollup: record.rollup.clone(),
+            channel_id: record.channel_id,
+            slot: 0,
+        },
+        None => RegisteredCosignerKey {
+            derivation: KEY_DERIVATION_LEGACY_V1,
+            chain_id: 0,
+            rollup: format!("0x{}", strip0x(backing_rollup.trim())),
+            channel_id: channel_id_env(),
+            slot: 0,
+        },
+    };
+    if enforce && place.derivation != KEY_DERIVATION_DEPLOYMENT_BOUND_V2 {
+        return fail("a new channel must use the deployment-bound key derivation (v2)".into());
+    }
+    let path = std::env::var(COSIGNER_KEY_REGISTRY_ENV)
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            std::env::var(COSIGNER_KEYFILE_ENV)
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(|keyfile| format!("{keyfile}.registry.json"))
+        });
+    let Some(path) = path else {
+        return fail("no co-signer key registry path is configured".into());
+    };
+    if let Err(error) = update_cosigner_key_registry(Path::new(&path), cosigner_pk_gs, &place) {
+        fail(format!("{error} (registry {path})"));
+    }
+}
+
+/// Read-check-write of the registry file under an exclusive lock, with an atomic replace.
+fn update_cosigner_key_registry(
+    path: &Path,
+    pk_gs: &[String],
+    place: &RegisteredCosignerKey,
+) -> Result<(), String> {
+    let lock_path = PathBuf::from(format!("{}.lock", path.display()));
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .open(&lock_path)
+        .map_err(|e| format!("open registry lock: {e}"))?;
+    #[cfg(unix)]
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err("lock co-signer key registry".into());
+    }
+    let mut registry: CosignerKeyRegistry = match fs::read_to_string(path) {
+        Ok(raw) => {
+            serde_json::from_str(&raw).map_err(|e| format!("parse co-signer key registry: {e}"))?
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            CosignerKeyRegistry::default()
+        }
+        Err(error) => return Err(format!("read co-signer key registry: {error}")),
+    };
+    let before = registry.keys.len();
+    register_cosigner_keys(&mut registry, pk_gs, place)?;
+    if registry.keys.len() != before || !path.exists() {
+        let bytes = serde_json::to_vec_pretty(&registry).map_err(|e| e.to_string())?;
+        let temp = PathBuf::from(format!("{}.tmp.{}", path.display(), std::process::id()));
+        fs::write(&temp, &bytes).map_err(|e| format!("write co-signer key registry: {e}"))?;
+        #[cfg(unix)]
+        fs::set_permissions(&temp, fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("chmod co-signer key registry: {e}"))?;
+        fs::rename(&temp, path).map_err(|e| format!("replace co-signer key registry: {e}"))?;
+    }
+    drop(lock);
+    Ok(())
+}
+
+/// hunt-2 T1-7 regression: the deployment-bound derivation, its versioning and the reuse guard.
+#[cfg(test)]
+mod key_derivation_tests {
+    use super::*;
+    use intmax3_zkp::{common::channel::close_member_set_commitment, constants::MAX_SIG_CLUSTER};
+
+    const MASTER: [u8; 32] = [0x5a; 32];
+    const ROLLUP_A: &str = "0x00000000000000000000000000000000000000a1";
+    const ROLLUP_B: &str = "0x00000000000000000000000000000000000000b2";
+
+    fn v2(chain_id: u64, rollup: &str, channel_id: u32) -> KeyDerivation {
+        KeyDerivationRecord::deployment_bound(chain_id, rollup, channel_id)
+            .unwrap()
+            .derivation()
+            .unwrap()
+    }
+
+    fn cluster(derivation: &KeyDerivation) -> Vec<MemberKeys> {
+        (0..3u64)
+            .map(|slot| {
+                MemberKeys::generate(&mut StdRng::from_seed(*derive_member_key_seed(
+                    &MASTER,
+                    derivation,
+                    CLI_COSIGNER_SEED_BASE + slot,
+                )))
+            })
+            .collect()
+    }
+
+    fn commitment(keys: &[MemberKeys]) -> Bytes32 {
+        let mut hashes = [Bytes32::default(); MAX_SIG_CLUSTER];
+        for (slot, key) in keys.iter().enumerate() {
+            hashes[slot] = key.pk_g();
+        }
+        close_member_set_commitment(&hashes, keys.len() as u8)
+    }
+
+    /// The legacy seed is exactly what it was: keccak(v1 domain ‖ master ‖ label LE). Existing
+    /// channels' keys depend on these bytes.
+    #[test]
+    fn legacy_v1_seed_is_unchanged() {
+        let label = CLI_COSIGNER_SEED_BASE + 2;
+        let mut preimage = b"INTMAX3/CLI-COSIGNER-KEYS/v1".to_vec();
+        preimage.extend_from_slice(&MASTER);
+        preimage.extend_from_slice(&label.to_le_bytes());
+        let expected = keccak_hash::keccak(&preimage).0;
+        assert_eq!(*derive_key_seed(&MASTER, label), expected);
+        assert_eq!(
+            *derive_member_key_seed(&MASTER, &KeyDerivation::LegacyV1, label),
+            expected
+        );
+    }
+
+    /// Every deployment word and the label change the v2 seed; v2 never equals v1.
+    #[test]
+    fn v2_seed_depends_on_chain_rollup_channel_and_label() {
+        let label = CLI_COSIGNER_SEED_BASE;
+        let seed = |d: &KeyDerivation, l: u64| *derive_member_key_seed(&MASTER, d, l);
+        let base = seed(&v2(1, ROLLUP_A, 7), label);
+        assert_ne!(base, seed(&v2(11155111, ROLLUP_A, 7), label), "chain id");
+        assert_ne!(base, seed(&v2(1, ROLLUP_B, 7), label), "rollup");
+        assert_ne!(base, seed(&v2(1, ROLLUP_A, 8), label), "channel id");
+        assert_ne!(base, seed(&v2(1, ROLLUP_A, 7), label + 1), "label");
+        assert_ne!(base, seed(&KeyDerivation::LegacyV1, label), "v1");
+        assert_ne!(base, *derive_key_seed(&[0x5b; 32], label), "master");
+        assert_eq!(base, seed(&v2(1, ROLLUP_A, 7), label), "deterministic");
+        // Spelling of the address does not matter; the 20 bytes do.
+        assert_eq!(
+            base,
+            seed(&v2(1, "00000000000000000000000000000000000000A1", 7), label)
+        );
+    }
+
+    /// The PoC's precondition, removed: same master secret, same channel id, two deployments.
+    /// v1 gives one key set and one IMCM (what the PoC replayed against); v2 gives two.
+    #[test]
+    fn two_deployments_same_master_same_channel_have_different_keys_and_member_set() {
+        let on_a = cluster(&v2(1, ROLLUP_A, 3));
+        let on_b = cluster(&v2(11155111, ROLLUP_B, 3));
+        for slot in 0..3 {
+            assert_ne!(
+                on_a[slot].pk_g(),
+                on_b[slot].pk_g(),
+                "slot {slot} Falcon key"
+            );
+            assert_ne!(
+                on_a[slot].pk_b(),
+                on_b[slot].pk_b(),
+                "slot {slot} hash-sig key"
+            );
+        }
+        assert_ne!(
+            commitment(&on_a),
+            commitment(&on_b),
+            "member-set commitment (IMCM)"
+        );
+        // Same chain, two Rollups (a redeployment): still different.
+        let redeployed = cluster(&v2(1, ROLLUP_B, 3));
+        assert_ne!(commitment(&on_a), commitment(&redeployed));
+        // Legacy: the deployment is not an input, so there is only one key set to compare with.
+        let legacy = cluster(&KeyDerivation::LegacyV1);
+        let legacy_again = cluster(&KeyDerivation::LegacyV1);
+        assert_eq!(commitment(&legacy), commitment(&legacy_again));
+        assert_ne!(commitment(&legacy), commitment(&on_a));
+    }
+
+    #[test]
+    fn resolution_keeps_old_channels_on_v1_and_fails_closed_on_ambiguity() {
+        let record = KeyDerivationRecord::deployment_bound(1, ROLLUP_A, 7).unwrap();
+        // New channel with a record: v2, before and after the channel state exists.
+        assert_eq!(
+            resolve_key_derivation(Some(&record), false, 7).unwrap(),
+            v2(1, ROLLUP_A, 7)
+        );
+        assert_eq!(
+            resolve_key_derivation(Some(&record), true, 7).unwrap(),
+            v2(1, ROLLUP_A, 7)
+        );
+        // Channel created before the record existed: legacy.
+        assert_eq!(
+            resolve_key_derivation(None, true, 7).unwrap(),
+            KeyDerivation::LegacyV1
+        );
+        // No record and no channel: refused, never defaulted.
+        assert!(
+            resolve_key_derivation(None, false, 7)
+                .unwrap_err()
+                .contains("setup-backing")
+        );
+        // A record of another channel id: refused.
+        assert!(resolve_key_derivation(Some(&record), true, 8).is_err());
+        // Unknown version, zero rollup, zero chain id, malformed rollup: refused.
+        for bad in [
+            KeyDerivationRecord {
+                version: 3,
+                ..record.clone()
+            },
+            KeyDerivationRecord {
+                version: 0,
+                ..record.clone()
+            },
+            KeyDerivationRecord {
+                rollup: format!("0x{}", "00".repeat(20)),
+                ..record.clone()
+            },
+            KeyDerivationRecord {
+                chain_id: 0,
+                ..record.clone()
+            },
+            KeyDerivationRecord {
+                rollup: "0x1234".into(),
+                ..record.clone()
+            },
+        ] {
+            assert!(
+                resolve_key_derivation(Some(&bad), true, 7).is_err(),
+                "{bad:?}"
+            );
+        }
+        // An explicit v1 record is legacy too.
+        let explicit_v1 = KeyDerivationRecord {
+            version: 1,
+            ..record.clone()
+        };
+        assert_eq!(
+            resolve_key_derivation(Some(&explicit_v1), false, 7).unwrap(),
+            KeyDerivation::LegacyV1
+        );
+        // Unknown JSON keys are an error, not ignored.
+        assert!(
+            serde_json::from_str::<KeyDerivationRecord>(
+                r#"{"version":2,"chainId":1,"rollup":"0x00000000000000000000000000000000000000a1","channelId":7,"x":1}"#
+            )
+            .is_err()
+        );
+    }
+
+    /// A backing file without the record serializes without the key (old files and test-key files
+    /// keep their bytes), and a file with it round-trips.
+    #[test]
+    fn backing_file_shape_is_backward_compatible() {
+        let old = r#"{"settled_tx_chain":"0x00","intmax_state_root":"0x00","fund":0}"#;
+        let backing: ChannelBacking = serde_json::from_str(old).unwrap();
+        assert!(backing.key_derivation.is_none());
+        assert!(
+            !serde_json::to_string(&backing)
+                .unwrap()
+                .contains(KEY_DERIVATION_FIELD)
+        );
+        let mut with = backing;
+        with.key_derivation = Some(KeyDerivationRecord::deployment_bound(1, ROLLUP_A, 7).unwrap());
+        let text = serde_json::to_string(&with).unwrap();
+        assert!(
+            text.contains(r#""key_derivation":{"version":2,"chainId":1,"#),
+            "{text}"
+        );
+        let back: ChannelBacking = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.key_derivation, with.key_derivation);
+    }
+
+    fn place(chain_id: u64, rollup: &str, channel_id: u32) -> RegisteredCosignerKey {
+        RegisteredCosignerKey {
+            derivation: KEY_DERIVATION_DEPLOYMENT_BOUND_V2,
+            chain_id,
+            rollup: rollup.into(),
+            channel_id,
+            slot: 0,
+        }
+    }
+
+    /// Guard (d): the same key for another deployment or channel is refused; the same place again
+    /// is accepted (a re-run), and nothing is recorded by a refused call.
+    #[test]
+    fn registry_refuses_the_same_key_on_another_deployment() {
+        let keys = vec![
+            format!("0x{}", "11".repeat(32)),
+            format!("0x{}", "22".repeat(32)),
+        ];
+        let mut registry = CosignerKeyRegistry::default();
+        register_cosigner_keys(&mut registry, &keys, &place(1, ROLLUP_A, 7)).unwrap();
+        assert_eq!(registry.keys.len(), 2);
+        assert_eq!(registry.keys[&keys[1]].slot, 1);
+        // Same place: accepted, unchanged.
+        register_cosigner_keys(&mut registry, &keys, &place(1, ROLLUP_A, 7)).unwrap();
+        assert_eq!(registry.keys.len(), 2);
+        // Another Rollup, another chain, another channel: refused, also when only one key repeats.
+        let other = format!("0x{}", "33".repeat(32));
+        for elsewhere in [
+            place(1, ROLLUP_B, 7),
+            place(5, ROLLUP_A, 7),
+            place(1, ROLLUP_A, 8),
+        ] {
+            let error = register_cosigner_keys(
+                &mut registry,
+                &[other.clone(), keys[0].clone()],
+                &elsewhere,
+            )
+            .unwrap_err();
+            assert!(error.contains("already registered"), "{error}");
+            assert!(
+                !registry.keys.contains_key(&other),
+                "a refused call records nothing"
+            );
+        }
+        // Spelling of the key does not hide it.
+        assert!(
+            register_cosigner_keys(
+                &mut registry,
+                &["11".repeat(32).to_uppercase()],
+                &place(1, ROLLUP_B, 7)
+            )
+            .is_err()
+        );
+    }
+
+    /// The file half: created 0600-style through an atomic replace, re-read on the next call.
+    #[test]
+    fn registry_file_persists_and_refuses_across_calls() {
+        let dir = std::env::temp_dir().join(format!(
+            "intmax3-key-registry-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cosigner.key.registry.json");
+        let keys = vec![format!("0x{}", "44".repeat(32))];
+        update_cosigner_key_registry(&path, &keys, &place(1, ROLLUP_A, 7)).unwrap();
+        update_cosigner_key_registry(&path, &keys, &place(1, ROLLUP_A, 7)).unwrap();
+        let error = update_cosigner_key_registry(&path, &keys, &place(1, ROLLUP_B, 7)).unwrap_err();
+        assert!(error.contains("already registered"), "{error}");
+        // A corrupt registry is an error, never an empty registry.
+        fs::write(&path, "{not json").unwrap();
+        assert!(update_cosigner_key_registry(&path, &keys, &place(1, ROLLUP_A, 7)).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+static KEY_DERIVATION: std::sync::OnceLock<KeyDerivation> = std::sync::OnceLock::new();
+
+thread_local! {
+    /// Set only inside [`with_sibling_key_derivation`]: the derivation of ANOTHER channel
+    /// directory whose state this process is reading.
+    static SIBLING_KEY_DERIVATION: std::cell::RefCell<Option<KeyDerivation>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f` with member keys derived for the SIBLING channel `channel_id` whose directory is
+/// `dir`, then restore this process's own derivation.
+///
+/// WHY: operator keys are derived per (chain id, Rollup, channel id) (hunt-2 T1-7), so the keys
+/// of channel B are not the keys of channel A even from one keyfile. Phase 1 of an inter-channel
+/// transfer (`cosign-inter-transfer`, cwd = source A) validates the destination's credit on an
+/// in-memory copy of B before A's debit commits; that validation decrypts B's own balances
+/// (credit-safety bounds, capacity) and builds the homomorphic add, which needs B's keys. Without
+/// this scope it derived A's keys for B's slots and refused every transfer on a keyfile chain
+/// with "credit-safety key mismatch" (found by the 2026-12-18 public-chain rehearsal).
+///
+/// SECURITY: the scope wraps READ-ONLY validation of B only. Nothing inside it signs: no
+/// `ledgered_state_signature` call for B exists in phase 1, B's state is dropped unsaved, and the
+/// destination's signatures are made by `cosign-inter-credit` in B's own process. A's signing
+/// must stay OUTSIDE the scope (it would otherwise sign A's head with B's keys and fail N-of-N).
+/// The derivation comes from B's own durable record in `dir`, never from a request. Under
+/// `INTMAX_INSECURE_DETERMINISTIC_KEYS` keys do not depend on the derivation and this is a no-op.
+fn with_sibling_key_derivation<T>(dir: &Path, channel_id: u32, f: impl FnOnce() -> T) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            SIBLING_KEY_DERIVATION.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+    if matches!(key_provenance(), KeyProvenance::InsecureDeterministic) {
+        return f();
+    }
+    let record = stored_key_derivation_record_at(&dir.join(BACKING_FILE))
+        .unwrap_or_else(|e| die(format!("sibling channel {channel_id}: {e}")));
+    let derivation =
+        resolve_key_derivation(record.as_ref(), dir.join(STATE_FILE).exists(), channel_id)
+            .unwrap_or_else(|e| die(format!("sibling channel {channel_id}: {e}")));
+    SIBLING_KEY_DERIVATION.with(|slot| {
+        if slot.borrow().is_some() {
+            die("sibling key derivation scopes must not nest");
+        }
+        *slot.borrow_mut() = Some(derivation);
+    });
+    let _reset = Reset;
+    f()
+}
+
+/// The derivation of this process's channel directory, resolved once (one process operates one
+/// channel in one working directory).
+fn key_derivation() -> &'static KeyDerivation {
+    KEY_DERIVATION.get_or_init(|| {
+        let record = stored_key_derivation_record().unwrap_or_else(|e| die(e));
+        let derivation =
+            resolve_key_derivation(record.as_ref(), Path::new(STATE_FILE).exists(), channel_id_env())
+                .unwrap_or_else(|e| die(e));
+        if record.is_none() {
+            eprintln!(
+                "[keys] SECURITY NOTE: this channel pre-dates deployment-bound key derivation \
+                 (no `{KEY_DERIVATION_FIELD}` in {BACKING_FILE}). Its keys use the legacy v1 \
+                 derivation, which does not depend on the deployment: NEVER register this keyfile's \
+                 keys for the same channel id on another Rollup (hunt-2 T1-7)."
+            );
+        }
+        derivation
+    })
+}
+
+/// `setup-backing` only: decide the record of the channel being backed and make it this process's
+/// derivation BEFORE any key is derived.
+///
+///   - a channel already exists here (re-run): its record is kept as it is, including "none"
+///     (legacy v1). A v2 record that names another deployment is refused: those keys belong there.
+///   - no channel yet: a fresh v2 record for (chain id of `rpc`, `rollup`, this channel id).
+///   - `INTMAX_INSECURE_DETERMINISTIC_KEYS` set: no record. Test keys ignore the derivation, and
+///     the files test fixtures are built from stay byte-identical.
+fn establish_key_derivation_for_backing(
+    chain_id: u64,
+    rollup: &str,
+) -> Option<KeyDerivationRecord> {
+    let insecure = std::env::var(INSECURE_KEYS_ENV)
+        .ok()
+        .filter(|s| !s.is_empty())
+        .is_some();
+    let stored = stored_key_derivation_record().unwrap_or_else(|e| die(e));
+    let candidate = KeyDerivationRecord::deployment_bound(chain_id, rollup, channel_id_env())
+        .unwrap_or_else(|e| die(format!("setup-backing: {e}")));
+    let record = if Path::new(STATE_FILE).exists() {
+        if let Some(stored) = &stored {
+            if stored.version == KEY_DERIVATION_DEPLOYMENT_BOUND_V2 && *stored != candidate {
+                die(format!(
+                    "setup-backing: this channel's keys are derived for chain {} rollup {} channel \
+                     {}; refusing to back it against chain {chain_id} rollup {rollup} channel {}. \
+                     A channel on another deployment needs its own directory (and gets its own keys).",
+                    stored.chain_id, stored.rollup, stored.channel_id, candidate.channel_id
+                ));
+            }
+        }
+        stored
+    } else if insecure {
+        None
+    } else {
+        Some(candidate)
+    };
+    if !insecure {
+        let derivation = match &record {
+            Some(record) => record.derivation().unwrap_or_else(|e| die(e)),
+            None => KeyDerivation::LegacyV1,
+        };
+        if *KEY_DERIVATION.get_or_init(|| derivation.clone()) != derivation {
+            die("setup-backing: a key was derived before the channel's key derivation was fixed");
+        }
+    }
+    record
+}
+
+/// Refuse to bind THIS channel's keys to a deployment other than the one they were derived for.
+/// Called wherever the binary fixes or re-checks its settlement authority (`deploy-settlement`,
+/// `require_active_settlement_binding`), with the chain id of the RPC in use and the Rollup of the
+/// durable binding / backing. Legacy v1 channels have no deployment words to compare.
+fn require_key_derivation_for_deployment(chain_id: u64, rollup: &str, channel_id: u32, what: &str) {
+    let Some(record) = stored_key_derivation_record().unwrap_or_else(|e| die(e)) else {
+        return;
+    };
+    if record.version != KEY_DERIVATION_DEPLOYMENT_BOUND_V2 {
+        return;
+    }
+    if record.chain_id != chain_id
+        || strip0x(record.rollup.trim()) != strip0x(rollup.trim())
+        || record.channel_id != channel_id
+    {
+        die(format!(
+            "{what}: this channel's keys are derived for chain {} rollup {} channel {}, not for \
+             chain {chain_id} rollup {rollup} channel {channel_id}. Refusing: the same keys must \
+             never be registered on two deployments (hunt-2 T1-7).",
+            record.chain_id, record.rollup, record.channel_id
+        ));
+    }
+}
+
+/// The deployment digest that every head of THIS channel directory names, and the only one this
+/// process signs for: `deployment_digest(chain id, Rollup)` (hunt-2 T1-7).
+///
+///   - `INTMAX_INSECURE_DETERMINISTIC_KEYS`: the local devnet digest (chain 31337, where the Rollup
+///     address is not part of the digest). Those keys are refused on every other chain at
+///     `deploy-settlement`, and `setup-backing` writes no record under that flag.
+///   - operator keyfile: the chain id and Rollup of the version-2 key-derivation record that
+///     `setup-backing` wrote into `channel_backing.json` (the chain id it read from the RPC it
+///     deposited through, and the Rollup it pinned). `stored_key_derivation_record` already refuses
+///     a record whose Rollup differs from the backing's.
+///   - operator keyfile without that record (a channel created before the record existed): an
+///     error. Its chain id is recorded nowhere, and its heads were signed under the IMCH layout
+///     without a deployment word, so none of them is a valid head any more.
+///
+/// SECURITY: the value comes from this directory's durable record and the process environment,
+/// never from a request, a payload or a peer's state. No command takes it as an argument.
+fn channel_deployment() -> Result<Bytes32, String> {
+    if matches!(key_provenance(), KeyProvenance::InsecureDeterministic) {
+        return Ok(intmax3_zkp::common::channel::devnet_deployment());
+    }
+    let record = stored_key_derivation_record()?.ok_or_else(|| {
+        format!(
+            "this channel directory records no deployment: {BACKING_FILE} has no \
+             `{KEY_DERIVATION_FIELD}`. Every channel state names the deployment (chain id, \
+             Rollup) it lives on, which `setup-backing <rpc_url> <rollup_addr>` records; a \
+             channel created before that record existed cannot be signed for by this build \
+             (hunt-2 T1-7)"
+        )
+    })?;
+    match record.derivation()? {
+        KeyDerivation::DeploymentBoundV2(deployment) => {
+            let rollup = Address::from_bytes_be(&deployment.rollup)
+                .map_err(|e| format!("key derivation record: rollup: {e}"))?;
+            Ok(intmax3_zkp::common::channel::deployment_digest(
+                deployment.chain_id,
+                rollup,
+            ))
+        }
+        KeyDerivation::LegacyV1 => Err(format!(
+            "{BACKING_FILE} records the legacy (deployment-free) key derivation: this channel \
+             names no deployment and cannot be signed for by this build (hunt-2 T1-7)"
+        )),
+    }
+}
+
 /// THE SINGLE BIRTH POINT of every `MemberKeys` in this binary.
 ///
 /// `seed` is NO LONGER key material: under `KeyProvenance::Master` it is a PUBLIC SLOT LABEL fed
@@ -1942,7 +2986,19 @@ fn keys_for(seed: u64) -> MemberKeys {
             // operator's external keyfile, and caching a derived signing key to disk beside
             // cli_state would newly expose it at rest. A long-lived signing process (not a
             // per-co-sign CLI spawn) is the right place to amortize keygen in production.
-            MemberKeys::generate(&mut StdRng::from_seed(*derive_key_seed(master, seed)))
+            //
+            // SECURITY (hunt-2 T1-7): the seed depends on the channel's recorded derivation. A
+            // channel created by this build is deployment-bound (v2); a channel created before
+            // the record existed keeps its legacy v1 keys. See `KeyDerivationRecord`.
+            // Inside `with_sibling_key_derivation` the keys are the sibling channel's.
+            let sibling = SIBLING_KEY_DERIVATION.with(|slot| slot.borrow().clone());
+            let derivation = match &sibling {
+                Some(derivation) => derivation,
+                None => key_derivation(),
+            };
+            MemberKeys::generate(&mut StdRng::from_seed(*derive_member_key_seed(
+                master, derivation, seed,
+            )))
         }
         // SECURITY: reachable ONLY via an explicit `INTMAX_INSECURE_DETERMINISTIC_KEYS=1`, which
         // printed the banner in `key_provenance`. Publicly computable by construction.
@@ -2839,6 +3895,23 @@ fn pending_inter_transfer_paths() -> Vec<PathBuf> {
 fn recover_pending_inter_transfers() {
     let own_channel = u64::from(channel_id_env());
     for path in pending_inter_transfer_paths() {
+        if inter_credit::is_inter_leg_commit_path(&path) {
+            // A single-leg journal (source debit, or destination credit) names ONE channel and
+            // is recovered only by that channel's own process, under the lock it already holds.
+            let Some(mut journal) = inter_credit::read_inter_leg_commit(&path) else {
+                continue;
+            };
+            if journal.channel_id != own_channel {
+                continue;
+            }
+            match journal.phase {
+                InterTransferCommitPhase::Prepared => {
+                    inter_credit::roll_forward_inter_leg_commit(&path, &mut journal)
+                }
+                InterTransferCommitPhase::Committed => remove_inter_transfer_commit(&path),
+            }
+            continue;
+        }
         let Some(mut journal) = read_inter_transfer_commit(&path) else {
             continue;
         };
@@ -3098,6 +4171,13 @@ fn require_active_settlement_binding(
     }
 
     let chain_id = rpc_chain_id(rpc);
+    // hunt-2 T1-7: deployment-bound keys are used only on the deployment they were derived for.
+    require_key_derivation_for_deployment(
+        chain_id,
+        &binding.rollup,
+        binding.channel_id,
+        "settlement binding",
+    );
     if chain_id != DEVNET_CHAIN_ID {
         let deployment = binding.deployment.as_ref().unwrap_or_else(|| {
             die(
@@ -3472,6 +4552,13 @@ fn cmd_member_update_future(args: &[String]) {
 
     // The NEW set re-signs the advanced state (the rotated/added key signs as itself now).
     next_state = next_state.with_computed_digest();
+    // hunt-2 T1-7: this retired path signs outside `ledgered_state_signature_with`; the
+    // deployment rule of that choke point is restated here.
+    if Ok(next_state.deployment) != channel_deployment() {
+        die(
+            "member-set update REFUSED: the advanced state does not name this channel's deployment",
+        );
+    }
     for c in &state.controlled {
         if (c.slot as usize) < new_record.member_count as usize {
             let sig = sign_state(&keys_for(c.keygen_seed), c.slot as u8, &next_state)
@@ -3715,6 +4802,12 @@ struct ChannelBacking {
     deposit_index: u64,
     #[serde(default)]
     deposit_block_number: u64,
+    /// Which derivation this channel's keys use (hunt-2 T1-7, see `KeyDerivationRecord`). Absent
+    /// in files written before the record existed (= legacy v1 once the channel exists) and under
+    /// `INTMAX_INSECURE_DETERMINISTIC_KEYS`; never serialized as `null`, so those files keep their
+    /// exact bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    key_derivation: Option<KeyDerivationRecord>,
 }
 
 /// Canonical form for comparing hex identifiers that different producers spell differently
@@ -4011,7 +5104,13 @@ fn verified_signer_exit_kit_receipt_at(
             .backing_public_inputs
             .finalized_extended_state_commitment,
         backing_anchor_block_number: kit.backing_public_inputs.anchor_block_number.as_u64(),
-        backing_root_finalized: false,
+        backing_processed_send_block_number: kit
+            .backing_public_inputs
+            .processed_send_block_number
+            .as_u64(),
+        // The ordinary (N-of-N head) verification establishes no anchor by itself: it also runs
+        // when a stored receipt is re-verified offline. `install-exit-kit` anchors explicitly.
+        backing_root_anchor: ExitKitAnchor::Unanchored,
     };
     validate_exit_kit_receipt_for_head(&receipt, source_head)?;
     if require_current_source_head {
@@ -4064,17 +5163,354 @@ fn verified_prepared_exit_kit_receipt(
             .backing_public_inputs
             .finalized_extended_state_commitment,
         backing_anchor_block_number: kit.backing_public_inputs.anchor_block_number.as_u64(),
-        backing_root_finalized: false,
+        backing_processed_send_block_number: kit
+            .backing_public_inputs
+            .processed_send_block_number
+            .as_u64(),
+        backing_root_anchor: ExitKitAnchor::Unanchored,
     };
     validate_exit_kit_receipt_for_head(&receipt, successor)?;
+    // SECURITY (hunt-2 T1-4): the proofs above hold over ANY history a prover chose. Tie the
+    // kit's root to the real chain now, from this signer's own journal and its own read of the
+    // Rollup, and refuse when that fails. This is a read of current state; nothing here waits.
+    let backing_root_anchor = signer_exit_kit_anchor(chain_id, rollup, receipt.backing_root)?;
+    let receipt = SignerExitKitReceipt {
+        backing_root_anchor,
+        ..receipt
+    };
+    require_anchored_exit_kit_receipt(&receipt, successor)?;
     Ok(receipt)
+}
+
+/// The anchor half of the pre-sign gate, on a receipt whose anchor was established by this
+/// process: an asset-moving successor is signed only over an anchored kit, and a debit only over
+/// a kit whose Balance processed the debit at the kit's own anchor block (hunt-2 T1-6).
+fn require_anchored_exit_kit_receipt(
+    receipt: &SignerExitKitReceipt,
+    successor: &ChannelState,
+) -> Result<(), String> {
+    if !receipt.backing_root_anchor.is_anchored() {
+        return Err(format!(
+            "EXIT KIT NOT ANCHORED: refusing to sign successor {} over a kit whose backing root \
+             {} this signer has not tied to the real chain",
+            successor.digest, receipt.backing_root
+        ));
+    }
+    if successor.h2_tag != Bytes32::default() {
+        verify_debit_exit_kit_funding(
+            successor,
+            receipt.backing_processed_send_block_number,
+            receipt.backing_anchor_block_number,
+            &receipt.backing_root_anchor,
+        )
+        .map_err(|error| error.0)?;
+    }
+    Ok(())
+}
+
+/// One read-only `cast` invocation. Unlike `cast`, a failure is an `Err` so the anchor rule can
+/// report it; the caller refuses either way.
+fn cast_read(args: &[&str]) -> Result<String, String> {
+    let out = Command::new("cast")
+        .args(args)
+        .output()
+        .map_err(|error| format!("cast failed to start ({error})"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "cast {} failed: {}",
+            args.first().copied().unwrap_or_default(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(
+        strip_cast_number_annotations(&String::from_utf8_lossy(&out.stdout))
+            .trim()
+            .to_string(),
+    )
+}
+
+fn parse_bytes32_word(raw: &str, what: &str) -> Result<Bytes32, String> {
+    let hex = raw.trim().trim_start_matches("0x");
+    if hex.len() != 64 {
+        return Err(format!("{what}: expected a 32-byte word, got {raw:?}"));
+    }
+    let bytes = hex::decode(hex).map_err(|error| format!("{what}: {error}"))?;
+    Bytes32::from_bytes_be(&bytes).map_err(|error| format!("{what}: {error:?}"))
+}
+
+fn parse_u64_word(raw: &str, what: &str) -> Result<u64, String> {
+    let raw = raw.trim();
+    match raw.strip_prefix("0x") {
+        Some(hex) => u64::from_str_radix(hex, 16),
+        None => raw.parse::<u64>(),
+    }
+    .map_err(|error| format!("{what}: {error} (got {raw:?})"))
+}
+
+/// `base + offset` on a 256-bit big-endian storage slot.
+fn storage_slot_add(base: [u8; 32], offset: u8) -> [u8; 32] {
+    let mut slot = base;
+    let mut carry = u16::from(offset);
+    for byte in slot.iter_mut().rev() {
+        let sum = u16::from(*byte) + carry;
+        *byte = (sum & 0xff) as u8;
+        carry = sum >> 8;
+    }
+    slot
+}
+
+/// Storage slot of `_pendingChainsCheckpoints[pin]` for a mapping declared at `mapping_slot`:
+/// `keccak256(pin ‖ uint256(mapping_slot))`, with `pin = keccak256(depositChain ‖ regChain)`
+/// (`IntmaxRollup._recordPendingChainsCheckpoint`).
+fn pending_chains_checkpoint_slot(
+    deposit_hash_chain: Bytes32,
+    channel_reg_hash_chain: Bytes32,
+    mapping_slot: u64,
+) -> [u8; 32] {
+    let pin = keccak_hash::keccak(
+        [
+            deposit_hash_chain.to_bytes_be(),
+            channel_reg_hash_chain.to_bytes_be(),
+        ]
+        .concat(),
+    );
+    let mut preimage = [0u8; 64];
+    preimage[..32].copy_from_slice(&pin.0);
+    preimage[56..].copy_from_slice(&mapping_slot.to_be_bytes());
+    keccak_hash::keccak(preimage).0
+}
+
+/// The signer's own read of the Rollup, every answer taken at ONE L1 block (the head when the
+/// view was opened) so that the answers describe one state.
+struct CastExitKitL1View {
+    rpc: String,
+    rollup: String,
+    block: String,
+    checkpoints_slot: std::cell::Cell<Option<u64>>,
+}
+
+impl CastExitKitL1View {
+    /// SECURITY: the RPC must be the chain of the signer's durable settlement context; a view of
+    /// another chain's contract at the same address proves nothing.
+    fn open(rpc: &str, chain_id: u64, rollup: Address) -> Result<Self, String> {
+        let observed = parse_u64_word(&cast_read(&["chain-id", "--rpc-url", rpc])?, "chain id")?;
+        if observed != chain_id {
+            return Err(format!(
+                "the configured RPC is chain {observed}, the signer's settlement context is chain \
+                 {chain_id}"
+            ));
+        }
+        let block = parse_u64_word(
+            &cast_read(&["block-number", "--rpc-url", rpc])?,
+            "L1 block number",
+        )?;
+        Ok(Self {
+            rpc: rpc.to_string(),
+            rollup: rollup.to_hex(),
+            block: format!("0x{block:x}"),
+            checkpoints_slot: std::cell::Cell::new(None),
+        })
+    }
+
+    fn call(&self, signature: &str, args: &[&str]) -> Result<String, String> {
+        let mut argv = vec!["call", self.rollup.as_str(), signature];
+        argv.extend_from_slice(args);
+        argv.extend_from_slice(&["--block", &self.block, "--rpc-url", &self.rpc]);
+        cast_read(&argv)
+    }
+
+    fn storage(&self, slot: [u8; 32]) -> Result<Bytes32, String> {
+        let slot = format!("0x{}", hex::encode(slot));
+        parse_bytes32_word(
+            &cast_read(&[
+                "storage",
+                &self.rollup,
+                &slot,
+                "--block",
+                &self.block,
+                "--rpc-url",
+                &self.rpc,
+            ])?,
+            "Rollup storage word",
+        )
+    }
+
+    /// `(depositChain, regChain, packedCounts)` of the checkpoint a mapping at `mapping_slot`
+    /// would hold for this pair.
+    fn checkpoint_words(
+        &self,
+        deposit_hash_chain: Bytes32,
+        channel_reg_hash_chain: Bytes32,
+        mapping_slot: u64,
+    ) -> Result<[Bytes32; 3], String> {
+        let base = pending_chains_checkpoint_slot(
+            deposit_hash_chain,
+            channel_reg_hash_chain,
+            mapping_slot,
+        );
+        Ok([
+            self.storage(base)?,
+            self.storage(storage_slot_add(base, 1))?,
+            self.storage(storage_slot_add(base, 2))?,
+        ])
+    }
+
+    /// The mapping's slot, proved on THIS deployment: the constructor records the checkpoint of
+    /// the zero pair with zero counts, i.e. the words `(0, 0, 1)`. No other slot holds exactly
+    /// that at `keccak(pin0 ‖ slot) + 2` except with negligible probability.
+    fn checkpoints_mapping_slot(&self) -> Result<u64, String> {
+        if let Some(slot) = self.checkpoints_slot.get() {
+            return Ok(slot);
+        }
+        let zero = Bytes32::default();
+        let mut one = [0u8; 32];
+        one[31] = 1;
+        let present = Bytes32::from_bytes_be(&one).map_err(|error| format!("{error:?}"))?;
+        let candidates = std::iter::once(PENDING_CHAINS_CHECKPOINTS_SLOT_HINT).chain(
+            (0..PENDING_CHAINS_CHECKPOINTS_SLOT_SEARCH)
+                .filter(|slot| *slot != PENDING_CHAINS_CHECKPOINTS_SLOT_HINT),
+        );
+        for slot in candidates {
+            if self.checkpoint_words(zero, zero, slot)? == [zero, zero, present] {
+                self.checkpoints_slot.set(Some(slot));
+                return Ok(slot);
+            }
+        }
+        Err(format!(
+            "the Rollup's pending-chains checkpoint mapping was not found in storage slots \
+             0..{PENDING_CHAINS_CHECKPOINTS_SLOT_SEARCH}; this build does not know this Rollup's \
+             storage layout"
+        ))
+    }
+
+    fn registered_member_set_commitment(&self, channel_id: ChannelId) -> Result<Bytes32, String> {
+        parse_bytes32_word(
+            &self.call(
+                "channelMemberSetCommitment(uint32)(bytes32)",
+                &[&channel_id.as_u64().to_string()],
+            )?,
+            "channelMemberSetCommitment",
+        )
+    }
+
+    /// `IntmaxRollup.postedHeadDigest(block_number)` and `IntmaxRollup.blockNumber()`, both at
+    /// this view's one L1 block: the read behind the posted-block rule of an inter-channel
+    /// credit (`admit_credit_source`). Any failed read is an `Err`; the caller refuses.
+    fn credit_source_posted_read(
+        &self,
+        source_block_number: u64,
+    ) -> Result<CreditSourcePostedRead, String> {
+        let l1_block_number =
+            parse_u64_word(&self.call("blockNumber()(uint64)", &[])?, "blockNumber")?;
+        let l1_posted_head_digest = parse_bytes32_word(
+            &self.call(
+                "postedHeadDigest(uint64)(bytes32)",
+                &[&source_block_number.to_string()],
+            )?,
+            "postedHeadDigest",
+        )?;
+        Ok(CreditSourcePostedRead {
+            source_block_number,
+            l1_block_number,
+            l1_posted_head_digest,
+        })
+    }
+}
+
+impl ExitKitL1View for CastExitKitL1View {
+    fn is_finalized_state_root(&self, root: Bytes32) -> Result<bool, String> {
+        match self
+            .call("isFinalizedStateRoot(bytes32)(bool)", &[&root.to_hex()])?
+            .as_str()
+        {
+            "true" => Ok(true),
+            "false" => Ok(false),
+            other => Err(format!("isFinalizedStateRoot answered {other:?}")),
+        }
+    }
+
+    fn latest_finalized(&self) -> Result<(u64, Bytes32), String> {
+        Ok((
+            parse_u64_word(
+                &self.call("latestFinalizedBlockNumber()(uint64)", &[])?,
+                "latestFinalizedBlockNumber",
+            )?,
+            parse_bytes32_word(
+                &self.call("latestFinalizedStateRoot()(bytes32)", &[])?,
+                "latestFinalizedStateRoot",
+            )?,
+        ))
+    }
+
+    fn posted_head(&self) -> Result<(u64, Bytes32), String> {
+        Ok((
+            parse_u64_word(&self.call("blockNumber()(uint64)", &[])?, "blockNumber")?,
+            parse_bytes32_word(
+                &self.call("blockHashChain()(bytes32)", &[])?,
+                "blockHashChain",
+            )?,
+        ))
+    }
+
+    fn pending_chains_recorded(
+        &self,
+        deposit_hash_chain: Bytes32,
+        channel_reg_hash_chain: Bytes32,
+    ) -> Result<bool, String> {
+        let mapping_slot = self.checkpoints_mapping_slot()?;
+        let [deposit, registration, packed] =
+            self.checkpoint_words(deposit_hash_chain, channel_reg_hash_chain, mapping_slot)?;
+        if packed == Bytes32::default() {
+            return Ok(false);
+        }
+        // A present checkpoint stores the pair it is keyed by; anything else is not this mapping.
+        if deposit != deposit_hash_chain || registration != channel_reg_hash_chain {
+            return Err(
+                "the Rollup's checkpoint storage does not hold the pair it is keyed by".into(),
+            );
+        }
+        Ok(true)
+    }
+}
+
+fn signer_rpc() -> String {
+    std::env::var("RPC").unwrap_or_else(|_| "http://127.0.0.1:8545".to_string())
+}
+
+/// The producer journal this signer replays, if it configured one.
+fn signer_replayed_journal() -> Result<Option<ReplayedJournal>, String> {
+    match std::env::var(SIGNER_PRODUCER_JOURNAL_ENV) {
+        Ok(path) if !path.trim().is_empty() => replay_journal_read_only(path.trim())
+            .map(Some)
+            .map_err(|error| {
+                format!(
+                    "replay the signer's producer journal {}: {error}",
+                    path.trim()
+                )
+            }),
+        _ => Ok(None),
+    }
+}
+
+/// Anchor `backing_root` from this signer's own sources: its read of the Rollup at the
+/// configured RPC, and the producer journal it replays (`INTMAX_SIGNER_PRODUCER_JOURNAL`).
+fn signer_exit_kit_anchor(
+    chain_id: u64,
+    rollup: Address,
+    backing_root: Bytes32,
+) -> Result<ExitKitAnchor, String> {
+    let l1 = CastExitKitL1View::open(&signer_rpc(), chain_id, rollup)
+        .map_err(|error| format!("EXIT KIT NOT ANCHORED: cannot read the Rollup: {error}"))?;
+    let journal =
+        signer_replayed_journal().map_err(|error| format!("EXIT KIT NOT ANCHORED: {error}"))?;
+    anchor_exit_kit_root(backing_root, journal.as_ref(), &l1).map_err(|error| error.0)
 }
 
 /// Re-open, re-hash and cryptographically verify the archived PRE-SIGN envelope once per process.
 fn verify_persisted_prepared_exit_kit(
     cli: &CliState,
     prepared: &PreparedExitKitReceipt,
-) -> Result<(), String> {
+) -> Result<SignerExitKitReceipt, String> {
     validate_signer_exit_kit_archive_directory()?;
     let path = exit_kit_receipt_archive_path(&prepared.receipt);
     let bytes = read_bounded_regular_file(
@@ -4092,13 +5528,15 @@ fn verify_persisted_prepared_exit_kit(
         .map_err(|error| format!("parse archived prepared exit-kit envelope: {error}"))?;
     let recomputed =
         verified_prepared_exit_kit_receipt(cli, &bytes, &envelope.backing.signed_head)?;
-    if recomputed != prepared.receipt {
+    if !receipt_matches_reverified(&prepared.receipt, &recomputed) {
         return Err(
             "cryptographically reverified prepared exit-kit archive differs from its durable receipt"
                 .into(),
         );
     }
-    Ok(())
+    // The anchor is a statement about NOW (a journal state may since have been finalized, a
+    // staged block promoted); the caller stores the one this process established.
+    Ok(recomputed)
 }
 
 /// Re-open, re-hash and cryptographically verify the exact archived envelope once per process.
@@ -4136,18 +5574,24 @@ fn verify_persisted_signer_exit_kit_at(cli: &CliState, directory: &Path) -> Resu
 }
 
 /// A durable receipt agrees with its re-verified envelope when every statement field is equal.
-/// The retired L1 finality flag is never in the envelope, and a receipt written before the backing
-/// root was recorded carries a zero root; both are tolerated here.
+/// The anchor is never in the envelope, and a receipt written before the backing root or the
+/// processed-send block was recorded carries zeros; all three are tolerated here.
 fn receipt_matches_reverified(
     stored: &SignerExitKitReceipt,
     recomputed: &SignerExitKitReceipt,
 ) -> bool {
     let mut normalized = stored.clone();
-    normalized.backing_root_finalized = false;
+    // The anchor is this signer's finding at verification time, not part of the envelope: it is
+    // compared by nobody and may legitimately differ between two verifications.
+    normalized.backing_root_anchor = recomputed.backing_root_anchor.clone();
     if normalized.backing_root == Bytes32::default() && normalized.backing_anchor_block_number == 0
     {
         normalized.backing_root = recomputed.backing_root;
         normalized.backing_anchor_block_number = recomputed.backing_anchor_block_number;
+    }
+    if normalized.backing_processed_send_block_number == 0 {
+        normalized.backing_processed_send_block_number =
+            recomputed.backing_processed_send_block_number;
     }
     &normalized == recomputed
 }
@@ -4466,6 +5910,16 @@ fn cmd_install_exit_kit(args: &[String]) {
     let mut cli = load_state();
     let receipt = verified_signer_exit_kit_receipt(&cli, &envelope_bytes, true)
         .unwrap_or_else(|error| die(format!("REFUSING signer exit-kit install: {error}")));
+    // SECURITY (hunt-2 T1-4): an installed kit is what makes this head count as exitable and lets
+    // the signer sign on top of it. A kit proved over a history that is not the real chain would
+    // do that for a head L1 can never close, so the root is anchored before the receipt exists.
+    let backing_root_anchor =
+        signer_exit_kit_anchor(receipt.chain_id, receipt.rollup, receipt.backing_root)
+            .unwrap_or_else(|error| die(format!("REFUSING signer exit-kit install: {error}")));
+    let receipt = SignerExitKitReceipt {
+        backing_root_anchor,
+        ..receipt
+    };
 
     validate_signer_exit_kit_archive_directory().unwrap_or_else(|error| die(error));
     let archive_path = exit_kit_receipt_archive_path(&receipt);
@@ -4726,6 +6180,25 @@ mod l1_signer_tests {
 }
 
 /// Run `cast <args>` and return stdout (dies on failure; foundry `cast` must be on PATH).
+/// `IntmaxRollup.depositFee()` in wei: the non-refundable native fee every deposit carries on top
+/// of its amount. A rollup deployed before the fee existed has no such getter and charges nothing,
+/// so a failed read is zero; a wrong zero cannot underpay silently, because the rollup refuses any
+/// `msg.value` other than exactly `amount + depositFee`.
+fn rollup_deposit_fee_wei(rpc: &str, rollup: &str) -> u128 {
+    Command::new("cast")
+        .args(["call", rollup, "depositFee()(uint256)", "--rpc-url", rpc])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| {
+            String::from_utf8_lossy(&out.stdout)
+                .split_whitespace()
+                .next()
+                .and_then(|word| word.parse::<u128>().ok())
+        })
+        .unwrap_or(0)
+}
+
 fn cast(args: &[&str]) -> String {
     for attempt in 0..3 {
         let out = Command::new("cast")
@@ -4826,6 +6299,10 @@ fn cmd_setup_backing(args: &[String]) {
             cli_slots().iter().map(|&s| genesis_amount(s)).sum::<u64>() + DELEGATE_GENESIS
         })
     };
+    // hunt-2 T1-7: fix the channel's key derivation FIRST, from the same (RPC chain, Rollup) this
+    // command deposits to and pins in the backing. Every later command reads it back from there;
+    // none takes it from an argument.
+    let key_derivation_record = establish_key_derivation_for_backing(rpc_chain_id(&rpc), &rollup);
     // Fail before proving or opening the L1 signer: accepting an initial deposit first would
     // leave real assets behind when genesis later rejects an unconfigured recovery address.
     preflight_genesis_recipients(channel_id_env());
@@ -4917,7 +6394,8 @@ fn cmd_setup_backing(args: &[String]) {
                 &amount.to_string(),
                 "0x0000000000000000000000000000000000000000000000000000000000000000",
                 "--value",
-                &amount.to_string(),
+                // The rollup takes exactly the amount plus its non-refundable deposit fee.
+                &(u128::from(amount) + rollup_deposit_fee_wei(&rpc, &rollup)).to_string(),
                 "--json",
             ],
         );
@@ -5068,6 +6546,7 @@ fn cmd_setup_backing(args: &[String]) {
             base_private_state: Some(bwg.full_private_state.clone()),
             deposit_index,
             deposit_block_number,
+            key_derivation: key_derivation_record,
         },
     );
     // SECURITY (§10.2, second aggravating detail): this line used to say "REAL on-chain deposit"
@@ -5612,6 +7091,36 @@ fn durable_head_kit_backing_root(cli: &CliState, directory: &Path) -> Option<(By
     ))
 }
 
+/// Env switch for a caller that wants to REPLACE a pending stale close with this host's newest
+/// head and nothing older (the co-signer daemon's "replace when backable" response).
+const CLOSE_REQUIRE_LATEST_HEAD_ENV: &str = "CLOSE_REQUIRE_LATEST_HEAD";
+
+/// With `CLOSE_REQUIRE_LATEST_HEAD=1`, stop BEFORE any proof when the latest signed head is not
+/// backable, instead of closing an older predecessor (or dying with free text). Prints one
+/// machine-readable line, `close-head-refusal: {"code":"LatestHeadNotBackable",...}`, so the
+/// caller can tell "my newest head cannot be closed yet" (answer a stale close with a cancel)
+/// from every other failure. Signs and sends nothing. Without the variable: no effect.
+fn refuse_unless_latest_head_closable(latest: &ChannelState, latest_kind: &str) {
+    if std::env::var(CLOSE_REQUIRE_LATEST_HEAD_ENV).as_deref() != Ok("1") {
+        return;
+    }
+    eprintln!(
+        "close-head-refusal: {}",
+        serde_json::json!({
+            "code": "LatestHeadNotBackable",
+            "head": latest.digest.to_hex(),
+            "epoch": latest.epoch,
+            "stateVersion": latest.balance_state.state_version,
+            "reason": latest_kind,
+        })
+    );
+    die(format!(
+        "[close] {CLOSE_REQUIRE_LATEST_HEAD_ENV}=1: the latest signed head {} is {latest_kind} and \
+         is not backable on L1 yet; refusing to close an older head in its place",
+        latest.digest
+    ));
+}
+
 /// The `(record, state, balance proof bytes)` a close must prove. `latest_balance_proof` is the
 /// head attestation (`channel_attestation.bin`); a fallback head takes its proof from its
 /// archived, re-verified envelope instead.
@@ -5671,6 +7180,7 @@ fn resolve_close_head(
             depth,
             latest_kind,
         } => {
+            refuse_unless_latest_head_closable(&latest_state, latest_kind);
             let (record, state) = archived_state(&head)
                 .unwrap_or_else(|| die("[close] selected fallback head vanished from the archive"));
             let envelope = exit_kit_envelope_for(&envelopes, &state).unwrap_or_else(|| {
@@ -5747,6 +7257,7 @@ fn resolve_close_head(
                     "{examined} archived predecessor(s) examined, none has a retained kit with a finalized backing root"
                 ),
             };
+            refuse_unless_latest_head_closable(&latest_state, latest_kind);
             die(format!(
                 "[close] the latest signed head {} is {latest_kind}; its exit kit's backing root is \
                  {latest_root_text}, not a finalized root on rollup {rollup}, and no predecessor can be \
@@ -6347,6 +7858,56 @@ fn cmd_close(args: &[String]) {
 /// at submit time; the two small guard arguments bind the signed transaction to its exact digest
 /// and manager-lifetime request generation so cancellation cannot redirect an old raw transaction.
 /// Usage: channel_member settle <manager_addr> [rpc_url]
+/// Selector of `ChannelSettlementManager.CloseBackingNotCurrent()`.
+const CLOSE_BACKING_NOT_CURRENT_SELECTOR: &str = "950b84a7";
+
+/// hunt-2 T1-1 (L1 rule) mirror. `_finalizeClose` reverts `CloseBackingNotCurrent` when a block of
+/// the channel was posted after the pending close's backing was attested: that close can never
+/// finalize while the block stands, and waiting does not help. The answer is a REPLACEMENT by a
+/// newer head backed past that block (admitted at any time for such a close, with a fresh
+/// challenge period), not a retry of the finalizer.
+///
+/// The finalizer is simulated first (`eth_call`, no signature). Only that one revert is acted on:
+/// it prints `close-timing-refusal: {"code":"CloseBackingNotCurrent","retryAt":null,...}` and
+/// exits without sending. Every other simulation outcome, including a failed simulation, leaves
+/// this command exactly as it was (the transaction is sent and L1 decides).
+fn refuse_settle_on_stale_backing(
+    rpc: &str,
+    manager: &str,
+    close_intent_digest: &str,
+    generation: &str,
+) {
+    let simulated = cast_read(&[
+        "call",
+        manager,
+        "finalizeCloseGuarded(bytes32,uint64)",
+        close_intent_digest,
+        generation,
+        "--rpc-url",
+        rpc,
+    ]);
+    let Err(error) = simulated else { return };
+    if !error.contains(CLOSE_BACKING_NOT_CURRENT_SELECTOR)
+        && !error.contains("CloseBackingNotCurrent")
+    {
+        return;
+    }
+    eprintln!(
+        "close-timing-refusal: {}",
+        serde_json::json!({
+            "code": "CloseBackingNotCurrent",
+            "retryAt": null,
+            "observedAt": null,
+            "waitSecs": null,
+        })
+    );
+    die(
+        "finalizeCloseGuarded not sent: CloseBackingNotCurrent(): a block of this channel was posted \
+         after the pending close's backing; that close cannot finalize. Replace it with a newer \
+         backed head (`close` with CLOSE_SKIP_REQUEST=1); retrying the finalizer does not help",
+    );
+}
+
 fn cmd_settle(args: &[String]) {
     let manager = args
         .get(1)
@@ -6364,6 +7925,7 @@ fn cmd_settle(args: &[String]) {
         "[settle] finalizeCloseGuarded on manager {manager} for generation {close_request_generation} (the challenge period must have elapsed)…"
     );
     let generation = close_request_generation.to_string();
+    refuse_settle_on_stale_backing(&rpc, &manager, &close_intent_digest, &generation);
     cast_signed(
         &rpc,
         l1_signer.get(),
@@ -6974,6 +8536,287 @@ fn pending_close_intent_digest_at(rpc: &str, manager: &str, block_number: u64) -
     )
 }
 
+/// Number of ABI words `getPendingClose()` returns (`ChannelSettlementManager.PendingClose`: every
+/// member is static, the two arrays are fixed-size and inlined).
+const PENDING_CLOSE_ABI_WORDS: usize = 37;
+
+/// The `CloseIntent` pending on the Manager, rebuilt from `getPendingClose()` ABI data, with its
+/// digest. `Ok(None)` when no close is pending.
+///
+/// SECURITY (hunt-2 T1-2). `cancel-close` used to read the intent from `close_intent_full.json`,
+/// which only this host's own `close` writes. A close submitted by ANOTHER party (the case a cancel
+/// exists for) left an honest holder of a newer signed head with no cancel. L1 stores every field
+/// of the intent, so the pending close itself is the source. Nothing here is trusted beyond the RPC
+/// answer being checked against itself: the rebuilt intent must hash to the digest L1 reports, and
+/// the cancel proof binds that digest again on-chain (`CloseIntentDigestMismatch`).
+fn close_intent_from_pending_close_abi(
+    channel_id: ChannelId,
+    encoded: &str,
+) -> Result<Option<(Bytes32, CloseIntent)>, String> {
+    let words = encoded
+        .trim()
+        .strip_prefix("0x")
+        .ok_or("getPendingClose returned non-hex ABI data")?;
+    if words.len() < 7 * 64 || !words.as_bytes().iter().all(u8::is_ascii_hexdigit) {
+        return Err("getPendingClose returned truncated or malformed ABI data".to_string());
+    }
+    if abi_word(words, 0).bytes().all(|b| b == b'0') {
+        return Ok(None);
+    }
+    if words.len() != PENDING_CLOSE_ABI_WORDS * 64 {
+        return Err(format!(
+            "getPendingClose returned {} hex chars, expected {} ({PENDING_CLOSE_ABI_WORDS} words): \
+             this Manager's PendingClose layout is not the one this binary was built for",
+            words.len(),
+            PENDING_CLOSE_ABI_WORDS * 64
+        ));
+    }
+    let u64_at = |i: usize, what: &str| -> Result<u64, String> {
+        let w = abi_word(words, i);
+        if w[..48].bytes().any(|b| b != b'0') {
+            return Err(format!("pending close {what} does not fit u64"));
+        }
+        u64::from_str_radix(&w[48..], 16).map_err(|e| format!("pending close {what}: {e}"))
+    };
+    let b32_at = |i: usize, what: &str| -> Result<Bytes32, String> {
+        Bytes32::from_hex(abi_word(words, i)).map_err(|e| format!("pending close {what}: {e:?}"))
+    };
+    let mut amounts = [U256::default(); intmax3_zkp::constants::MAX_CHANNEL_TOKENS];
+    for (t, amount) in amounts.iter_mut().enumerate() {
+        *amount = U256::from_hex(abi_word(words, 9 + t))
+            .map_err(|e| format!("pending close channelFundAmounts[{t}]: {e:?}"))?;
+    }
+    let digest = b32_at(6, "closeIntentDigest")?;
+    let intent = CloseIntent {
+        channel_id,
+        close_nonce: u64_at(1, "closeNonce")?,
+        final_epoch: u64_at(2, "finalEpoch")?,
+        final_small_block_number: u64_at(3, "finalSmallBlockNumber")?,
+        close_freeze_nonce: u64_at(4, "closeFreezeNonce")?,
+        final_channel_state_digest: b32_at(7, "finalChannelStateDigest")?,
+        final_balance_state_h1: b32_at(8, "finalBalanceStateH1")?,
+        channel_fund_snapshot: ChannelFund {
+            channel_id,
+            amounts,
+            intmax_state_root: b32_at(30, "channelFundIntmaxStateRoot")?,
+        },
+        burn_tx_hash: b32_at(31, "burnTxHash")?,
+        close_withdrawal_digest: b32_at(32, "closeWithdrawalDigest")?,
+        snapshot_medium_block_number: u64_at(33, "snapshotMediumBlockNumber")?,
+        final_state_version: u64_at(34, "finalStateVersion")?,
+        final_settled_tx_chain: b32_at(35, "finalSettledTxChain")?,
+    };
+    if intent.signing_digest() != digest {
+        return Err(format!(
+            "the close pending on L1 has digest {} but its own fields hash to {} for channel {}: \
+             this Manager is not the Manager of this channel, or the RPC answer is inconsistent",
+            digest.to_hex(),
+            intent.signing_digest().to_hex(),
+            channel_id.channel_id()
+        ));
+    }
+    Ok(Some((digest, intent)))
+}
+
+/// Env var naming a signed channel snapshot (`channel_snapshot.json` shape) whose head is the
+/// REVIVED state of a cancel, for a host that has no co-signer state of this channel.
+const CANCEL_SIGNED_HEAD_ENV: &str = "CANCEL_SIGNED_HEAD";
+
+/// The (record, head) of `CANCEL_SIGNED_HEAD`, verified; `None` when the variable is not set.
+///
+/// SECURITY (hunt-2 T1-2, delegate side). `cancelClose` is permissionless and moves no funds; the
+/// only authority a cancel needs is one head with the complete N-of-N signature set and a higher
+/// version than the pending close. A delegate holds exactly that (every head it accepted) but not
+/// this binary's `cli_state.json` nor its ACTIVE settlement binding, which only the deployer
+/// records. In this mode the command therefore takes the head from the named file and skips the
+/// binding gate. What replaces the gate, all before any proof:
+///   - the file is this process's channel (`INTMAX_CHANNEL`), its digest is its own IMCH hash and
+///     every co-signer signature verifies (`verify_all_signatures`);
+///   - the record's member-set commitment equals `registeredMemberSetCommitment()` of the Manager
+///     the caller named, so a wrong Manager or a foreign key set stops here.
+/// A wrong Manager can at worst cost the caller a reverted transaction: the proof binds the
+/// channel id, the pending close id read from that Manager and the registered member set.
+fn detached_cancel_head(rpc: &str, manager: &str) -> Option<(ChannelRecord, ChannelState)> {
+    let path = std::env::var(CANCEL_SIGNED_HEAD_ENV)
+        .ok()
+        .filter(|value| !value.trim().is_empty())?;
+    let snapshot: ChannelSnapshot = read_json(&path);
+    if snapshot.state.channel_id.channel_id() != channel_id_env()
+        || snapshot.record.channel_id != snapshot.state.channel_id
+    {
+        die(format!(
+            "cancel-close: {CANCEL_SIGNED_HEAD_ENV}={path} is not a head of channel {}",
+            channel_id_env()
+        ));
+    }
+    verify_all_signatures(&snapshot.record, &snapshot.members, &snapshot.state).unwrap_or_else(
+        |e| {
+            die(format!(
+                "cancel-close: {CANCEL_SIGNED_HEAD_ENV}={path} is not N-of-N signed: {e}"
+            ))
+        },
+    );
+    let commitment = intmax3_zkp::wallet_core::registered_member_set_commitment(&snapshot.record)
+        .unwrap_or_else(|e| die(format!("cancel-close: member-set commitment: {e}")));
+    let registered = cast_call(
+        rpc,
+        manager,
+        "registeredMemberSetCommitment()(bytes32)",
+        &[],
+    );
+    if strip0x(registered.trim()) != strip0x(&commitment.to_hex()) {
+        die(format!(
+            "cancel-close: the signed head's member set ({}) is not the one registered on manager \
+             {manager} ({}); this head cannot cancel a close there",
+            commitment.to_hex(),
+            registered.trim()
+        ));
+    }
+    eprintln!(
+        "[cancel-close] detached mode: revived head {} (epoch {}, state_version {}) from {path}",
+        snapshot.state.digest, snapshot.state.epoch, snapshot.state.balance_state.state_version
+    );
+    Some((snapshot.record, snapshot.state))
+}
+
+/// The close pending on the Manager at the latest block (see
+/// [`close_intent_from_pending_close_abi`]).
+fn read_pending_close_intent(
+    rpc: &str,
+    manager: &str,
+    channel_id: ChannelId,
+) -> Option<(Bytes32, CloseIntent)> {
+    close_intent_from_pending_close_abi(
+        channel_id,
+        &cast_call(rpc, manager, "getPendingClose()", &[]),
+    )
+    .unwrap_or_else(|e| die(format!("cancel-close: {e}")))
+}
+
+#[cfg(test)]
+mod pending_close_abi_tests {
+    use super::*;
+
+    fn word_u64(v: u64) -> String {
+        format!("{v:064x}")
+    }
+
+    fn word_hex<const N: usize>(
+        v: &impl intmax3_zkp::ethereum_types::u32limb_trait::U32LimbTrait<N>,
+    ) -> String {
+        v.to_hex().trim_start_matches("0x").to_string()
+    }
+
+    fn sample(channel: u64) -> CloseIntent {
+        let channel_id = ChannelId::new(channel).unwrap();
+        let mut amounts = [U256::default(); intmax3_zkp::constants::MAX_CHANNEL_TOKENS];
+        amounts[0] = U256::from(10_000u32);
+        amounts[3] = U256::from(77u32);
+        CloseIntent {
+            channel_id,
+            close_nonce: 3,
+            final_epoch: 11,
+            final_small_block_number: 5,
+            close_freeze_nonce: 3,
+            final_channel_state_digest: Bytes32::from_u32_slice(&[1, 2, 3, 4, 5, 6, 7, 8]).unwrap(),
+            final_balance_state_h1: Bytes32::from_u32_slice(&[9; 8]).unwrap(),
+            channel_fund_snapshot: ChannelFund {
+                channel_id,
+                amounts,
+                intmax_state_root: Bytes32::from_u32_slice(&[4; 8]).unwrap(),
+            },
+            burn_tx_hash: Bytes32::default(),
+            close_withdrawal_digest: Bytes32::from_u32_slice(&[6; 8]).unwrap(),
+            snapshot_medium_block_number: 0,
+            final_state_version: 9,
+            final_settled_tx_chain: Bytes32::from_u32_slice(&[8; 8]).unwrap(),
+        }
+    }
+
+    /// `getPendingClose()` as the Manager encodes it for `intent`.
+    fn encode(intent: &CloseIntent, digest: Bytes32) -> Vec<String> {
+        let mut w = vec![
+            word_u64(1),
+            word_u64(intent.close_nonce),
+            word_u64(intent.final_epoch),
+            word_u64(intent.final_small_block_number),
+            word_u64(intent.close_freeze_nonce),
+            word_u64(1_900_000_000),
+            word_hex(&digest),
+            word_hex(&intent.final_channel_state_digest),
+            word_hex(&intent.final_balance_state_h1),
+        ];
+        w.extend(intent.channel_fund_snapshot.amounts.iter().map(word_hex));
+        w.extend((0..10).map(|t| word_u64(t as u64)));
+        w.push(word_u64(4));
+        w.push(word_hex(&intent.channel_fund_snapshot.intmax_state_root));
+        w.push(word_hex(&intent.burn_tx_hash));
+        w.push(word_hex(&intent.close_withdrawal_digest));
+        w.push(word_u64(intent.snapshot_medium_block_number));
+        w.push(word_u64(intent.final_state_version));
+        w.push(word_hex(&intent.final_settled_tx_chain));
+        w.push(word_hex(&Bytes32::from_u32_slice(&[5; 8]).unwrap()));
+        assert_eq!(w.len(), PENDING_CLOSE_ABI_WORDS);
+        w
+    }
+
+    #[test]
+    fn a_foreign_pending_close_is_rebuilt_from_l1_alone() {
+        let intent = sample(7);
+        let digest = intent.signing_digest();
+        let abi = format!("0x{}", encode(&intent, digest).concat());
+        let (got_digest, got) = close_intent_from_pending_close_abi(intent.channel_id, &abi)
+            .unwrap()
+            .expect("a close is pending");
+        assert_eq!(got_digest, digest);
+        assert_eq!(got, intent);
+    }
+
+    #[test]
+    fn no_pending_close_is_none() {
+        let abi = format!("0x{}", "0".repeat(PENDING_CLOSE_ABI_WORDS * 64));
+        assert_eq!(
+            close_intent_from_pending_close_abi(ChannelId::new(7).unwrap(), &abi).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn an_inconsistent_answer_is_refused() {
+        let intent = sample(7);
+        let digest = intent.signing_digest();
+        let words = encode(&intent, digest);
+        // Another channel's Manager: same fields, the digest does not belong to this channel.
+        let abi = format!("0x{}", words.concat());
+        let err =
+            close_intent_from_pending_close_abi(ChannelId::new(8).unwrap(), &abi).unwrap_err();
+        assert!(err.contains("not the Manager of this channel"), "{err}");
+        // One field changed under the same digest.
+        let mut bent = words.clone();
+        bent[4] = word_u64(intent.close_freeze_nonce + 1);
+        let err =
+            close_intent_from_pending_close_abi(intent.channel_id, &format!("0x{}", bent.concat()))
+                .unwrap_err();
+        assert!(err.contains("hash to"), "{err}");
+        // A different struct layout.
+        let mut longer = words.clone();
+        longer.push(word_u64(0));
+        let err = close_intent_from_pending_close_abi(
+            intent.channel_id,
+            &format!("0x{}", longer.concat()),
+        )
+        .unwrap_err();
+        assert!(err.contains("layout"), "{err}");
+        // A u64 field that does not fit.
+        let mut wide = words;
+        wide[2] = "f".repeat(64);
+        let err =
+            close_intent_from_pending_close_abi(intent.channel_id, &format!("0x{}", wide.concat()))
+                .unwrap_err();
+        assert!(err.contains("does not fit u64"), "{err}");
+    }
+}
+
 /// The Manager's close/cancel timing state (Immunefi #105667, #104920, #104992), every field read
 /// at ONE block: the latest, because these rules compare with the timestamp of the block the
 /// transaction is mined in and the next block is never earlier than the latest. Returns the view
@@ -7055,8 +8898,9 @@ struct CancelCloseDescriptor {
 ///   channel_member cancel-close <manager_addr> [rpc_url]
 /// env: CANCEL_SV (settlement verifier address, forwarded to the forge step).
 ///
-/// PRECONDITION: a prior `close` persisted `close_intent_full.json` AND the channel head has since
-/// advanced to a strictly higher `state_version` (the revived state the members co-signed). The
+/// PRECONDITION: a close is pending on the Manager (submitted by ANY party; the intent is read back
+/// from `getPendingClose()`, hunt-2 T1-2) AND this host's channel head is a co-signed state with a
+/// strictly higher `state_version` (the revived state the members co-signed). The
 /// circuit + manager enforce both: revived_version > close.final_state_version, the era fence
 /// (revived.close_freeze_nonce + 1 == close.close_freeze_nonce), and `close_intent_digest` ==
 /// `pendingClose.closeIntentDigest`. Any mismatch fails closed (no fund movement in cancelClose).
@@ -7081,7 +8925,12 @@ fn cmd_cancel_close(args: &[String]) {
         .get(2)
         .cloned()
         .unwrap_or_else(|| "http://localhost:8545".to_string());
-    require_active_settlement_binding(&rpc, &manager, None, None);
+    // hunt-2 T1-2 (delegate side): a participant that holds a co-signed head but no co-signer
+    // state runs this command on that head alone (`CANCEL_SIGNED_HEAD`).
+    let detached_head = detached_cancel_head(&rpc, &manager);
+    if detached_head.is_none() {
+        require_active_settlement_binding(&rpc, &manager, None, None);
+    }
     let l1_signer = LazyL1Signer::new(&rpc);
     // F4: resolve + validate the contracts checkout BEFORE the heavy cancel proof (see
     // `require_contracts_dir`). A cancel that dies on a path lookup after proving is worse than a
@@ -7111,15 +8960,33 @@ fn cmd_cancel_close(args: &[String]) {
     // key either. Cancelling a hostile close used to require all N secret keys, which meant only
     // the coordinator could cancel — the very party a cancel defends against. Any holder of a
     // later co-signed head can now build this proof.
-    let st = load_state();
-    let revived_state = st.snapshot.state.clone();
-    let record = st.snapshot.record.clone();
+    let (record, revived_state) = match detached_head {
+        Some(head) => head,
+        None => {
+            let st = load_state();
+            (st.snapshot.record.clone(), st.snapshot.state.clone())
+        }
+    };
     let member_count = revived_state.balance_state.member_count as usize;
 
     // The PENDING close being cancelled — the EXACT `CloseIntent` `close` froze on-chain, read back
     // losslessly (NOT a hex-string descriptor round-trip), so the proof's `close_intent_digest`
     // matches `pendingClose.closeIntentDigest` or the manager rejects (CloseIntentDigestMismatch).
-    let close_intent: CloseIntent = read_json(CLOSE_INTENT_FULL_FILE);
+    //
+    // SECURITY (hunt-2 T1-2): the source is L1, not `close_intent_full.json`. That file exists
+    // only on the host that submitted the close, and the close a cancel defends against is one
+    // somebody ELSE submitted.
+    let (l1_digest, close_intent) =
+        read_pending_close_intent(&rpc, &manager, revived_state.channel_id).unwrap_or_else(|| {
+            die("cancel-close: the pending close was removed while this command was starting; nothing sent")
+        });
+    if l1_digest != pending_digest {
+        die(format!(
+            "cancel-close: the pending close changed while this command was starting (was {}, now {}); nothing sent",
+            pending_digest.to_hex(),
+            l1_digest.to_hex()
+        ));
+    }
     if revived_state.balance_state.state_version <= close_intent.final_state_version {
         die(format!(
             "cancel-close: head state_version {} must be STRICTLY > the pending close final_state_version {} \
@@ -7175,8 +9042,8 @@ fn cmd_cancel_close(args: &[String]) {
             .unwrap_or_else(|e| die(format!("decode cancel-close PIs: {e:?}")));
         if pis.close_intent_digest != pending_digest {
             die(format!(
-                "cancel-close: the close pending on L1 ({}) is not the close persisted in \
-                 {CLOSE_INTENT_FULL_FILE} ({}); the Manager would revert CloseIntentDigestMismatch",
+                "cancel-close: the close pending on L1 ({}) is not the close this proof binds \
+                 ({}); the Manager would revert CloseIntentDigestMismatch",
                 pending_digest.to_hex(),
                 pis.close_intent_digest.to_hex()
             ));
@@ -10360,6 +12227,14 @@ fn cmd_withdraw(args: &[String]) {
                 deposit_salt: None,
             }),
             burn_aux_data: None,
+            // hunt-2 T1-7: the lifecycle's signing block is sealed for the Rollup this command
+            // posts to: the chain id the RPC reports and the Rollup the active settlement
+            // binding was verified against just above.
+            deployment: intmax3_zkp::common::channel::deployment_digest(
+                chain_id,
+                Address::from_hex(rollup.trim())
+                    .unwrap_or_else(|e| die(format!("parse rollup address {rollup}: {e:?}"))),
+            ),
         };
         let built = build_channel_withdrawal(&params, cli_members.as_deref())
             .unwrap_or_else(|error| die(format!("build withdrawal: {error}")));
@@ -11624,6 +13499,7 @@ fn main() {
         "cosign-refresh" => cmd_cosign_refresh(&args),
         "sign-close-funding" => cmd_sign_close_funding(&args),
         "cosign-inter-transfer" => cmd_cosign_inter_transfer(&args),
+        "cosign-inter-credit" => inter_credit::cmd_cosign_inter_credit(&args),
         "recover-inter-transfers" => {
             recover_pending_inter_transfers();
             println!("inter-transfer recovery complete");
@@ -11682,7 +13558,7 @@ fn main() {
         "migrate-state" => cmd_migrate_state(&args),
         _ => {
             eprintln!(
-                "usage: channel_member <setup-backing|init|gen-contribution|gen-send|send|install-exit-kit|cosign|cosign-batch|cosign-burn-send|sign-close-funding|recover-inter-transfers|publish-snapshot|register-token|refresh|deploy-settlement|verify-settlement-binding|inspect-l1-deposit|cosign-l1-deposit-import|pw-finalize|close|settle|withdraw|claim|cancel-close|post-close-claim|late-incoming-binding|precompute-falcon-aggregate|migrate-state|...> ...\n  late-incoming-binding <descriptor.json> <close_intent_digest> <finalized_balance_state_h1> <out.json> [signed_head_digest]: prove the recipient binding of a post-close incoming payment under the closed head, or, when the payee has no slot there, under the archived N-of-N signed head it joined on together with that head's proof\n  install-exit-kit <public_backing_envelope.json>: cryptographically verify and fsync a content-addressed signer-independent kit receipt for the exact current head\n  export-close-deployment-manifest <out.json> <rpc_url>: write the public_close_publisher deployment manifest (schema 4) from the ACTIVE settlement binding, re-reading every runtime code hash and all five pinned compact-v2 adapter/core pairs at the activation checkpoint; prints the manifest SHA-256 pin\n  sign-close-funding <proposal.json> <out_state.json>: verify ACTIVE chain/rollup/manager/verifier binding, then permanently reserve and N-of-N sign the exact terminal child without advancing the head\n  verify-settlement-binding <manager> <rpc> <rollup> <verifier>: keyless read-back of the durable ACTIVE binding after participant and finalized-L1 revalidation\n  precompute-falcon-aggregate: prove + persist the current finalized state's reusable Falcon aggregate artifact\n  cosign-partial <payload.json> <out.json>: CLUSTER: run the co-sign gate and sign with THIS host slot(s) only (INTMAX_CLUSTER_SIGN_SLOTS); head not advanced\n  cosign-merge <payload.json> <signatures.json> <out_state.json>: CLUSTER: verify pooled signatures and adopt the N-of-N head, or print complete:false + missing slots (JSON) with exit 3\n  recover-inter-transfers: idempotently roll forward any fsynced two-channel PREPARED journal before accepting another mutation\n  publish-snapshot [out.json]: atomically re-publish the authoritative private snapshot without signing or advancing state\n  migrate-state [--i-understand-this-resets-replay-ledgers] [--i-understand-this-resets-anti-equivocation-ledger]: one-time, EXPLICIT repair of a cli_state.json written before a required security ledger existed\n  multi-token (§N): send/gen-send take [token_slot]; claim takes [token_slot]; inspect-l1-deposit emits the canonical producer request; cosign-l1-deposit-import <slot|auto> <tx_hash> <rpc_url> reads amount/depositor/token_index FROM THE CHAIN; register-token <base_token_index> appends a cosigned registry entry; refresh <slot> [token_slot] re-encrypts a CLI member's own position so it can send again after a homomorphic credit"
+                "usage: channel_member <setup-backing|init|gen-contribution|gen-send|send|install-exit-kit|cosign|cosign-batch|cosign-burn-send|sign-close-funding|recover-inter-transfers|publish-snapshot|register-token|refresh|deploy-settlement|verify-settlement-binding|inspect-l1-deposit|cosign-l1-deposit-import|pw-finalize|close|settle|withdraw|claim|cancel-close|post-close-claim|late-incoming-binding|precompute-falcon-aggregate|migrate-state|...> ...\n  late-incoming-binding <descriptor.json> <close_intent_digest> <finalized_balance_state_h1> <out.json> [signed_head_digest]: prove the recipient binding of a post-close incoming payment under the closed head, or, when the payee has no slot there, under the archived N-of-N signed head it joined on together with that head's proof\n  install-exit-kit <public_backing_envelope.json>: cryptographically verify and fsync a content-addressed signer-independent kit receipt for the exact current head\n  export-close-deployment-manifest <out.json> <rpc_url>: write the public_close_publisher deployment manifest (schema 4) from the ACTIVE settlement binding, re-reading every runtime code hash and all five pinned compact-v2 adapter/core pairs at the activation checkpoint; prints the manifest SHA-256 pin\n  sign-close-funding <proposal.json> <out_state.json>: verify ACTIVE chain/rollup/manager/verifier binding, then permanently reserve and N-of-N sign the exact terminal child without advancing the head\n  verify-settlement-binding <manager> <rpc> <rollup> <verifier>: keyless read-back of the durable ACTIVE binding after participant and finalized-L1 revalidation\n  precompute-falcon-aggregate: prove + persist the current finalized state's reusable Falcon aggregate artifact\n  cosign-partial <payload.json> <out.json>: CLUSTER: run the co-sign gate and sign with THIS host slot(s) only (INTMAX_CLUSTER_SIGN_SLOTS); head not advanced\n  cosign-merge <payload.json> <signatures.json> <out_state.json>: CLUSTER: verify pooled signatures and adopt the N-of-N head, or print complete:false + missing slots (JSON) with exit 3\n  cosign-inter-transfer <debit_payload.json> <descriptor.json> <out.json>: SOURCE side of an inter-channel transfer: sign and commit the debit, validate the destination credit in memory, write the pending-credit package for the destination (no destination signature)\n  cosign-inter-credit <pending_credit.json> [--source-block=<n>]: DESTINATION side: re-verify the package from scratch, require the source block POSTED on L1 (postedHeadDigest), then sign and commit both import states; exit 3 = not posted yet (nothing written), idempotent\n  recover-inter-transfers: idempotently roll forward any fsynced PREPARED inter-transfer journal (single-leg, or a two-channel one left by an older build) before accepting another mutation\n  publish-snapshot [out.json]: atomically re-publish the authoritative private snapshot without signing or advancing state\n  migrate-state [--i-understand-this-resets-replay-ledgers] [--i-understand-this-resets-anti-equivocation-ledger]: one-time, EXPLICIT repair of a cli_state.json written before a required security ledger existed\n  multi-token (§N): send/gen-send take [token_slot]; claim takes [token_slot]; inspect-l1-deposit emits the canonical producer request; cosign-l1-deposit-import <slot|auto> <tx_hash> <rpc_url> reads amount/depositor/token_index FROM THE CHAIN; register-token <base_token_index> appends a cosigned registry entry; refresh <slot> [token_slot] re-encrypts a CLI member's own position so it can send again after a homomorphic credit"
             );
             exit(2);
         }
@@ -11801,6 +13677,18 @@ fn cmd_init(args: &[String]) {
         create_channel(new_delegate, new_recipient)
     };
 
+    // hunt-2 T1-7 (d): before anything is signed, check this host has not put the same co-signer
+    // keys into a channel of another deployment. Fatal at creation; a warning for a join into a
+    // channel that already exists (see `guard_cosigner_keys_against_reuse`).
+    {
+        let cosigner_pk_gs: Vec<String> = members
+            .iter()
+            .filter(|member| (member.slot as usize) < record.member_count as usize)
+            .map(|member| member.pk_g.to_hex())
+            .collect();
+        guard_cosigner_keys_against_reuse(&cosigner_pk_gs, previous.is_none());
+    }
+
     let settled_tx_accumulator = previous
         .as_ref()
         .map(|prev| prev.snapshot.settled_tx_accumulator.clone())
@@ -11842,6 +13730,7 @@ fn cmd_init(args: &[String]) {
         signer_exit_kit_receipt: None,
         prepared_exit_kit_receipt: None,
         prepared_exit_kit_receipt_verified: false,
+        admitted_credit_sources: HashSet::new(),
         signer_exit_kit_receipt_verified: false,
     };
 
@@ -12052,7 +13941,10 @@ fn create_channel(
             }
         })
         .collect();
+    // hunt-2 T1-7: the genesis names the deployment this directory is bound to; every successor
+    // copies it and `ledgered_state_signature_with` signs for no other.
     let state = assemble_genesis_state_backed(
+        channel_deployment().unwrap_or_else(|e| die(e)),
         &record,
         &encs,
         &regev_pk_digests,
@@ -13220,14 +15112,26 @@ fn cmd_sign_close_funding(args: &[String]) {
     );
 }
 
-// ===================== INTER-CHANNEL TRANSFER (single atomic command) =====================
+// ===================== INTER-CHANNEL TRANSFER (source debit, then destination credit) ==========
 //
-// CRITICAL-1 FIX. A cross-channel transfer is ONE atomic, synchronous command run by the relay,
-// which OWNS BOTH channels (sibling cwds wallet-live-work/ch7, ch8). It is the single source of
-// truth for both, so it never has to trust a request-body signed state.
+// TWO PHASES since 2026-12-18 (hunt-2 T1-5, owner decision "import after the post"):
 //
-//   `cosign-inter-transfer <debit_payload.json> <descriptor.json> <out.json>`
-//   (cwd = SOURCE channel A, INTMAX_CHANNEL = A; destination B resolved as ../ch<dest_id>/)
+//   phase 1  `cosign-inter-transfer <debit_payload.json> <descriptor.json> <out.json>`
+//            (cwd = SOURCE channel A, INTMAX_CHANNEL = A; destination B resolved as
+//            ../ch<dest_id>/ and only READ). Signs and commits A's debit at once, validates B's
+//            credit in memory, and writes the untrusted pending-credit package
+//            ../ch<dest_id>/pending_inter_credits/<tx_hash>.json.
+//   phase 2  `cosign-inter-credit <pending_credit.json>` (cwd = DESTINATION channel B), run
+//            once the source block is posted on L1: see `channel_member/inter_credit.rs`.
+//
+// The text below describes the source leg and the history of the single-command form. What it
+// says about "the credit leg" now holds for phase 2 through different means: B no longer sees
+// an in-process `a_head`, it sees a package and verifies it against L1 (CRITICAL-1 argument in
+// `inter_credit.rs`). The two-channel journal further down is kept only to roll forward a
+// transfer that an older build left PREPARED.
+//
+// CRITICAL-1 FIX (2026, single-command form). A cross-channel transfer was ONE atomic,
+// synchronous command run by one host that held BOTH channels (sibling cwds ch7, ch8).
 //
 // The credit leg is bound to A's COMMITTED on-disk head and a freshly-co-signed debit produced IN
 // THIS PROCESS — never an `aSignedState` blob from the request body. This closes the value-creation
@@ -13237,11 +15141,12 @@ fn cmd_sign_close_funding(args: &[String]) {
 // ever sees is the one this command just built by extending A's REAL committed head and debiting
 // A's fund.
 //
-// ATOMICITY: nothing is persisted unless BOTH legs validate. The debit leg co-signs A's proposed
-// head IN MEMORY; the credit leg validates + builds B's credited head IN MEMORY; only after both
-// succeed do we persist A's head, B's head (under the resolved ../ch<B>/ paths), and append the
-// tx_hash to A's SPENT ledger and B's APPLIED ledger. If either leg fails, the process `die()`s
-// having written nothing — A's head on disk is unchanged.
+// VALIDATION BEFORE COMMIT (phase 1): nothing is persisted unless BOTH legs validate. The debit
+// leg co-signs A's proposed head IN MEMORY; the credit leg validates + builds B's credited head
+// IN MEMORY (unsigned); only after both succeed do we persist A's head, append the tx identity
+// to A's SPENT ledger and write the pending-credit package. If either leg fails, the process
+// `die()`s having written nothing — A's head on disk is unchanged. B's head and B's APPLIED
+// ledger move only in phase 2.
 //
 // SECURITY — why this path uses `sign_state` (plain N-of-N), not `sign_state_if_backed`:
 // `sign_state_if_backed` reconciles `state.balance_state.settled_tx_chain` against the channel's
@@ -13272,6 +15177,18 @@ fn load_sibling_dest_state(dest_channel_id: u64) -> (CliState, CliStateProcessLo
     deposit_recovery::require_no_pending_at(&dir);
     burn_recovery::require_no_pending_at(&dir);
     for journal_path in pending_inter_transfer_paths() {
+        if inter_credit::is_inter_leg_commit_path(&journal_path) {
+            // A single-leg journal concerns only the channel it names.
+            if inter_credit::read_inter_leg_commit(&journal_path)
+                .is_some_and(|journal| journal.channel_id == dest_channel_id)
+            {
+                die(format!(
+                    "destination channel {dest_channel_id} has a pending inter-transfer leg; run recover-inter-transfers in {} and retry before signing",
+                    dir.display()
+                ));
+            }
+            continue;
+        }
         if let Some(journal) = read_inter_transfer_commit(&journal_path) {
             if journal.source_channel_id == dest_channel_id
                 || journal.destination_channel_id == dest_channel_id
@@ -13371,11 +15288,12 @@ fn guard_outgoing_base_nonce(backing: &ChannelBacking, descriptor_base_nonce: u3
         .unwrap_or_else(|e| die(format!("{ctx}: {}", e.0)));
 }
 
-/// `cosign-inter-transfer <debit_payload.json> <descriptor.json> <out.json>` — the single atomic
-/// cross-channel transfer command. Run with cwd = SOURCE channel A, INTMAX_CHANNEL = A.
+/// `cosign-inter-transfer <debit_payload.json> <descriptor.json> <out.json>` — phase 1 of a
+/// cross-channel transfer (the source debit). Run with cwd = SOURCE channel A, INTMAX_CHANNEL = A.
 ///
-/// Writes `{ "aHead": <A's co-signed new state>, "bSnapshot": <B's credited snapshot> }` to
-/// out.json.
+/// Writes `{ "aHead": <A's co-signed new state>, "pendingCredit": <package for B> }` to out.json
+/// and the same package to `../ch<B>/pending_inter_credits/<tx_hash>.json`. B is not changed;
+/// `cosign-inter-credit` (phase 2) imports the credit once the source block is posted.
 /// The SOURCE channel's settled-tx accumulator after its own debit (an inter-channel send or a
 /// burn). The debit pushes its `tx_hash` into the source channel's accumulator and the co-signed
 /// head carries the new root, so the stored tree must advance with it. It did not: only the
@@ -13465,18 +15383,28 @@ fn cmd_cosign_inter_transfer(args: &[String]) {
         ));
     }
 
-    // Acquire B and check its recovery barrier BEFORE releasing any A signature. Keep its
-    // process lock until both states and replay ledgers have committed atomically.
-    let (mut b_state, _b_process_lock) =
+    // Acquire B and check its recovery barrier BEFORE releasing any A signature. B is only read:
+    // its lock is held while its credit is validated in memory and released before A commits.
+    let (mut b_state, b_process_lock) =
         load_sibling_dest_state(descriptor.destination_channel_id.as_u64());
-    deposit_capacity::check_candidates(
-        &b_state,
-        descriptor.inter_channel_tx.token_index,
-        descriptor.amount,
-        &[descriptor.recipient_slot],
-        None,
-        true,
-    )
+    // B's keys are derived for B's own (chain, Rollup, channel): every read-only check of B that
+    // decrypts B's balances runs inside `with_sibling_key_derivation`. A's signing stays outside.
+    let b_dir_for_keys = PathBuf::from(format!(
+        "../ch{}",
+        descriptor.destination_channel_id.as_u64()
+    ));
+    let b_channel_id = u32::try_from(descriptor.destination_channel_id.as_u64())
+        .unwrap_or_else(|_| die("destination channel id does not fit u32"));
+    with_sibling_key_derivation(&b_dir_for_keys, b_channel_id, || {
+        deposit_capacity::check_candidates(
+            &b_state,
+            descriptor.inter_channel_tx.token_index,
+            descriptor.amount,
+            &[descriptor.recipient_slot],
+            None,
+            true,
+        )
+    })
     .unwrap_or_else(|error| {
         die(format!(
             "destination credit preflight before source signing: {error}"
@@ -13523,6 +15451,12 @@ fn cmd_cosign_inter_transfer(args: &[String]) {
     }
 
     let mut a_head = payload.proposed_next_state.clone();
+    // SECURITY (hunt-2 O-1): the settled-tx accumulator root is part of the signed head and no
+    // transition verifier checks it for a debit; this is the only check. It runs BEFORE the
+    // first signature (it used to run after the controlled keys had signed and the ledger had
+    // recorded them), so a head with a wrong root is never signed at all.
+    let a_settled_tx_accumulator =
+        source_accumulator_after_debit(&a_state, descriptor.tx_hash, &a_head);
     ledger_sign_all_controlled(
         &mut a_state,
         &mut a_head,
@@ -13533,8 +15467,6 @@ fn cmd_cosign_inter_transfer(args: &[String]) {
     // credit leg will ever see — built here, never from a request body.
     verify_all_signatures(&a_state.snapshot.record, &a_state.snapshot.members, &a_head)
         .unwrap_or_else(|e| die(format!("inter-debit a_head not N-of-N co-signed: {e}")));
-    let a_settled_tx_accumulator =
-        source_accumulator_after_debit(&a_state, descriptor.tx_hash, &a_head);
 
     // CONSERVATION (A side, full u64 precision, per token — TM-6): A's fund decreased by
     // EXACTLY descriptor.amount at the LOCAL slot A's registry resolves for the descriptor's
@@ -13565,184 +15497,114 @@ fn cmd_cosign_inter_transfer(args: &[String]) {
         }
     }
 
-    // ================= LEG B (in memory): validate + build B's credited head.
-    // ======================
-    // REPLAY LEDGER (B side, invariant 6 + TM-16 obligation 1): refuse a credit whose token-FREE
-    // replay identity was already credited into B. Keying on the identity (never the
-    // token-bearing tx_hash) is what refuses a SECOND, fully-consistent token-Y variant of an
-    // already-credited debit — the cross-token double-credit is structurally a replay here.
-    if b_state.applied_tx_identities.contains(&replay_identity) {
-        die(format!(
-            "REFUSING: inter-channel tx identity {} already credited into channel B (replay) — fail-closed (invariant 6)",
-            replay_identity.to_hex()
-        ));
-    }
-
-    // The TRUSTED A record is A's OWN committed record (this process). The credit gate's
-    // `a_signed_state` is the IN-MEMORY `a_head` we just co-signed — NOT a request-body blob. So a
-    // forged N-of-N state (built from the public member seeds) can never be credited: it would have
-    // to equal `a_head`, which can only be produced by extending A's real head and debiting A's
-    // fund.
+    // LEG B (in memory ONLY): validate the destination's credit.
+    // Owner decision 2026-12-18: the destination imports a credit only after the source block
+    // is posted on L1, so nothing of B is signed or changed here. B's credit is built and
+    // checked against B's CURRENT head so that a transfer B would refuse never debits A; the
+    // signing happens later in `cosign-inter-credit`, which re-derives everything from B's then
+    // current head and from the pending-credit package written below, and trusts neither.
     let trusted_a_record = a_state.snapshot.record.clone();
-    verify_inter_channel_credit_transition(
-        &b_state.snapshot.state,
-        &b_state.snapshot.record,
-        &descriptor,
-        &a_head,
-        &trusted_a_record,
-        LEVEL,
-    )
-    .unwrap_or_else(|e| die(format!("inter-channel credit gate REFUSED: {e}")));
+    with_sibling_key_derivation(&b_dir_for_keys, b_channel_id, || {
+        inter_credit::build_checked_inter_credit(
+            &mut b_state,
+            &descriptor,
+            &a_head,
+            &trusted_a_record,
+        )
+    })
+    .unwrap_or_else(|error| die(error));
 
-    // Pick a CLI member to APPLY the credit. If the recipient slot is a CLI member, use its keys so
-    // build_inter_channel_credit also runs the recipient-decryption == amount check; otherwise (a
-    // delegate recipient) any CLI member may build the homomorphic add.
-    let recipient_slot = descriptor.recipient_slot;
-    let builder = b_state
-        .controlled
-        .iter()
-        .find(|c| c.slot == recipient_slot)
-        .or_else(|| b_state.controlled.first())
-        .unwrap_or_else(|| die("channel B has no CLI member to apply the credit"));
-    let builder_keys = keys_for(builder.keygen_seed);
-
-    // TM-6 (B side): the credit lands at the LOCAL slot B's OWN registry resolves for the
-    // descriptor's BASE token_index (source and destination registries may map it differently).
-    let b_token_slot = resolve_local_token_slot(
-        &b_state.snapshot.state.balance_state,
-        descriptor.inter_channel_tx.token_index,
-    )
-    .unwrap_or_else(|e| die(format!("B-side token resolution: {e}")));
-    let b_fund_before = b_state.snapshot.state.channel_fund.amounts;
-    // NOT a randomness-reuse site today: `build_inter_channel_credit` opens with `let _ = rng;`
-    // (which MOVES the `&mut`, so the borrow checker forbids any later use) and encrypts nothing —
-    // the credit is a deterministic homomorphic add of the descriptor's `receiver_deltas`, which
-    // the SOURCE channel already encrypted. The old fixed seed was therefore dead, but it was a
-    // trap: the day that builder starts drawing randomness, a per-recipient-slot constant becomes
-    // exactly the reuse bug fixed in `cmd_send`. Seed from the OS CSPRNG so the call site is right
-    // regardless of what the callee does.
-    let mut rng = StdRng::from_seed(fresh_seed32());
-    let BuiltInterChannelCredit {
-        fund_import_state,
-        bundle_apply_state,
-        settled_tx_accumulator: b_settled_tx_accumulator,
-        ..
-    } = build_inter_channel_credit(
-        &builder_keys,
-        &b_state.snapshot,
-        &descriptor,
-        LEVEL,
-        &mut rng,
-    )
-    .unwrap_or_else(|e| die(format!("build_inter_channel_credit failed: {e}")));
-
-    // CONSERVATION (B side, full u64 precision, per token): B's fund increased by EXACTLY
-    // descriptor.amount at the resolved slot and at NO other position.
-    for t in 0..bundle_apply_state.channel_fund.amounts.len() {
-        let (before, after) = (b_fund_before[t], bundle_apply_state.channel_fund.amounts[t]);
-        let ok = if t == b_token_slot {
-            after == before + amt256
-        } else {
-            after == before
-        };
-        if !ok {
-            die(format!(
-                "conservation check FAILED: B channel_fund position {t} did not move by exactly \
-                 the expected delta (token slot {b_token_slot}, amount {})",
-                descriptor.amount
-            ));
+    // Source evidence the destination will require (hunt-2 T1-5), checked now by B's own
+    // context so an unregistered or unfunded source is refused before its debit commits. The
+    // debit leg above verified and anchored A's pre-sign kit in this process; B reads A's L1
+    // registration itself, from B's own rollup context. The posted-block rule is NOT checked
+    // here: the block does not exist yet, and waiting for it is phase 2's business.
+    let a_debit_kit = a_state
+        .prepared_exit_kit_receipt
+        .as_ref()
+        .filter(|_| a_state.prepared_exit_kit_receipt_verified)
+        .map(|prepared| prepared.receipt.clone())
+        .unwrap_or_else(|| {
+            die("inter-channel transfer REFUSED: the source debit has no verified pre-sign exit kit in this process")
+        });
+    {
+        let b_dir = std::path::PathBuf::from(format!(
+            "../ch{}",
+            descriptor.destination_channel_id.as_u64()
+        ));
+        let (b_chain_id, b_rollup, _) = signer_exit_kit_context_at(&b_state, &b_dir)
+            .unwrap_or_else(|error| die(format!("inter-channel transfer REFUSED: {error}")));
+        if (b_chain_id, b_rollup) != (a_debit_kit.chain_id, a_debit_kit.rollup) {
+            die("inter-channel transfer REFUSED: source and destination are not on one Rollup");
         }
+        if a_debit_kit.source_signed_head_digest != a_head.digest {
+            die(
+                "inter-channel transfer REFUSED: the source exit kit was verified for another head",
+            );
+        }
+        let l1_member_set_commitment =
+            CastExitKitL1View::open(&signer_rpc(), b_chain_id, b_rollup)
+                .and_then(|l1| l1.registered_member_set_commitment(trusted_a_record.channel_id))
+                .unwrap_or_else(|error| {
+                    die(format!(
+                        "inter-channel transfer REFUSED: cannot read the source channel's L1 registration: {error}"
+                    ))
+                });
+        verify_inter_channel_credit_source_evidence(
+            &a_head,
+            &trusted_a_record,
+            l1_member_set_commitment,
+            (
+                a_debit_kit.channel_id,
+                a_debit_kit.settled_tx_chain,
+                a_debit_kit.token_funds_digest,
+            ),
+            a_debit_kit.backing_processed_send_block_number,
+            a_debit_kit.backing_anchor_block_number,
+            &a_debit_kit.backing_root_anchor,
+        )
+        .unwrap_or_else(|error| die(format!("inter-channel transfer REFUSED: {}", error.0)));
     }
-
-    // N-of-N co-sign BOTH destination states. The intermediate fund-import head is not merely a
-    // local construction detail: the durable producer and live balance IVC replay the exact
-    // contiguous sequence after a crash. Persisting only the final bundle state would leave its
-    // `prev_digest` pointing at an unauthenticated, unrecoverable gap.
-    let mut b_fund_import = fund_import_state;
-    let b_before_credit = b_state.snapshot.state.clone();
-    admit_credit_safe_successor(&mut b_state, &b_before_credit, &b_fund_import)
+    // The destination verifies the source's kit itself in phase 2: hand it the exact envelope
+    // this process archived before the first source signature.
+    let a_debit_kit_envelope: serde_json::Value = {
+        let bytes = read_bounded_regular_file(
+            &exit_kit_receipt_archive_path(&a_debit_kit),
+            MAX_PUBLIC_BACKING_ENVELOPE_BYTES as u64,
+            "archived source pre-sign exit-kit envelope",
+        )
         .unwrap_or_else(|error| die(error));
-    admit_credit_safe_successor(&mut b_state, &b_fund_import, &bundle_apply_state)
-        .unwrap_or_else(|error| die(error));
-    ledger_sign_all_controlled(
-        &mut b_state,
-        &mut b_fund_import,
-        StateSigningPurpose::InterChannelFundImport,
-        None,
-    );
-    verify_all_signatures(
-        &b_state.snapshot.record,
-        &b_state.snapshot.members,
-        &b_fund_import,
-    )
-    .unwrap_or_else(|e| {
-        die(format!(
-            "inter-credit B fund-import not N-of-N co-signed: {e}"
-        ))
-    });
+        if sha256_bytes(&bytes) != a_debit_kit.archive_sha256 {
+            die("archived source pre-sign exit kit does not match its SHA-256 receipt");
+        }
+        serde_json::from_slice(&bytes)
+            .unwrap_or_else(|error| die(format!("parse archived source exit kit: {error}")))
+    };
+    // B was read and checked only; release it before the source commits.
+    drop(b_state);
+    drop(b_process_lock);
 
-    // The bundle state was built against the same digest (signatures do not enter the state
-    // digest). Collect the remaining real member signatures independently.
-    let mut b_head = bundle_apply_state;
-    ledger_sign_all_controlled(
-        &mut b_state,
-        &mut b_head,
-        StateSigningPurpose::InterChannelBundleApply,
-        None,
-    );
-    verify_all_signatures(&b_state.snapshot.record, &b_state.snapshot.members, &b_head)
-        .unwrap_or_else(|e| die(format!("inter-credit B state not N-of-N co-signed: {e}")));
-
-    // ================= COMMIT (both legs validated): durable two-phase roll-forward.
-    // The PREPARED journal contains both complete post-states and is fsynced before either channel
-    // moves. A crash after one replacement is recovered by `recover-inter-transfers`; no later API
-    // mutation can run first because its producer-head preflight invokes that command.
+    // ================= COMMIT (source leg only): durable roll-forward.
+    // The PREPARED journal holds A's complete post-state and the pending-credit package and is
+    // fsynced before A moves. A crash after the replacement is recovered by
+    // `recover-inter-transfers`; no later mutation of A can run first because every command's
+    // prelude invokes it. B is not touched: its credit is `cosign-inter-credit`'s to sign.
     adopt_head_with_exit_kit_receipts(&mut a_state, a_head.clone());
     a_state.snapshot.settled_tx_accumulator = a_settled_tx_accumulator;
     a_state.spent_tx_identities.insert(replay_identity);
-    adopt_head_with_exit_kit_receipts(&mut b_state, b_head.clone());
-    b_state.snapshot.settled_tx_accumulator = b_settled_tx_accumulator;
-    b_state.applied_tx_identities.insert(replay_identity);
-    let result = InterTransferOut {
-        a_head: a_head.clone(),
-        b_fund_import_state: b_fund_import.clone(),
-        b_bundle_apply_state: b_head.clone(),
-        b_snapshot: b_state.snapshot.clone(),
-    };
-    let mut commit = InterTransferCommitJournal {
-        source_recovery: Some(InterTransferSourceRecovery {
-            source_channel_id: descriptor.source_channel_id.as_u64(),
-            producer_request_id,
-            debit_payload: payload.clone(),
-            descriptor: descriptor.clone(),
-        }),
-        magic: INTER_TRANSFER_COMMIT_MAGIC.to_string(),
-        version: INTER_TRANSFER_COMMIT_VERSION,
-        phase: InterTransferCommitPhase::Prepared,
-        tx_hash: descriptor.tx_hash,
-        replay_identity,
-        source_channel_id: descriptor.source_channel_id.as_u64(),
-        destination_channel_id: descriptor.destination_channel_id.as_u64(),
-        source_before_digest: a_head.prev_digest,
-        destination_before_digest: b_fund_import.prev_digest,
-        source_after: a_state.clone(),
-        destination_after: b_state.clone(),
-        result,
-    };
-    validate_inter_transfer_commit(&commit);
-    let commit_path = inter_transfer_commit_path(descriptor.tx_hash);
-    if commit_path.exists() {
-        die(format!(
-            "inter-transfer commit journal {} already exists; run recover-inter-transfers",
-            commit_path.display()
-        ));
-    }
-    write_inter_transfer_commit(&commit_path, &commit);
-    roll_forward_inter_transfer_commit(&commit_path, &mut commit);
+    let pending_credit = inter_credit::PendingInterCredit::new(
+        producer_request_id,
+        descriptor.clone(),
+        payload.clone(),
+        a_head.clone(),
+        trusted_a_record,
+        a_debit_kit_envelope,
+    );
+    let result = inter_credit::commit_source_debit(&a_state, replay_identity, pending_credit);
     // Recovery always publishes the canonical API artifact name. Preserve a caller's additional
-    // explicit output path as a convenience only after the two-channel commit is durable.
+    // explicit output path as a convenience only after the source commit is durable.
     if out_path != "inter_transfer.json" {
-        write_json(out_path, &commit.result);
+        write_json(out_path, &result);
     }
 
     let a_signed: Vec<u8> = a_head
@@ -13750,19 +15612,18 @@ fn cmd_cosign_inter_transfer(args: &[String]) {
         .iter()
         .map(|s| s.member_slot)
         .collect();
-    let b_signed: Vec<u8> = b_head
-        .member_signatures
-        .iter()
-        .map(|s| s.member_slot)
-        .collect();
     println!(
-        "inter-channel TRANSFER applied atomically: channel {} → channel {} slot {}, amount {}. \
-         A debited (sigs {a_signed:?}, tx recorded in A spent ledger); B credited (sigs {b_signed:?}, \
-         tx recorded in B applied ledger). tx_hash {} → {out_path}.",
+        "inter-channel DEBIT committed: channel {} → channel {} slot {}, amount {}. A debited \
+         (sigs {a_signed:?}, tx recorded in A spent ledger). The credit is PENDING: channel {} \
+         imports it with cosign-inter-credit once the source block is posted on L1 (package \
+         ../ch{}/{}/). tx_hash {} → {out_path}.",
         descriptor.source_channel_id.as_u64(),
         descriptor.destination_channel_id.as_u64(),
-        recipient_slot,
+        descriptor.recipient_slot,
         descriptor.amount,
+        descriptor.destination_channel_id.as_u64(),
+        descriptor.destination_channel_id.as_u64(),
+        inter_credit::PENDING_INTER_CREDIT_DIR,
         descriptor.tx_hash.to_hex()
     );
 }
@@ -13850,6 +15711,9 @@ fn cmd_cosign_burn_send(args: &[String]) {
     }
 
     let mut a_head = payload.proposed_next_state.clone();
+    // SECURITY (hunt-2 O-1): checked BEFORE the first signature; see `cmd_cosign_inter_transfer`.
+    let a_settled_tx_accumulator =
+        source_accumulator_after_debit(&a_state, descriptor.tx_hash, &a_head);
     ledger_sign_all_controlled(
         &mut a_state,
         &mut a_head,
@@ -13887,8 +15751,6 @@ fn cmd_cosign_burn_send(args: &[String]) {
     }
 
     let pre_burn_settled_tx_chain = a_state.snapshot.state.balance_state.settled_tx_chain;
-    let a_settled_tx_accumulator =
-        source_accumulator_after_debit(&a_state, descriptor.tx_hash, &a_head);
     adopt_head_with_exit_kit_receipts(&mut a_state, a_head.clone());
     a_state.snapshot.settled_tx_accumulator = a_settled_tx_accumulator;
     a_state.spent_tx_identities.insert(burn_replay_identity);
@@ -18161,6 +20023,8 @@ fn deploy_settlement_devnet(rpc: &str, chain_id: u64) {
     if rollup.is_empty() {
         die("no rollup address in channel_backing.json — run setup-backing first");
     }
+    // hunt-2 T1-7: never deploy settlement for deployment-bound keys on another deployment.
+    require_key_derivation_for_deployment(chain_id, rollup, channel_id_env(), "deploy-settlement");
 
     let reg = build_live_settlement_reg_record(&state);
     prepare_settlement_binding(&mut state, &reg, rollup);
@@ -18717,6 +20581,13 @@ fn deploy_settlement_real(rpc: &str, chain_id: u64) {
         die(format!("{BACKING_FILE} has a zero rollup address"));
     }
     let backing_rollup_hex = backing_rollup.to_hex();
+    // hunt-2 T1-7: never deploy settlement for deployment-bound keys on another deployment.
+    require_key_derivation_for_deployment(
+        chain_id,
+        &backing_rollup_hex,
+        channel_id_env(),
+        "deploy-settlement",
+    );
     let broadcaster = l1_signer.address();
 
     // ── Stage every runtime input the script takes that is not checked in. ──
@@ -22254,6 +24125,7 @@ mod signing_ledger_tests {
             .map(|slot| test_recipient_for(7, slot))
             .collect();
         let genesis = assemble_genesis_state_backed(
+            intmax3_zkp::common::channel::devnet_deployment(),
             &record,
             &ciphertexts,
             &regev_pk_digests,
@@ -22276,9 +24148,9 @@ mod signing_ledger_tests {
             token_funds_digest,
             backing_root: Bytes32::from_bytes_be(&[0x44u8; 32]).unwrap(),
             backing_anchor_block_number: 1,
-            // The fixture models an installed kit whose backing root L1 already finalized; the
-            // L1 read itself is exercised by `backing_finality_gate_tests`.
-            backing_root_finalized: true,
+            backing_processed_send_block_number: 1,
+            // The fixture models an installed kit whose backing root L1 already finalized.
+            backing_root_anchor: ExitKitAnchor::L1Finalized,
         };
 
         CliState {
@@ -22305,6 +24177,7 @@ mod signing_ledger_tests {
             signer_exit_kit_receipt_verified: true,
             prepared_exit_kit_receipt: None,
             prepared_exit_kit_receipt_verified: false,
+            admitted_credit_sources: HashSet::new(),
         }
     }
 
@@ -22597,7 +24470,8 @@ mod signing_ledger_tests {
                 token_funds_digest,
                 backing_root: Bytes32::from_bytes_be(&[0x55u8; 32]).unwrap(),
                 backing_anchor_block_number: 2,
-                backing_root_finalized: true,
+                backing_processed_send_block_number: 2,
+                backing_root_anchor: ExitKitAnchor::L1Finalized,
             },
         }
     }
@@ -22611,7 +24485,7 @@ mod signing_ledger_tests {
         cli.signer_exit_kit_receipt
             .as_mut()
             .unwrap()
-            .backing_root_finalized = false;
+            .backing_root_anchor = ExitKitAnchor::Unanchored;
         let record = cli.snapshot.record.clone();
         let controlled = cli.controlled[0].clone();
         let successor = child_of(&cli.snapshot.state, 1);
@@ -22682,6 +24556,145 @@ mod signing_ledger_tests {
         assert!(cli.signer_exit_kit_receipt_verified);
         assert!(cli.prepared_exit_kit_receipt.is_none());
         validate_signing_security_state(&cli).expect("promoted receipt matches the new head");
+    }
+
+    /// hunt-2 T1-4: a prepared kit whose backing root this signer did not tie to the real chain
+    /// releases no signature, whatever its proofs say.
+    #[test]
+    fn prepared_exit_kit_without_an_anchor_releases_no_signature() {
+        let mut cli = fixture();
+        let record = cli.snapshot.record.clone();
+        let controlled = cli.controlled[0].clone();
+        let successor = token_register_child(&cli.snapshot.state);
+        let mut prepared = prepared_receipt_for(&cli, &successor);
+        prepared.receipt.backing_root_anchor = ExitKitAnchor::Unanchored;
+        cli.prepared_exit_kit_receipt = Some(prepared);
+        cli.prepared_exit_kit_receipt_verified = true;
+
+        let refusal = ledgered_state_signature_with(
+            &mut cli,
+            &record,
+            &controlled,
+            &successor,
+            StateSigningPurpose::TokenRegister,
+            None,
+            None,
+            |_| panic!("an unanchored kit must be refused before signing"),
+        )
+        .unwrap_err();
+        assert!(refusal.contains("EXIT KIT NOT ANCHORED"), "{refusal}");
+        assert!(cli.state_signing_ledger.is_empty());
+
+        // The same receipt, anchored through the signer's own journal, releases the signature.
+        cli.prepared_exit_kit_receipt
+            .as_mut()
+            .unwrap()
+            .receipt
+            .backing_root_anchor = ExitKitAnchor::ReplayedJournal {
+            journal_tail_hash: Bytes32::from_bytes_be(&[0x77u8; 32]).unwrap(),
+            generation: 3,
+            staged: false,
+            l1_finalized_generation: 1,
+            l1_posted_block_number: 2,
+        };
+        ledgered_state_signature_with(
+            &mut cli,
+            &record,
+            &controlled,
+            &successor,
+            StateSigningPurpose::TokenRegister,
+            None,
+            None,
+            |keys| sign_state(keys, controlled.slot as u8, &successor).map_err(|e| e.to_string()),
+        )
+        .expect("an anchored prepared kit releases the exact successor");
+    }
+
+    /// hunt-2 T1-6 (signer side): a debit is signed only over a kit whose Balance processed the
+    /// debit at the kit's own anchor block.
+    #[test]
+    fn debit_exit_kit_must_have_processed_the_debit_at_its_anchor_block() {
+        let cli = fixture();
+        let mut debit = child_of(&cli.snapshot.state, 1);
+        debit.h2_tag = Bytes32::from_bytes_be(&[0x21u8; 32]).unwrap();
+        let debit = debit.with_computed_digest();
+        let mut receipt = prepared_receipt_for(&cli, &debit).receipt;
+        require_anchored_exit_kit_receipt(&receipt, &debit)
+            .expect("anchored, processed == anchor block");
+
+        // The predecessor's kit re-labelled for the debit: its Balance stopped below the block.
+        receipt.backing_processed_send_block_number = receipt.backing_anchor_block_number - 1;
+        let refusal = require_anchored_exit_kit_receipt(&receipt, &debit).unwrap_err();
+        assert!(refusal.contains("DEBIT FUNDING"), "{refusal}");
+        // A legacy receipt (no processed-send block recorded) never backs a debit.
+        receipt.backing_processed_send_block_number = 0;
+        assert!(require_anchored_exit_kit_receipt(&receipt, &debit).is_err());
+        // An H2=0 successor has no own send to process; only the anchor matters for it.
+        let header_only = token_register_child(&cli.snapshot.state);
+        require_anchored_exit_kit_receipt(&receipt, &header_only).expect("H2=0 successor");
+        receipt.backing_root_anchor = ExitKitAnchor::Unanchored;
+        assert!(require_anchored_exit_kit_receipt(&receipt, &header_only).is_err());
+    }
+
+    /// The provenance field replaces `backingRootFinalized` and reads every receipt ever written.
+    #[test]
+    fn exit_kit_receipt_reads_the_retired_finality_flag_as_unanchored() {
+        let cli = fixture();
+        let current = cli.signer_exit_kit_receipt.clone().unwrap();
+        assert_eq!(current.backing_root_anchor, ExitKitAnchor::L1Finalized);
+        let json = serde_json::to_value(&current).unwrap();
+        assert_eq!(json["backingRootAnchor"]["kind"], "l1Finalized");
+        assert!(json.get("backingRootFinalized").is_none());
+        assert_eq!(
+            serde_json::from_value::<SignerExitKitReceipt>(json.clone()).unwrap(),
+            current
+        );
+
+        // A receipt of the 2026-11-09 .. 2026-12-17 builds: the boolean, true or false.
+        for legacy_flag in [true, false] {
+            let mut legacy = json.clone();
+            let object = legacy.as_object_mut().unwrap();
+            object.remove("backingRootAnchor");
+            object.remove("backingProcessedSendBlockNumber");
+            object.insert("backingRootFinalized".into(), legacy_flag.into());
+            let parsed: SignerExitKitReceipt = serde_json::from_value(legacy).unwrap();
+            assert_eq!(parsed.backing_root_anchor, ExitKitAnchor::Unanchored);
+            assert_eq!(parsed.backing_processed_send_block_number, 0);
+            // Re-verification of such a receipt tolerates exactly the fields it never had.
+            assert!(receipt_matches_reverified(&parsed, &current));
+        }
+        // A receipt older than both fields.
+        let mut oldest = json.clone();
+        oldest.as_object_mut().unwrap().remove("backingRootAnchor");
+        let parsed: SignerExitKitReceipt = serde_json::from_value(oldest).unwrap();
+        assert_eq!(parsed.backing_root_anchor, ExitKitAnchor::Unanchored);
+        // Unknown keys are still refused.
+        let mut unknown = json;
+        unknown
+            .as_object_mut()
+            .unwrap()
+            .insert("backingRootTrusted".into(), true.into());
+        assert!(serde_json::from_value::<SignerExitKitReceipt>(unknown).is_err());
+    }
+
+    /// The checkpoint storage slot the signer reads is the Solidity mapping slot
+    /// `keccak256(pin ‖ uint256(slot))` with `pin = keccak256(depositChain ‖ regChain)`.
+    #[test]
+    fn pending_chains_checkpoint_slot_matches_the_solidity_mapping_layout() {
+        let zero = Bytes32::default();
+        // `cast index bytes32 $(cast keccak 0x00..00 (64 bytes)) 14`
+        assert_eq!(
+            hex::encode(pending_chains_checkpoint_slot(zero, zero, 14)),
+            "9df1d7630509dcafc63d0ec0a2792f64d9d301b81695c8dac15dc80ecc132770"
+        );
+        let base = pending_chains_checkpoint_slot(zero, zero, 14);
+        let mut carry = [0xffu8; 32];
+        carry[0] = 0x00;
+        let mut expected = [0u8; 32];
+        expected[0] = 0x01;
+        expected[31] = 0x01;
+        assert_eq!(storage_slot_add(carry, 2), expected);
+        assert_eq!(storage_slot_add(base, 0), base);
     }
 
     /// RED (2026-10-15 review, stranded L1 deposit): the signing primitive must refuse to put
@@ -22777,7 +24790,28 @@ mod signing_ledger_tests {
                 .unwrap();
         let credit = credit.with_computed_digest();
 
+        // Without verified source evidence the credit is refused before any signature (T1-5).
+        let mut unadmitted = template.clone();
+        let refusal = ledgered_state_signature_with(
+            &mut unadmitted,
+            &record,
+            &controlled,
+            &credit,
+            StateSigningPurpose::InterChannelFundImport,
+            None,
+            None,
+            |_| panic!("a credit without source evidence must be refused before signing"),
+        )
+        .unwrap_err();
+        assert!(
+            refusal.contains("CREDIT SOURCE EVIDENCE REQUIRED"),
+            "{refusal}"
+        );
+        assert!(unadmitted.state_signing_ledger.is_empty());
+
         let mut cli = template.clone();
+        // The source evidence itself is exercised in `credit_source_evidence_tests`.
+        cli.admitted_credit_sources.insert(credit.digest);
         ledgered_state_signature_with(
             &mut cli,
             &record,
@@ -22928,6 +24962,90 @@ mod signing_ledger_tests {
             "unexpected refusal: {refusal}"
         );
         assert!(cli.state_signing_ledger.is_empty());
+    }
+
+    /// hunt-2 T1-7: the signing primitive releases no signature over a state that names another
+    /// deployment (another Rollup or chain), or none. The refusal is the first thing after the
+    /// digest check, for every purpose, before the ledger and before the signer.
+    #[test]
+    fn a_state_of_another_deployment_is_never_signed() {
+        let mut cli = fixture();
+        let record = cli.snapshot.record.clone();
+        let controlled = cli.controlled[0].clone();
+        let here = channel_deployment().expect("insecure test keys sign for the devnet deployment");
+        assert_eq!(here, intmax3_zkp::common::channel::devnet_deployment());
+        assert_eq!(
+            cli.snapshot.state.deployment, here,
+            "the fixture head names this directory's deployment"
+        );
+        let other = intmax3_zkp::common::channel::deployment_digest(
+            1,
+            Address::from_hex("0x1111111111111111111111111111111111111111").unwrap(),
+        );
+        assert_ne!(other, here);
+        for (label, word) in [
+            ("another deployment", other),
+            ("no deployment", Bytes32::default()),
+        ] {
+            let mut foreign = child_of(&cli.snapshot.state, 1);
+            foreign.deployment = word;
+            let foreign = foreign.with_computed_digest();
+            for purpose in [
+                StateSigningPurpose::Genesis,
+                StateSigningPurpose::DelegateJoin,
+                StateSigningPurpose::InChannelSend,
+                StateSigningPurpose::InterChannelDebit,
+                StateSigningPurpose::L1DepositImport,
+            ] {
+                let refusal = ledgered_state_signature_with(
+                    &mut cli,
+                    &record,
+                    &controlled,
+                    &foreign,
+                    purpose,
+                    None,
+                    None,
+                    |_| panic!("a state of {label} must be refused before signing"),
+                )
+                .unwrap_err();
+                assert!(
+                    refusal.contains("DEPLOYMENT REFUSAL"),
+                    "{label} / {purpose:?}: unexpected refusal: {refusal}"
+                );
+            }
+            // A signature a proposer attached is not released either.
+            let keys = keys_for(controlled.keygen_seed);
+            let attached = sign_state(&keys, controlled.slot as u8, &foreign).unwrap();
+            let refusal = ledgered_state_signature_with(
+                &mut cli,
+                &record,
+                &controlled,
+                &foreign,
+                StateSigningPurpose::DelegateJoin,
+                None,
+                Some(attached),
+                |_| panic!("no signer call for a state of {label}"),
+            )
+            .unwrap_err();
+            assert!(refusal.contains("DEPLOYMENT REFUSAL"), "{refusal}");
+        }
+        assert!(cli.state_signing_ledger.is_empty());
+
+        // The honest side: the same child with this directory's deployment is signed.
+        let own = child_of(&cli.snapshot.state, 1);
+        assert_eq!(own.deployment, here);
+        ledgered_state_signature_with(
+            &mut cli,
+            &record,
+            &controlled,
+            &own,
+            StateSigningPurpose::DelegateJoin,
+            None,
+            None,
+            |keys| sign_state(keys, controlled.slot as u8, &own).map_err(|e| e.to_string()),
+        )
+        .expect("a join head of this deployment is signed");
+        assert_eq!(cli.state_signing_ledger.len(), 1);
     }
 
     #[test]

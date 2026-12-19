@@ -263,6 +263,7 @@ fn deposit_backing_gate_reconciles_and_fails_closed() {
     // BACKED genesis: its BalanceState absorbs the SAME settle history the balance proof folded
     // in (§F-1), so it reconciles with the attestation.
     let state = assemble_genesis_state_backed(
+        intmax3_zkp::common::channel::devnet_deployment(),
         &record,
         &cts,
         &regev_pk_digests,

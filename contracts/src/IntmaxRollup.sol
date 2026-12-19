@@ -4,6 +4,7 @@ pragma solidity ^0.8.24;
 import {BlobKZGVerifierExt} from "./BlobKZGVerifier.sol";
 import {IPinnedMleVerifierV2} from "./IPinnedMleVerifierV2.sol";
 import {IERC20, SafeERC20Lib} from "./SafeERC20.sol";
+import {DeploymentDigest} from "./DeploymentDigest.sol";
 
 /// @title IntmaxRollup
 /// @notice INTMAX3 validity proof rollup contract.
@@ -114,6 +115,10 @@ contract IntmaxRollup {
     ///      never leave.
     error DepositAmountExceedsU64();
     error NonEthDepositMustNotCarryEth();
+    /// @dev Hunt-2 DUST: an ERC-20 deposit that carries less native value than `depositFee`.
+    error DepositFeeNotPaid();
+    /// @dev A `depositFee` above `MAX_DEPOSIT_FEE`, at deployment or in `setDepositFee`.
+    error DepositFeeTooHigh();
     error WithdrawTransferFailed();
     error KzgVerifierAlreadySet();
     error KzgVerifierNotAContract();
@@ -270,6 +275,8 @@ contract IntmaxRollup {
     event SettlementManagerRegistered(address indexed manager);
     event BlockProducerSet(address indexed producer, bool allowed);
     event BlockProducerAdminSet(address indexed admin);
+    /// @notice `depositFee` was set (at deployment and on every `setDepositFee`).
+    event DepositFeeSet(uint256 fee);
 
     /// @notice Emitted per `Withdrawal` leaf paid out by `withdrawNative`.
     event NativeWithdrawn(address indexed recipient, uint256 amount, bytes32 indexed nullifier, uint64 blockNumber);
@@ -430,6 +437,21 @@ contract IntmaxRollup {
 
     /// @notice Chain on which this exact rollup deployment was constructed.
     uint256 public immutable deploymentChainId;
+
+    /// @notice The deployment digest D of this Rollup: `DeploymentDigest.ofRollup(address(this))`,
+    ///         keccak256("IMDP" || chain id || this address), with the address zeroed on the
+    ///         local devnet (31337).
+    /// @dev SECURITY (hunt-2 T1-7): every member-signed channel-state digest (IMCH) ends with the
+    ///      D of the deployment it was signed for. Nothing a member signed named a deployment
+    ///      before: a sig-cluster that registered one key set and one channel id on two Rollups
+    ///      signed heads that verified on both. `_sealPostedHead` now puts THIS value into the
+    ///      seal, and the validity circuit seals with the D it hashed into the IMCH preimage it
+    ///      saw N-of-N signed, so a batch finalizes here only if its signed heads name this
+    ///      deployment. Immutable and computed from `address(this)` in the constructor: no
+    ///      caller, deployer argument or later transaction can choose it. The Manager and the
+    ///      Materializer compute the same value from their pinned Rollup address with the same
+    ///      library.
+    bytes32 public immutable deploymentDigest;
 
     /// @notice Deployment administrator for the remaining set-once operational dependencies.
     address public immutable deployer;
@@ -684,6 +706,38 @@ contract IntmaxRollup {
     ///         a timeout removal forfeits nothing. Both set at deployment (non-zero), immutable.
     uint256 public immutable baseStake;
     uint256 public immutable postStake;
+
+    /// @notice Non-refundable native fee every `deposit` pays on top of its amount, in wei. Read it
+    ///         before sending: an ETH deposit carries `amount + depositFee`, an ERC-20 deposit
+    ///         carries exactly `depositFee`. Set at deployment and changeable by the deployer
+    ///         (`setDepositFee`) up to `MAX_DEPOSIT_FEE`; zero disables it.
+    /// @dev SECURITY (hunt-2 DUST, Immunefi #104939 follow-up). Every deposit is one strictly
+    ///      ordered slot of the deposit chain and one recursive proving step in front of every
+    ///      later deposit; nothing can skip or reorder a slot. The `amount == 0` refusal priced
+    ///      nothing: a depositor gets the AMOUNT back in its own channel, so a 1-wei deposit cost
+    ///      gas only (measured: 133,874 gas per slot from a looping contract, 2.67 s of
+    ///      `DepositChainProcessor::prove_step` per slot). A minimum amount would not change that
+    ///      (it is refundable too) and would need a per-token floor. The fee is what a slot costs
+    ///      and never comes back to the depositor: it is the same for every token because the
+    ///      proving step is, and it is paid in the native currency, so ERC-20 decimals do not
+    ///      enter. With fee F the price of one second of prover delay is at least F / 2.67 s; the
+    ///      deploy scripts default to 0.001 ether (`FixtureLib.depositFeeWei`), i.e. about
+    ///      32.4 ETH per 24 h of backlog instead of gas alone.
+    ///      The fee is NOT escrow: it never enters `totalEscrowed`, the deposit hash chain or the
+    ///      `Deposited` amount, so no exit lane (channel import, Manager claims, late-deposit
+    ///      refund) can pay it out and the Sum(payouts) <= `totalEscrowed` ceiling is untouched.
+    ///      It is credited to `fraudTreasury` on the existing pull ledger (`pendingWithdrawals`),
+    ///      the role that already receives the treasury share of forfeited bonds: no new role,
+    ///      no push transfer, and the depositor cannot name the beneficiary.
+    ///      The fee is adjustable because its deterrent value is a native-currency amount: what one
+    ///      slot of prover delay should cost moves with the currency's price and with prover speed.
+    ///      Only the deployer changes it, and never above `MAX_DEPOSIT_FEE`, so the role cannot
+    ///      price deposits out of reach. A change takes effect for the next call; `deposit` checks
+    ///      `msg.value` EXACTLY against the amount it names, so a deposit built against the old
+    ///      fee reverts whole (nothing is escrowed, nothing is charged) and is simply re-sent.
+    uint256 public depositFee;
+    /// @notice Upper bound of `depositFee`, at deployment and in `setDepositFee`.
+    uint256 public constant MAX_DEPOSIT_FEE = 1 ether;
     uint256 private constant FRAUD_REWARD_PERCENT = 90;
     uint256 private constant FRAUD_TREASURY_PERCENT = 10;
 
@@ -755,11 +809,15 @@ contract IntmaxRollup {
         IPinnedMleVerifierV2 _withdrawalMleVerifier,
         bytes32 _genesisStateRoot,
         uint256 _baseStake,
-        uint256 _postStake
+        uint256 _postStake,
+        uint256 _depositFee
     ) {
         if (_baseStake == 0 || _postStake == 0) revert InvalidStakeAmount();
+        if (_depositFee > MAX_DEPOSIT_FEE) revert DepositFeeTooHigh();
         baseStake = _baseStake;
         postStake = _postStake;
+        depositFee = _depositFee;
+        emit DepositFeeSet(_depositFee);
         address validityAdapter = address(_validityMleVerifier);
         address withdrawalAdapter = address(_withdrawalMleVerifier);
         if (validityAdapter == withdrawalAdapter) {
@@ -779,6 +837,7 @@ contract IntmaxRollup {
         fraudTreasury = _fraudTreasury;
         deployer = msg.sender;
         deploymentChainId = block.chainid;
+        deploymentDigest = DeploymentDigest.ofRollup(address(this));
         validityMleVerifier = _validityMleVerifier;
         withdrawalMleVerifier = _withdrawalMleVerifier;
         latestFinalizedStateRoot = _genesisStateRoot;
@@ -926,6 +985,16 @@ contract IntmaxRollup {
         emit BlockProducerSet(producer, allowed);
     }
 
+    /// @notice Change the non-refundable native `depositFee`. Deployer-only, bounded by
+    ///         `MAX_DEPOSIT_FEE`; zero disables the fee. Fees already collected stay on the
+    ///         treasury's pull ledger.
+    function setDepositFee(uint256 fee) external {
+        _requireDeployer();
+        if (fee > MAX_DEPOSIT_FEE) revert DepositFeeTooHigh();
+        depositFee = fee;
+        emit DepositFeeSet(fee);
+    }
+
     /// @notice Set (or rotate) the block-production authority. Deployer-only.
     /// @dev SECURITY: `blockProducerAdmin` may itself post and may designate other producers via
     ///      `setBlockProducer`. Setting it to `address(0)` disables the admin role (leaving only
@@ -979,11 +1048,13 @@ contract IntmaxRollup {
     //     implies N-of-N consent for that exact transfer; a second, manager-issued flag added
     //     nothing.
     //   - Close-vs-burn ordering (no double draw) is enforced by the `CloseFundingMaterializer`
-    //     journal: a post to a frozen channel reverts (`recordPost`), and a close requires backing
-    //     anchored at or after the channel's last posted block (`requireSignedHeadBacking`). Either
-    //     the burn block is posted first (a close at a pre-burn state cannot be backed) or the close
-    //     freezes first (the burn block can never be posted, the burn is never paid, and the close
-    //     returns the amount).
+    //     journal. A post to a frozen channel is journaled until the freeze's post window ends
+    //     (`recordPost`, `frozenPostDeadline`) and reverts afterwards; a close requires, at
+    //     admission and again at finalization, a backing that processed the channel's last
+    //     posted block (`requireSignedHeadBacking`, `_finalizeClose`). Either the burn block is
+    //     posted inside the window (a close at a pre-burn state can then be neither backed nor
+    //     finalized) or it is never posted (the burn is never paid, and the close returns the
+    //     amount).
 
     // postBlock()  —  post a batch of fast blocks (one posting round)
     // -----------------------------------------------------------------------
@@ -1283,8 +1354,9 @@ contract IntmaxRollup {
         uint256 lastIdx = subBlocks.length - 1;
         for (uint256 i = 0; i < subBlocks.length; i++) {
             currentBlockNumber++;
-            // The set-once close satellite rejects a post to a frozen/exited bound channel and
-            // journals this exact per-channel predecessor for fraud/timeout rollback.
+            // The set-once close satellite rejects a post to an exited bound channel, and to a
+            // frozen one after its post window, and journals this exact per-channel predecessor
+            // for fraud/timeout rollback.
             // Pass-2 Manager B1 (2026-10-16): only a SIGNED sub-block (some nonzero keyId) can
             // carry a send for its channel — the validity circuit folds a channel leaf only when
             // a signer slot is set. An all-zero sub-block labelled with another channel's id used
@@ -1339,9 +1411,12 @@ contract IntmaxRollup {
             // SECURITY (Immunefi #104962): seal a signed sub-block with the head its members
             // signed and record that head. The validity circuit seals a block exactly when it
             // applies a member signature, with the IMCH digest it recomputed and saw N-of-N
-            // signed; a sealed preimage (68 bytes) can never equal an unsealed block preimage
+            // signed; a sealed preimage (100 bytes) can never equal an unsealed block preimage
             // (140 bytes or more), so `finalize` accepts this batch only if this digest IS that
-            // digest. A sub-block that names a signer always applies a signature in a provable
+            // digest. The seal also carries this Rollup's `deploymentDigest` (hunt-2 T1-7): the
+            // circuit seals with the deployment words of the IMCH preimage it saw signed, so a
+            // head signed for another deployment gives a chain value this batch cannot reach.
+            // A sub-block that names a signer always applies a signature in a provable
             // block (the channel leaf's previous block number is below the current one), hence
             // the two-way check: no signed sub-block without its head, and no head on a
             // sub-block nobody signed. The endpoints without digests (`headDigests` empty) carry
@@ -1391,7 +1466,9 @@ contract IntmaxRollup {
     // -----------------------------------------------------------------------
 
     /// @notice Queue a deposit.  The deposit hash chain is updated immediately;
-    ///         the deposit is associated with the next block.
+    ///         the deposit is associated with the next block. `msg.value` must be exactly
+    ///         `amount + depositFee()` for ETH (token index 0) and exactly `depositFee()` for an
+    ///         ERC-20; the fee is not refundable and is not part of the deposited amount.
     /// @dev Multi-token (§N-7): a nonzero `tokenIndex` now escrows REAL ERC-20 value. The former
     ///      "accounting-only nonzero tokenIndex" regime is RETIRED — an unregistered nonzero index
     ///      reverts instead of recording unbacked value in the deposit hash chain.
@@ -1414,8 +1491,12 @@ contract IntmaxRollup {
         // effect on our own balance/storage — there is no external call on the ETH path, so there
         // is nothing to reorder. Stray ETH on a non-ETH deposit is rejected (no value sink), and
         // plain ETH transfers revert because the contract exposes no receive()/fallback().
+        // SECURITY (hunt-2 DUST): the call carries EXACTLY the amount (ETH lane only) plus the
+        // non-refundable `depositFee`; see `depositFee` for why a fee and not a minimum amount.
+        // Only `amount` is escrowed and recorded; the fee goes to the treasury's pull ledger.
+        uint256 fee = depositFee;
         if (tokenIndex == ETH_TOKEN_INDEX) {
-            if (msg.value != amount) revert EthDepositValueMismatch();
+            if (msg.value != amount + fee) revert EthDepositValueMismatch();
             totalEscrowed += amount;
         } else {
             // --- ERC-20 escrow (multitoken Phase 3, §N-7, TM-4/TM-10a) ---
@@ -1424,7 +1505,8 @@ contract IntmaxRollup {
             // (ERC-777-style hooks) — `nonReentrant` (on this function) blocks reentry into every
             // guarded entry point, and the deposit hash chain / escrow effects below only run
             // AFTER the measured transfer.
-            if (msg.value != 0) revert NonEthDepositMustNotCarryEth();
+            if (msg.value < fee) revert DepositFeeNotPaid();
+            if (msg.value != fee) revert NonEthDepositMustNotCarryEth();
             IERC20 token = tokenAddressOf[tokenIndex];
             if (address(token) == address(0)) revert TokenIndexNotRegistered();
             // SECURITY (TM-4): measure the balanceOf(this) delta around the transfer and REVERT
@@ -1441,6 +1523,7 @@ contract IntmaxRollup {
             // Per-token escrow ceiling grows only by the VERIFIED-received amount (TM-1 layer b).
             escrowedByToken[tokenIndex] += amount;
         }
+        if (fee != 0) pendingWithdrawals[fraudTreasury] += fee;
 
         uint64 idx = depositCount++;
 
@@ -2562,9 +2645,17 @@ contract IntmaxRollup {
     }
 
     /// @dev The posted-head seal, byte-identical to Rust `posted_head::seal_posted_head`:
-    ///      keccak256("IMPH" || blockHash || headDigest), 68 bytes (Immunefi #104962).
-    function _sealPostedHead(bytes32 blockHash, bytes32 headDigest) internal pure returns (bytes32) {
-        return keccak256(abi.encodePacked(POSTED_HEAD_SEAL_DOMAIN, blockHash, headDigest));
+    ///      keccak256("IMPH" || blockHash || headDigest || deploymentDigest), 100 bytes, one
+    ///      keccak block (Immunefi #104962; deployment word hunt-2 T1-7).
+    ///
+    ///      SECURITY: the fourth word is this contract's own immutable, never an argument. The
+    ///      validity circuit takes the same 32 bytes from the wires that end the IMCH preimage
+    ///      whose N-of-N signatures it verified, so the sealed chain values agree only for a head
+    ///      that names THIS deployment. A 100-byte preimage is still never an unsealed block
+    ///      preimage (140 bytes or more), so the domain-separation argument of the 68-byte seal
+    ///      is unchanged.
+    function _sealPostedHead(bytes32 blockHash, bytes32 headDigest) internal view returns (bytes32) {
+        return keccak256(abi.encodePacked(POSTED_HEAD_SEAL_DOMAIN, blockHash, headDigest, deploymentDigest));
     }
 
     /// @dev Compute deposit hash matching Rust's Deposit::hash_with_prev_hash:

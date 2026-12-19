@@ -1303,19 +1303,29 @@ fn member_set_update_is_disabled_across_all_production_paths() {
     }
 }
 
-/// M7 liveness gap (2), producer side. Channel A's N-of-N debit head H is journaled as a block
-/// BEFORE its sub-block reaches L1. If A then freezes or exits on L1 (requestClose →
-/// `freezeFromManager`, or a materialized close), `IntmaxRollup._postBlock` refuses every batch
-/// that still carries A's sub-block (`contracts/test/FrozenChannelBatchPost.t.sol`). This test
-/// shows the journal offers no way around that: the candidate span is the contiguous block range
-/// from the finalized anchor to the head, A's block is part of it, no command removes or
-/// replaces a committed block, the producer refuses a sibling successor at A's predecessor, and a
-/// restart replays A's block in place. Dropping A's block would also orphan the destination
-/// channel's credit, which is why the chosen remedy is a loud operator refusal in the L1 publish
-/// step (`api/lib/wallet-l1.js`) rather than a journal rewrite.
+/// Hunt-2 T1-1 (off-chain half) and T1-6 (S2 section X), producer side.
+///
+/// Before hunt-2 this test was `journaled_sub_block_of_a_frozen_channel_cannot_be_excluded_from_
+/// the_candidate_span` and pinned: "the candidate span is the contiguous range finalized+1..=head,
+/// so a frozen channel's journaled sub-block is in the same candidate as every block behind it and
+/// stops all of them". That expectation is what let one freeze of ANY channel hold every other
+/// channel's block off L1 for a whole thaw window.
+///
+/// The expectation now:
+/// * a candidate ends at the first block that applied a channel signature
+///   (`first_signed_block_anchor_after`), so each signed sub-block is the LAST block of its own
+///   candidate and no candidate carries two channels' signed sub-blocks. A's block and B's block
+///   are proved, posted and finalized separately, and A's own root is a finalized root;
+/// * with the L1 rule that `recordPost` accepts a frozen (not exited) channel, a freeze of A
+///   therefore delays nobody;
+/// * what did NOT change: the journal is append-only. No command drops or replaces a committed
+///   block, a sibling successor is refused, and a restart replays A's block in place. An EXITED
+///   channel's unposted block still stops the blocks behind it (block numbers are sequential on
+///   L1); the remedy for that is refusing admission while L1 state is read
+///   (`api/lib/producer-admission.js`), and a journal void is documented, not implemented.
 #[test]
-fn journaled_sub_block_of_a_frozen_channel_cannot_be_excluded_from_the_candidate_span() {
-    let directory = TestDirectory::new("frozen-span");
+fn a_journaled_signed_sub_block_ends_its_own_candidate_span_and_is_never_dropped() {
+    let directory = TestDirectory::new("signed-span");
     let journal = directory.journal();
     let (keys_a, snapshot_a) = signed_snapshot(31);
     let (keys_b, snapshot_b) = signed_snapshot(32);
@@ -1329,32 +1339,95 @@ fn journaled_sub_block_of_a_frozen_channel_cannot_be_excluded_from_the_candidate
     let head_block;
     {
         let mut service = BlockProducerService::open(&journal, &[2]).expect("service");
+        // Nothing signed is journaled yet: a candidate would run to the journal head.
+        assert_eq!(
+            service.first_signed_block_anchor_after(0).expect("scan"),
+            None
+        );
         service
             .register("register-31".to_string(), snapshot_a.clone())
             .expect("register A");
-        service
+        let registered = service
             .register("register-32".to_string(), snapshot_b.clone())
             .expect("register B");
-        a_block = service
+        assert_eq!(
+            service.first_signed_block_anchor_after(0).expect("scan"),
+            None,
+            "registration blocks apply no channel signature"
+        );
+        let a_receipt = service
             .post_inter_channel(
                 "post-31-0".to_string(),
                 a_head.clone(),
                 a_debit,
                 a_descriptor,
             )
-            .expect("A's debit head H is journaled before its sub-block is posted")
-            .block_number;
-        b_block = service
+            .expect("A's debit head H is journaled before its sub-block is posted");
+        a_block = a_receipt.block_number;
+        let b_receipt = service
             .post_inter_channel("post-32-0".to_string(), b_head, b_debit, b_descriptor)
-            .expect("another channel's block follows in the same unposted span")
-            .block_number;
-        assert!(a_block < b_block, "A's block precedes B's in the span");
+            .expect("another channel's block follows in the same unposted span");
+        b_block = b_receipt.block_number;
+        assert!(a_block < b_block, "A's block precedes B's in the journal");
         head_block = service.status().expect("status").block_number;
         assert_eq!(head_block, b_block);
 
-        // (1) The exported span is contiguous and includes A's block: the validity candidate and
-        // its posting artifact enumerate `finalized+1..=head` (validity_prover_service.rs
-        // `prove_candidate` / `posting_artifact`), there is no per-block filter.
+        // (1) The first candidate from genesis ends AT A's block, not at the head: A's signed
+        // sub-block is its last block and B's is not in it.
+        let first_end = service
+            .first_signed_block_anchor_after(0)
+            .expect("scan")
+            .expect("a signed block is pending");
+        assert_eq!(first_end.block_number, a_block);
+        assert_eq!(first_end.generation, a_receipt.generation);
+        assert_eq!(first_end.entry_hash, a_receipt.entry_hash);
+        assert_eq!(
+            first_end.extended_state_commitment, a_receipt.extended_state_commitment,
+            "the candidate's final root is the root A's exit kit is anchored at"
+        );
+        assert_eq!(
+            service
+                .extended_public_state_at_generation(first_end.generation)
+                .expect("state lookup")
+                .expect("committed generation")
+                .commitment(),
+            a_receipt.extended_state_commitment
+        );
+        // The same answer from every cursor before A's block, e.g. after the registrations.
+        assert_eq!(
+            service
+                .first_signed_block_anchor_after(registered.generation)
+                .expect("scan"),
+            Some(first_end.clone())
+        );
+        // Once A's candidate is finalized the next one ends at B's block, and then nothing is
+        // pending. No candidate holds both.
+        let second_end = service
+            .first_signed_block_anchor_after(first_end.generation)
+            .expect("scan")
+            .expect("B's signed block is pending");
+        assert_eq!(second_end.block_number, b_block);
+        assert_eq!(second_end.generation, b_receipt.generation);
+        assert_eq!(
+            service
+                .first_signed_block_anchor_after(second_end.generation)
+                .expect("scan"),
+            None
+        );
+        assert_eq!(
+            service
+                .first_signed_block_anchor_after(second_end.generation + 1)
+                .expect("scan past the journal"),
+            None
+        );
+        assert!(
+            service
+                .extended_public_state_at_generation(0)
+                .expect("state lookup")
+                .is_none()
+        );
+
+        // Every block of the span is still exportable in place.
         let producer = service.producer().expect("keyless producer");
         for number in 1..=head_block {
             let block = producer
@@ -1375,6 +1448,7 @@ fn journaled_sub_block_of_a_frozen_channel_cannot_be_excluded_from_the_candidate
                 BlockProducerCommand::Status
                 | BlockProducerCommand::Register { .. }
                 | BlockProducerCommand::PostDeposit { .. }
+                | BlockProducerCommand::PostDepositBatch { .. }
                 | BlockProducerCommand::SyncOffchainHeads { .. }
                 | BlockProducerCommand::PostInterChannel { .. }
                 | BlockProducerCommand::PostCloseFunding { .. }
@@ -1388,7 +1462,7 @@ fn journaled_sub_block_of_a_frozen_channel_cannot_be_excluded_from_the_candidate
         assert!(!can_drop_a_committed_block(&BlockProducerCommand::Status));
 
         // (3) The producer's head fence refuses a sibling successor at A's predecessor, so A cannot
-        // be re-signed "around" H to produce a postable block either.
+        // be re-signed "around" H to produce a different block either.
         let (sibling, sibling_debit, sibling_descriptor) =
             next_descriptor(&keys_a, &snapshot_a, &snapshot_a.state, 0, 5);
         assert_ne!(sibling.digest, a_head.digest);
@@ -1405,7 +1479,8 @@ fn journaled_sub_block_of_a_frozen_channel_cannot_be_excluded_from_the_candidate
         assert_eq!(service.status().expect("status").block_number, head_block);
     }
 
-    // (4) A restart replays the same span; A's block is still there, in the same position.
+    // (4) A restart replays the same journal; A's block is still there, in the same position, and
+    // the span boundaries are the same.
     let service = BlockProducerService::open(&journal, &[2]).expect("replay");
     assert_eq!(service.status().expect("status").block_number, head_block);
     let replayed = service
@@ -1417,4 +1492,392 @@ fn journaled_sub_block_of_a_frozen_channel_cannot_be_excluded_from_the_candidate
         replayed.channel_id as u64,
         snapshot_a.record.channel_id.as_u64()
     );
+    assert_eq!(
+        service
+            .first_signed_block_anchor_after(0)
+            .expect("scan")
+            .expect("signed block")
+            .block_number,
+        a_block
+    );
+}
+
+/// `count` consecutive L1 deposits of `amount` wei to one recipient, with the `depositHashChain`
+/// L1 emits after each (hunt-2 "dust": `IntmaxRollup.deposit` accepts 1 wei from anyone).
+fn dust_deposits(
+    first_index: u64,
+    count: u64,
+    mut chain: Bytes32,
+) -> Vec<ProductionDepositRequest> {
+    let depositor = Address::from_u32_slice(&[0x4455_5354; 5]).expect("dust depositor");
+    let recipient = Bytes32::from_u32_slice(&[0x5354_5247; 8]).expect("stranger recipient");
+    (first_index..first_index + count)
+        .map(|index| {
+            // The chain value does not depend on the block number (`Deposit::hash_with_prev_hash`
+            // is what L1 computes, and L1 knows no producer block), so any placeholder works.
+            let leaf = Deposit {
+                deposit_index: U63::new(index).expect("index"),
+                depositor,
+                recipient,
+                token_index: 0,
+                amount: U256::from(1u64),
+                block_number: BlockNumber::new(1).expect("block"),
+                aux_data: Bytes32::default(),
+            };
+            chain = leaf.hash_with_prev_hash(chain);
+            ProductionDepositRequest {
+                deposit_index: index,
+                depositor,
+                recipient,
+                token_index: 0,
+                amount: U256::from(1u64),
+                aux_data: Bytes32::default(),
+                expected_deposit_hash_chain: chain,
+            }
+        })
+        .collect()
+}
+
+/// Hunt-2 T1-1 variant B / E6-2 ("dust"), measured at the producer: how many keyless deposit
+/// blocks, i.e. L1 posting rounds, K one-wei deposits put in front of the next channel sub-block.
+/// One block per deposit (the pre-hunt-2 path, still used for a deposit a channel imports at once):
+/// K. One batch command: 1. The deposits, their indices and the final L1 deposit hash chain are
+/// identical on both paths; only the producer block number each leaf is folded at differs.
+#[test]
+fn dust_deposits_cost_one_block_per_batch_not_one_block_per_deposit() {
+    const K: u64 = 40;
+    let requests = dust_deposits(0, K, Bytes32::default());
+    let final_chain = requests
+        .last()
+        .expect("requests")
+        .expected_deposit_hash_chain;
+
+    let run = |label: &str, batched: bool| {
+        let directory = TestDirectory::new(label);
+        let journal = directory.journal();
+        let (keys, snapshot) = signed_snapshot(41);
+        let (head, debit, descriptor) = next_descriptor(&keys, &snapshot, &snapshot.state, 0, 3);
+        let mut service = BlockProducerService::open(&journal, &[2]).expect("service");
+        let registered = service
+            .register("register-41".to_string(), snapshot.clone())
+            .expect("register")
+            .block_number;
+        if batched {
+            service
+                .post_deposit_batch("dust-batch".to_string(), requests.clone())
+                .expect("one block for the whole run");
+        } else {
+            for request in &requests {
+                service
+                    .post_deposit(format!("dust-{}", request.deposit_index), request.clone())
+                    .expect("one block per deposit");
+            }
+        }
+        let channel_block = service
+            .post_inter_channel("post-41-0".to_string(), head, debit, descriptor)
+            .expect("the victim channel's signed sub-block")
+            .block_number;
+        let status = service.status().expect("status");
+        assert_eq!(status.next_deposit_index, K);
+        // The length cap of a validity candidate (hunt-2 E6-2) is located by block number: the
+        // first generation whose head is that block, `None` past the journal head.
+        let cut = service
+            .first_anchor_at_block_after(0, registered + 1)
+            .expect("lookup")
+            .expect("the first deposit block is journaled");
+        assert_eq!(cut.block_number, registered + 1);
+        assert_eq!(cut.generation, 2);
+        assert_eq!(
+            service
+                .first_anchor_at_block_after(cut.generation, registered + 1)
+                .expect("lookup"),
+            None,
+            "a cursor at that block does not find it again"
+        );
+        assert_eq!(
+            service
+                .first_anchor_at_block_after(0, channel_block + 1)
+                .expect("lookup"),
+            None
+        );
+        let producer = service.producer().expect("producer");
+        let state = producer.current_extended_public_state();
+        assert_eq!(state.deposit_hash_chain, final_chain);
+        assert_eq!(state.deposit_count.as_u64(), K);
+        // Replay reproduces the same head.
+        drop(service);
+        let replayed = BlockProducerService::open(&journal, &[2]).expect("replay");
+        assert_eq!(replayed.status().expect("status"), status);
+        (
+            channel_block - registered - 1,
+            replayed
+                .producer()
+                .expect("producer")
+                .current_extended_public_state()
+                .inner
+                .deposit_tree_root,
+        )
+    };
+
+    let (blocks_before, root_before) = run("dust-unbatched", false);
+    let (blocks_after, root_after) = run("dust-batched", true);
+    eprintln!(
+        "DUST producer blocks ahead of the channel sub-block for {K} one-wei deposits: \
+         one-per-deposit = {blocks_before}, batched = {blocks_after}"
+    );
+    assert_eq!(blocks_before, K);
+    assert_eq!(blocks_after, 1);
+    // The leaves differ only in the producer block number each deposit is folded at (a batch
+    // gives all of them its one block), so the deposit tree roots differ; the L1 deposit hash
+    // chain and the indices, which do not contain it, are asserted equal inside `run`.
+    assert_ne!(root_before, root_after);
+}
+
+/// The batch command relaxes nothing about a single deposit: next index, per-leaf L1 chain,
+/// non-zero recipient, size bounds, idempotence, and an all-or-nothing install.
+#[test]
+fn deposit_batch_reconciles_every_leaf_and_is_all_or_nothing() {
+    let directory = TestDirectory::new("deposit-batch");
+    let journal = directory.journal();
+    let mut service = BlockProducerService::open(&journal, &[2]).expect("service");
+    let requests = dust_deposits(0, 3, Bytes32::default());
+    let untouched = service.status().expect("status");
+
+    assert!(matches!(
+        service.post_deposit_batch("empty".to_string(), Vec::new()),
+        Err(BlockProducerServiceError::InvalidRequest(_))
+    ));
+    let oversized = dust_deposits(
+        0,
+        intmax3_zkp::block_producer::MAX_DEPOSITS_PER_BLOCK as u64 + 1,
+        Bytes32::default(),
+    );
+    assert!(matches!(
+        service.post_deposit_batch("oversized".to_string(), oversized),
+        Err(BlockProducerServiceError::InvalidRequest(_))
+    ));
+
+    // A skipped deposit (index 1 missing).
+    let skipped = vec![requests[0].clone(), requests[2].clone()];
+    assert!(matches!(
+        service.post_deposit_batch("skipped".to_string(), skipped),
+        Err(BlockProducerServiceError::Producer(
+            ProductionBlockProducerError::WalletAuthorization(message)
+        )) if message.contains("stale or skipped")
+    ));
+    // The right leaves in the wrong order.
+    let reordered = vec![requests[1].clone(), requests[0].clone()];
+    assert!(matches!(
+        service.post_deposit_batch("reordered".to_string(), reordered),
+        Err(BlockProducerServiceError::Producer(
+            ProductionBlockProducerError::WalletAuthorization(message)
+        )) if message.contains("stale or skipped")
+    ));
+    // A leaf in the MIDDLE whose L1 chain value does not match (a changed amount), while the last
+    // request still carries the honest final chain value.
+    let mut forged_middle = requests.clone();
+    forged_middle[1].amount = U256::from(2u64);
+    assert!(matches!(
+        service.post_deposit_batch("forged-middle".to_string(), forged_middle),
+        Err(BlockProducerServiceError::Producer(
+            ProductionBlockProducerError::WalletAuthorization(message)
+        )) if message.contains("does not match")
+    ));
+    let mut zero_recipient = requests.clone();
+    zero_recipient[2].recipient = Bytes32::default();
+    assert!(
+        service
+            .post_deposit_batch("zero-recipient".to_string(), zero_recipient)
+            .is_err()
+    );
+    assert_eq!(
+        service.status().expect("status"),
+        untouched,
+        "a refused batch leaves no deposit behind"
+    );
+
+    let receipt = service
+        .post_deposit_batch("batch-0".to_string(), requests.clone())
+        .expect("reconciled batch");
+    assert_eq!(receipt.generation, 1);
+    assert_eq!(receipt.block_number, 1);
+    assert_eq!(
+        service
+            .post_deposit_batch("batch-0".to_string(), requests.clone())
+            .expect("idempotent receipt"),
+        receipt
+    );
+    assert!(matches!(
+        service.post_deposit_batch("batch-0".to_string(), requests[..2].to_vec()),
+        Err(BlockProducerServiceError::Conflict(_))
+    ));
+    assert!(matches!(
+        service.post_deposit_batch("replay-under-new-id".to_string(), requests.clone()),
+        Err(BlockProducerServiceError::Producer(
+            ProductionBlockProducerError::WalletAuthorization(message)
+        )) if message.contains("stale or skipped")
+    ));
+    // Deposit blocks apply no channel signature: they never end a candidate span by themselves.
+    assert_eq!(
+        service.first_signed_block_anchor_after(0).expect("scan"),
+        None
+    );
+    // The wire command reaches the same method.
+    let command: BlockProducerCommand = serde_json::from_value(serde_json::json!({
+        "command": "postDepositBatch",
+        "requestId": "batch-1",
+        "deposits": dust_deposits(3, 2, requests[2].expected_deposit_hash_chain),
+    }))
+    .expect("camelCase wire command");
+    service
+        .execute(command)
+        .expect("second batch over the wire");
+    let status = service.status().expect("status");
+    assert_eq!(status.block_number, 2);
+    assert_eq!(status.next_deposit_index, 5);
+    // A single-deposit block still follows a batch block.
+    let next = dust_deposits(
+        5,
+        1,
+        service
+            .producer()
+            .expect("producer")
+            .current_extended_public_state()
+            .deposit_hash_chain,
+    );
+    service
+        .post_deposit("single-after-batch".to_string(), next[0].clone())
+        .expect("single deposit after a batch");
+    let durable = service.status().expect("status");
+    drop(service);
+    let replayed = BlockProducerService::open(&journal, &[2]).expect("semantic batch replay");
+    assert_eq!(replayed.status().expect("status"), durable);
+    assert_eq!(replayed.status().expect("status").block_number, 3);
+}
+
+/// The same state named for another deployment and N-of-N re-signed by the same keys: what a
+/// sig-cluster that runs these keys and this channel id on a second Rollup holds (hunt-2 T1-7).
+fn resigned_for_deployment(
+    keys: &[MemberKeys],
+    state: &ChannelState,
+    deployment: Bytes32,
+) -> ChannelState {
+    let mut state = state.clone();
+    state.deployment = deployment;
+    state.digest = Bytes32::default();
+    state.member_signatures.clear();
+    state = state.with_computed_digest();
+    state.member_signatures = keys
+        .iter()
+        .enumerate()
+        .map(|(slot, keys)| sign_state(keys, slot as u8, &state).expect("re-sign"))
+        .collect();
+    state
+}
+
+/// hunt-2 T1-7: a signing block is sealed with the deployment word inside the head its members
+/// signed, and the Rollup seals with its own, so a head of another deployment gives a block no
+/// validity proof can finalize. A producer pinned to its Rollup's deployment admits no such head
+/// through any request, and cannot be re-pinned over a journal of another deployment.
+#[test]
+fn a_pinned_producer_admits_only_heads_of_its_deployment() {
+    let (keys, snapshot) = signed_snapshot(41);
+    let here = intmax3_zkp::common::channel::devnet_deployment();
+    assert_eq!(
+        snapshot.state.deployment, here,
+        "test channels live on the local devnet deployment"
+    );
+    let other = intmax3_zkp::common::channel::deployment_digest(
+        1,
+        Address::from_hex("0x1111111111111111111111111111111111111111").expect("address"),
+    );
+    assert_ne!(other, here);
+    let names_another = |result: Result<_, BlockProducerServiceError>| {
+        matches!(
+            result,
+            Err(BlockProducerServiceError::InvalidRequest(message))
+                if message.contains("names deployment")
+        )
+    };
+
+    // A producer that serves the other deployment refuses this channel's registration.
+    {
+        let directory = TestDirectory::new("deployment-pin-foreign");
+        let mut service =
+            BlockProducerService::open(directory.journal(), &[2]).expect("new service");
+        assert!(matches!(
+            service.pin_deployment(Bytes32::default()),
+            Err(BlockProducerServiceError::InvalidConfiguration(_))
+        ));
+        service
+            .pin_deployment(other)
+            .expect("pin the other deployment");
+        assert!(names_another(
+            service.register("register-41".to_string(), snapshot.clone())
+        ));
+        assert_eq!(service.status().expect("status").generation, 0);
+    }
+
+    let directory = TestDirectory::new("deployment-pin");
+    let journal = directory.journal();
+    {
+        let mut service = BlockProducerService::open(&journal, &[2]).expect("new service");
+        service.pin_deployment(here).expect("pin this deployment");
+        service
+            .register("register-41".to_string(), snapshot.clone())
+            .expect("a channel of this deployment registers");
+        let generation = service.status().expect("status").generation;
+
+        // An off-chain head that the cluster really signed, for the other deployment.
+        let honest_offchain = next_offchain_state(&keys, &snapshot.state, 0);
+        let foreign_offchain = resigned_for_deployment(&keys, &honest_offchain, other);
+        assert!(names_another(service.sync_offchain_heads(
+            "foreign-head".to_string(),
+            vec![foreign_offchain]
+        )));
+        // ... and one that names no deployment at all.
+        let unnamed = resigned_for_deployment(&keys, &honest_offchain, Bytes32::default());
+        assert!(matches!(
+            service.sync_offchain_heads("unnamed-head".to_string(), vec![unnamed]),
+            Err(BlockProducerServiceError::InvalidRequest(message))
+                if message.contains("names no deployment")
+        ));
+
+        // A signing block whose head names the other deployment: refused before it is journaled.
+        let (state, debit, descriptor) = next_descriptor(&keys, &snapshot, &snapshot.state, 0, 3);
+        let foreign_block = resigned_for_deployment(&keys, &state, other);
+        assert!(names_another(service.post_inter_channel(
+            "foreign-block".to_string(),
+            foreign_block.clone(),
+            debit.clone(),
+            descriptor.clone(),
+        )));
+        assert!(names_another(service.prepare_inter_channel_exit_kit(
+            "foreign-kit".to_string(),
+            foreign_block,
+            debit.clone(),
+            descriptor.clone(),
+        )));
+        assert_eq!(
+            service.status().expect("status").generation,
+            generation,
+            "no refused request reached the journal"
+        );
+
+        // The same block for this deployment is accepted.
+        service
+            .post_inter_channel("post-41".to_string(), state, debit, descriptor)
+            .expect("a block of this deployment is produced");
+    }
+
+    // After a restart the journal cannot be adopted by a producer of another deployment.
+    let mut reopened = BlockProducerService::open(&journal, &[2]).expect("replay");
+    assert!(matches!(
+        reopened.pin_deployment(other),
+        Err(BlockProducerServiceError::InvalidConfiguration(message))
+            if message.contains("names deployment")
+    ));
+    reopened
+        .pin_deployment(here)
+        .expect("the journal's own deployment");
 }

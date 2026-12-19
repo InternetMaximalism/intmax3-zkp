@@ -22,8 +22,8 @@ use intmax3_zkp::{
     },
     regev::RegevSecurityLevel,
     validity_prover_service::{
-        L1FinalizationRpcConfig, ValidityCandidateReceipt, ValidityProverService,
-        ValidityProverServiceError, ValidityProverStatus,
+        CandidateSpanPolicy, L1FinalizationRpcConfig, ValidityCandidateReceipt,
+        ValidityProverService, ValidityProverServiceError, ValidityProverStatus,
     },
     wallet_core::{
         ChannelSnapshot, InterChannelDebitPayload, InterChannelTransferDescriptor,
@@ -89,6 +89,13 @@ struct Args {
     /// journaled `LiveBalanceService` here, never through ad-hoc CLI state.
     #[arg(long)]
     live_root: Option<std::path::PathBuf>,
+
+    /// Where a new validity candidate ends: `signed-block` (default) ends it at the first pending
+    /// block that applied a channel signature, so that block's root is the one L1 finalizes and
+    /// the debit head's exit kit is attestable (hunt-2 T1-6); `journal-head` is the previous
+    /// behaviour and reopens that case.
+    #[arg(long, default_value = "signed-block", requires = "validity_snapshot")]
+    validity_candidate_span: String,
 
     /// Prove Regev transitions at the fast TEST parameters instead of Production. E2E-harness
     /// escape hatch; NEVER a per-request choice — a wire request cannot downgrade proving.
@@ -405,6 +412,32 @@ fn main() {
             std::process::exit(1);
         }
     };
+    // SECURITY (hunt-2 T1-7): pin the deployment this producer serves, so no channel head that
+    // names another Rollup or chain enters the journal (`BlockProducerService::pin_deployment`).
+    // Both flags are required together with --validity-snapshot, i.e. on every posting producer.
+    match (args.l1_chain_id, args.l1_rollup.as_deref()) {
+        (Some(chain_id), Some(rollup)) => {
+            let rollup = match rollup.parse::<Address>() {
+                Ok(rollup) => rollup,
+                Err(error) => {
+                    eprintln!(
+                        "block-producer startup failed [invalid_configuration]: parse --l1-rollup: {error}"
+                    );
+                    std::process::exit(1);
+                }
+            };
+            let deployment = intmax3_zkp::common::channel::deployment_digest(chain_id, rollup);
+            if let Err(error) = service.pin_deployment(deployment) {
+                eprintln!("block-producer startup failed [{}]: {error}", error.code());
+                std::process::exit(1);
+            }
+        }
+        _ => eprintln!(
+            "[block-producer] no --l1-chain-id/--l1-rollup: this process does not check channel \
+             heads against a deployment digest (hunt-2 T1-7). A posting producer always runs \
+             with --validity-snapshot, which requires both flags."
+        ),
+    }
     let mut live = args.live_root.as_ref().map(|root| LiveState {
         root: root.clone(),
         level: if args.regev_test_proofs {
@@ -537,6 +570,15 @@ fn configure_validity(
     } else {
         ValidityProverService::initialize(snapshot, &args.supported_user_counts, prover, producer)?
     };
+    service.set_candidate_span_policy(match args.validity_candidate_span.as_str() {
+        "signed-block" => CandidateSpanPolicy::EndAtSignedBlock,
+        "journal-head" => CandidateSpanPolicy::JournalHead,
+        other => {
+            return Err(ValidityProverServiceError::InvalidConfiguration(format!(
+                "--validity-candidate-span must be signed-block or journal-head, got {other:?}"
+            )));
+        }
+    });
     // The binding reads the rollup at one finalized block. A read that straddles an advance of
     // the RPC's finalized head is refused as transient; bind again at the new head.
     let mut attempts = 0u32;
@@ -1178,6 +1220,38 @@ fn candidate_ends_at(candidate: &ValidityCandidateReceipt, anchor: &BlockProduce
 /// older validity candidate must be acknowledged on L1 before a new one can cover the burn.
 const BURN_PAYOUT_PENDING_CANDIDATE: &str = "validity candidate pending L1 acknowledgement";
 
+/// The producer head carries the L1-finalized ROOT, possibly at a later journal generation.
+///
+/// A journal entry that produces no block (an off-chain head sync: an in-channel send, a delegate
+/// join, an inter-channel credit import) advances the producer's generation and entry hash and
+/// leaves the block number, the extended state commitment and the block-producer signature chain
+/// exactly as they were. L1 pays a withdrawal proof against the ROOT
+/// (`IntmaxRollup.isFinalizedStateRoot`), so such a head is as payable as the finalized anchor
+/// itself, and there is nothing to prove past it: `prove_candidate` refuses with "has not
+/// advanced past finalized block".
+///
+/// Found by the 2026-12-18 public-chain rehearsal: since an inter-channel credit is imported
+/// AFTER its source block is finalized (hunt-2 T1-5), that import is a sync entry on top of a
+/// finalized head, and a burn payout requested then waited for good.
+fn finalized_root_at(status: &ValidityProverStatus, head: &BlockProducerAnchor) -> bool {
+    status.finalized_block_number == head.block_number
+        && status.finalized_extended_state_commitment == head.extended_state_commitment
+        && status.finalized_anchor.block_number == head.block_number
+        && status.finalized_anchor.bp_sig_chain == head.bp_sig_chain
+}
+
+/// The pending candidate ends at the producer head's ROOT, possibly at an earlier journal
+/// generation (see [`finalized_root_at`]): acknowledging it makes the head's root payable.
+fn candidate_root_ends_at(
+    candidate: &ValidityCandidateReceipt,
+    head: &BlockProducerAnchor,
+) -> bool {
+    candidate.final_block_number == head.block_number
+        && candidate.final_extended_state_commitment == head.extended_state_commitment
+        && candidate.producer_anchor.block_number == head.block_number
+        && candidate.producer_anchor.bp_sig_chain == head.bp_sig_chain
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum BurnPayoutAnchorPlan {
     /// The current head is the L1-finalized cursor: its root is already payable.
@@ -1201,11 +1275,11 @@ fn burn_payout_anchor_plan(
     head: &BlockProducerAnchor,
     prepared: Option<&BlockProducerAnchor>,
 ) -> Result<BurnPayoutAnchorPlan, ValidityProverServiceError> {
-    if finalized_at(status, head) {
+    if finalized_root_at(status, head) {
         return Ok(BurnPayoutAnchorPlan::Finalized);
     }
     if let Some(candidate) = &status.candidate {
-        if candidate_ends_at(candidate, head) {
+        if candidate_root_ends_at(candidate, head) {
             return Ok(BurnPayoutAnchorPlan::PendingCandidate);
         }
         return Err(ValidityProverServiceError::Conflict(format!(
@@ -1272,10 +1346,19 @@ fn execute_finalizable_burn_payout(
             BurnPayoutAnchorPlan::ProveCandidate { request_id } => {
                 let candidate = validity.prove_candidate(request_id, producer)?;
                 if !candidate_ends_at(&candidate, &head) {
-                    return Err(ValidityProverServiceError::ProducerReconciliation(format!(
-                        "validity candidate {:?} does not end at the producer head (generation {} \
-                         block {}) the burn payout is proved against",
-                        candidate.request_id, head.generation, head.block_number
+                    // A candidate ends at the first pending signed block (hunt-2 T1-6), so an
+                    // older channel block ahead of the burn is proved first. Same refusal, and
+                    // same remedy, as a candidate that was already pending.
+                    return Err(ValidityProverServiceError::Conflict(format!(
+                        "{BURN_PAYOUT_PENDING_CANDIDATE}: candidate {:?} ends at producer \
+                         generation {} block {}, before the head (generation {} block {}) the \
+                         burn payout is proved against; publish and acknowledge that candidate, \
+                         then retry",
+                        candidate.request_id,
+                        candidate.producer_anchor.generation,
+                        candidate.producer_anchor.block_number,
+                        head.generation,
+                        head.block_number
                     )));
                 }
             }
@@ -1580,6 +1663,35 @@ mod tests {
                 request_id: "burn-payout:7:7".into()
             }
         );
+        // A head that only moved by block-free journal entries (off-chain head syncs: same block,
+        // same root, later generation) over the finalized cursor is payable now; over the pending
+        // candidate's end it is payable on acknowledgement. Neither needs, or can have, a new
+        // candidate ("has not advanced past finalized block").
+        use intmax3_zkp::ethereum_types::u32limb_trait::U32LimbTrait as _;
+        let mut synced = head.clone();
+        synced.generation += 2;
+        synced.entry_hash = Bytes32::from_u32_slice(&[9; 8]).unwrap();
+        assert_ne!(synced, head);
+        assert_eq!(
+            burn_payout_anchor_plan(&status(&head, None), &synced, None).unwrap(),
+            BurnPayoutAnchorPlan::Finalized
+        );
+        assert_eq!(
+            burn_payout_anchor_plan(
+                &status(&finalized, Some(candidate("relay-7", &head))),
+                &synced,
+                None
+            )
+            .unwrap(),
+            BurnPayoutAnchorPlan::PendingCandidate
+        );
+        // Another root at the same block number is NOT the finalized root.
+        let mut other_root = synced.clone();
+        other_root.extended_state_commitment = Bytes32::from_u32_slice(&[7; 8]).unwrap();
+        assert!(matches!(
+            burn_payout_anchor_plan(&status(&head, None), &other_root, None).unwrap(),
+            BurnPayoutAnchorPlan::ProveCandidate { .. }
+        ));
         // A staged (non-authoritative) block would become the candidate target instead: refuse.
         let staged = anchor(8);
         assert!(matches!(

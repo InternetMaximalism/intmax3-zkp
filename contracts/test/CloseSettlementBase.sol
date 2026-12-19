@@ -91,7 +91,7 @@ contract MockRollupRegistry is IChannelRegistry {
 /// @title CloseSettlementBase
 /// @notice Shared harness for the close-settlement adversarial / invariant suites. Mirrors the
 ///         deployment + proof-builder helpers in `ChannelSettlementManager.t.sol` (mock MLE
-///         verdict=true, real 103/50/56-limb strict binding), but carries NO test functions so the
+///         verdict=true, real 111/50/56-limb strict binding), but carries NO test functions so the
 ///         existing suite is not re-run when these new suites compile.
 abstract contract CloseSettlementBase is Test {
     ChannelSettlementVerifier internal verifier;
@@ -133,6 +133,16 @@ abstract contract CloseSettlementBase is Test {
     function unfreezeFromManager(uint32 channelId, uint64 generation) external {
         require(_testFrozenExitGeneration[channelId] == generation, "wrong generation");
         delete _testFrozenExitGeneration[channelId];
+    }
+
+    /// Hunt-2 T1-1: the Manager asks again at finalization and before a late replacement.
+    function hasSignedHeadBacking(address manager_, uint32 channelId, bytes32, bytes32, bool requireCurrent)
+        external
+        view
+        returns (bool)
+    {
+        return manager_.code.length != 0 && channelId == uint32(CHANNEL_ID) && _testBackingAvailable
+            && (!requireCurrent || _testBackingCurrent);
     }
 
     function requireSignedHeadBacking(uint32 channelId, bytes32, bytes32) external view {
@@ -279,7 +289,8 @@ abstract contract CloseSettlementBase is Test {
             intent,
             manager.registeredMemberSetCommitment(),
             manager.activeMemberCount(),
-            uint32(manager.activeDelegateCount())
+            uint32(manager.activeDelegateCount()),
+            manager.deploymentDigest()
         );
     }
 
@@ -294,7 +305,11 @@ abstract contract CloseSettlementBase is Test {
     {
         return
             this._closeProofCd(
-                intent, manager.registeredMemberSetCommitment(), manager.activeMemberCount(), delegateCount
+                intent,
+                manager.registeredMemberSetCommitment(),
+                manager.activeMemberCount(),
+                delegateCount,
+                manager.deploymentDigest()
             );
     }
 
@@ -304,17 +319,25 @@ abstract contract CloseSettlementBase is Test {
         returns (bytes memory)
     {
         return this._closeProofCd(
-            intent, m.registeredMemberSetCommitment(), m.activeMemberCount(), uint32(m.activeDelegateCount())
+            intent,
+            m.registeredMemberSetCommitment(),
+            m.activeMemberCount(),
+            uint32(m.activeDelegateCount()),
+            m.deploymentDigest()
         );
     }
 
     /// External so `intent` is read from CALLDATA — builds the 17-field `CloseProofFields` from a
     /// calldata struct, staying within the via-IR stack budget (mirrors the manager harness).
+    /// `deployment` is the deployment digest laid out in limbs 103..111 (hunt-2 T1-7): the
+    /// callers above pass the target Manager's own `deploymentDigest()`, which is what its
+    /// `_runCloseVerify` injects, so a proof built here is one a head of THAT deployment gives.
     function _closeProofCd(
         ChannelSettlementManager.CloseIntent calldata intent,
         bytes32 memberSetCommitment,
         uint8 memberCount,
-        uint32 delegateCount
+        uint32 delegateCount,
+        bytes32 deployment
     ) external view returns (bytes memory) {
         uint256[] memory limbs = verifier.expectedCloseLimbs(
             CloseProofFields({
@@ -339,7 +362,8 @@ abstract contract CloseSettlementBase is Test {
                 memberCount: memberCount,
                 // B-2: `minDelegateCount` is only the FLOOR predicate input; the limb-94 VALUE laid out
                 // in the vector is the explicit second argument below.
-                minDelegateCount: delegateCount
+                minDelegateCount: delegateCount,
+                deployment: deployment
             }),
             delegateCount
         );

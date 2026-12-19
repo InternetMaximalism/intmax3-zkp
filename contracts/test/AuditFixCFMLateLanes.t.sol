@@ -191,14 +191,18 @@ contract AuditFixCFMLateLanesTest is LateDepositLifecycleTest {
 
     // ── Immunefi #105082: payee without a slot in the closed head ───────────────────────────
 
-    /// 67-limb v2 late-incoming statement: limbs 0..57 as v1, then the member-set commitment of
-    /// the signed head the recipient binding opens (zero = the closed head), then version 2.
-    function _incomingPiV2(bytes32 h1, bytes32 headMemberSet, bytes32 nf, address recipient, uint64 amount)
-        internal
-        view
-        returns (uint256[] memory pi)
-    {
-        pi = new uint256[](67);
+    /// 75-limb v3 late-incoming statement: limbs 0..57 as v1, then the member-set commitment of
+    /// the signed head the recipient binding opens (zero = the closed head), then version 3, then
+    /// the deployment digest that signed head names (zero = the closed head; hunt-2 T1-7).
+    function _incomingPiV3(
+        bytes32 h1,
+        bytes32 headMemberSet,
+        bytes32 headDeployment,
+        bytes32 nf,
+        address recipient,
+        uint64 amount
+    ) internal view returns (uint256[] memory pi) {
+        pi = new uint256[](75);
         pi[0] = uint32(CHANNEL_ID);
         _word(pi, 1, manager.finalizedCloseIntentDigest());
         _word(pi, 9, h1);
@@ -212,44 +216,61 @@ contract AuditFixCFMLateLanesTest is LateDepositLifecycleTest {
         pi[56] = amount >> 32;
         pi[57] = uint32(amount);
         _word(pi, 58, headMemberSet);
+        pi[66] = 3;
+        _word(pi, 67, headDeployment);
+    }
+
+    /// The pre-fix 67-limb v2 statement (signed head without a deployment), for the refusal tests.
+    function _legacyIncomingPiV2(bytes32 h1, bytes32 headMemberSet, bytes32 nf, address recipient, uint64 amount)
+        internal
+        view
+        returns (uint256[] memory pi)
+    {
+        uint256[] memory v3 = _incomingPiV3(h1, headMemberSet, bytes32(0), nf, recipient, amount);
+        pi = new uint256[](67);
+        for (uint256 i; i < 66; ++i) pi[i] = v3[i];
         pi[66] = 2;
     }
 
     /// The frozen payment of the report: the payee's slot exists only in H1(v3), a head all
     /// members signed but that could never be backed. A v1 statement can only name the closed
-    /// H1 (and no proof exists for the payee under it); a v2 statement names H1(v3) together
-    /// with the member set that signed it, which L1 pins to the channel's registered set.
+    /// H1 (and no proof exists for the payee under it); a v3 statement names H1(v3) together
+    /// with the member set that signed it, which L1 pins to the channel's registered set, and
+    /// the deployment that head was signed for, which L1 pins to its own (hunt-2 T1-7).
     function test_105082_payeeOfASignedButNeverBackedHeadIsPaidThroughTheSignedHeadBinding() external {
         bytes32 h1v3 = keccak256("H1 of the signed head the delegate joined on");
         bytes32 registered = registry.channelMemberSetCommitment(uint32(CHANNEL_ID));
+        bytes32 here = materializer.deploymentDigest();
         assertTrue(registered != bytes32(0));
+        assertTrue(here != bytes32(0));
         assertTrue(h1v3 != manager.finalizedBalanceStateH1());
         bytes32 nf = keccak256("S's finalized payment to the delegate");
 
         // v1 cannot carry another head's H1 (this is the freeze as reported).
         uint256[] memory v1 = new uint256[](59);
         {
-            uint256[] memory full = _incomingPiV2(h1v3, bytes32(0), nf, delegate, 30);
+            uint256[] memory full = _incomingPiV3(h1v3, bytes32(0), bytes32(0), nf, delegate, 30);
             for (uint256 i; i < 58; ++i) v1[i] = full[i];
             v1[58] = 1;
         }
         vm.expectRevert(CloseFundingMaterializer.InvalidLateIncoming.selector);
         materializer.claimLateIncoming(manager, abi.encode(v1));
 
-        // v2 without a signed-head authority is the closed-head form: same refusal.
-        bytes memory closedForm = abi.encode(_incomingPiV2(h1v3, bytes32(0), nf, delegate, 30));
+        // v3 without a signed-head authority is the closed-head form: same refusal.
+        bytes memory closedForm = abi.encode(_incomingPiV3(h1v3, bytes32(0), bytes32(0), nf, delegate, 30));
         vm.expectRevert(CloseFundingMaterializer.InvalidLateIncoming.selector);
         materializer.claimLateIncoming(manager, closedForm);
 
-        // v2 signed by some other key set (a third party's own keys): refused.
+        // v3 signed by some other key set (a third party's own keys): refused.
         bytes memory foreignSigners =
-            abi.encode(_incomingPiV2(h1v3, keccak256("not the registered member set"), nf, delegate, 30));
+            abi.encode(_incomingPiV3(h1v3, keccak256("not the registered member set"), here, nf, delegate, 30));
         vm.expectRevert(CloseFundingMaterializer.InvalidLateIncoming.selector);
         materializer.claimLateIncoming(manager, foreignSigners);
         assertFalse(materializer.lateReceiveNullifierUsed(uint32(CHANNEL_ID), nf));
 
-        // v2 signed by the registered member set: paid to the payee the signed head names.
-        materializer.claimLateIncoming(manager, abi.encode(_incomingPiV2(h1v3, registered, nf, delegate, 30)));
+        // v3 signed by the registered member set for this deployment: paid to the payee the
+        // signed head names.
+        materializer.claimLateIncoming(manager, abi.encode(_incomingPiV3(h1v3, registered, here, nf, delegate, 30)));
         assertEq(manager.withdrawalCredits(0, delegate), 30);
         assertEq(manager.lateIncomingFundAmount(0), 30);
         manager.pullChannelFunds();
@@ -259,41 +280,135 @@ contract AuditFixCFMLateLanesTest is LateDepositLifecycleTest {
         assertEq(delegate.balance, 30);
 
         // One payment, one payout: neither form can claim it again.
-        bytes memory again = abi.encode(_incomingPiV2(h1v3, registered, nf, delegate, 30));
+        bytes memory again = abi.encode(_incomingPiV3(h1v3, registered, here, nf, delegate, 30));
         vm.expectRevert(CloseFundingMaterializer.InvalidLateIncoming.selector);
         materializer.claimLateIncoming(manager, again);
     }
 
-    /// The v2 layout keeps the closed-head form (zero authority, closed H1) and every other v1
-    /// rule: version, length, canonical limbs, start, finalized anchor, nullifier.
-    function test_105082_v2ClosedHeadFormAndShapeRules() external {
+    /// Hunt-2 T1-7, late lane (S3 A-d). The registered member set alone does not name a
+    /// deployment: the same keys registered for the same channel id on another Rollup or chain
+    /// have the same IMCM, and a head they signed THERE (other slots, other exit addresses) used
+    /// to be accepted here as this channel's recipient authority. A signed-head statement must
+    /// now carry this Materializer's own deployment digest.
+    function test_T1_7_signedHeadOfAnotherDeploymentIsNotLateClaimAuthority() external {
+        bytes32 h1 = keccak256("H1 of a head the same keys signed on another deployment");
+        bytes32 registered = registry.channelMemberSetCommitment(uint32(CHANNEL_ID));
+        bytes32 here = materializer.deploymentDigest();
+        bytes32 nf = keccak256("a finalized payment to this channel");
+        // What `DeploymentDigest.ofRollup` gives for another Rollup on a public chain: any other value.
+        bytes32 elsewhere = keccak256(abi.encodePacked(bytes4(0x494d4450), uint256(1), address(0x1111)));
+        assertTrue(elsewhere != here);
+
+        // Registered member set, another deployment's digest: refused.
+        bytes memory foreign = abi.encode(_incomingPiV3(h1, registered, elsewhere, nf, delegate, 30));
+        vm.expectRevert(CloseFundingMaterializer.InvalidLateIncoming.selector);
+        materializer.claimLateIncoming(manager, foreign);
+
+        // Registered member set, NO deployment (all-zero limbs 67..75): refused. A signed head
+        // always names one; zero is the closed-head marker and never a deployment.
+        bytes memory unnamed = abi.encode(_incomingPiV3(h1, registered, bytes32(0), nf, delegate, 30));
+        vm.expectRevert(CloseFundingMaterializer.InvalidLateIncoming.selector);
+        materializer.claimLateIncoming(manager, unnamed);
+
+        // One limb of the digest off: refused (all eight limbs are compared).
+        uint256[] memory oneLimbOff = _incomingPiV3(h1, registered, here, nf, delegate, 30);
+        oneLimbOff[74] ^= 1;
+        vm.expectRevert(CloseFundingMaterializer.InvalidLateIncoming.selector);
+        materializer.claimLateIncoming(manager, abi.encode(oneLimbOff));
+        oneLimbOff[74] ^= 1;
+        oneLimbOff[67] ^= 1;
+        vm.expectRevert(CloseFundingMaterializer.InvalidLateIncoming.selector);
+        materializer.claimLateIncoming(manager, abi.encode(oneLimbOff));
+
+        // The pre-fix 67-limb v2 statement (registered member set, no deployment field at all):
+        // refused. This is the statement the gap was open for.
+        bytes memory legacy = abi.encode(_legacyIncomingPiV2(h1, registered, nf, delegate, 30));
+        vm.expectRevert(CloseFundingMaterializer.InvalidLateIncoming.selector);
+        materializer.claimLateIncoming(manager, legacy);
+        // ... also in its closed-head form: the v2 layout is gone, not only its signed-head branch.
+        bytes memory legacyClosed = abi.encode(
+            _legacyIncomingPiV2(manager.finalizedBalanceStateH1(), bytes32(0), nf, delegate, 30)
+        );
+        vm.expectRevert(CloseFundingMaterializer.InvalidLateIncoming.selector);
+        materializer.claimLateIncoming(manager, legacyClosed);
+
+        // Nothing was consumed or credited by the refusals.
+        assertFalse(materializer.lateReceiveNullifierUsed(uint32(CHANNEL_ID), nf));
+        assertEq(manager.withdrawalCredits(0, delegate), 0);
+        assertEq(manager.lateIncomingFundAmount(0), 0);
+
+        // Not vacuous: the same statement with this deployment's digest is paid.
+        materializer.claimLateIncoming(manager, abi.encode(_incomingPiV3(h1, registered, here, nf, delegate, 30)));
+        assertEq(manager.withdrawalCredits(0, delegate), 30);
+    }
+
+    /// The Materializer's digest is the digest of ITS Rollup, computed by the shared library.
+    /// This suite runs on the local devnet chain id, where every deployment shares one digest.
+    function test_T1_7_materializerDeploymentDigestIsItsRollups() external view {
+        assertEq(block.chainid, 31337);
+        assertEq(
+            materializer.deploymentDigest(),
+            keccak256(abi.encodePacked(bytes4(0x494d4450), uint256(31337), address(0))),
+            "D(31337, any) = keccak(IMDP || chain id || zero address)"
+        );
+        assertEq(
+            materializer.deploymentDigest(), 0xd29ada7b3e2aef9da667109027521778e4f3b9f59ede9d1816039f6e2f4fb0f1
+        );
+    }
+
+    /// The v3 layout keeps the closed-head form (zero authority, zero deployment, closed H1) and
+    /// every other v1 rule: version, length, canonical limbs, start, finalized anchor, nullifier.
+    function test_105082_v3ClosedHeadFormAndShapeRules() external {
         bytes32 closedH1 = manager.finalizedBalanceStateH1();
         bytes32 registered = registry.channelMemberSetCommitment(uint32(CHANNEL_ID));
+        bytes32 here = materializer.deploymentDigest();
+
+        // Closed-head form with a NONZERO deployment block: refused. The two blocks travel
+        // together, so a statement has exactly one reading.
+        bytes memory mixed =
+            abi.encode(_incomingPiV3(closedH1, bytes32(0), here, keccak256("closed form"), alice, 5));
+        vm.expectRevert(CloseFundingMaterializer.InvalidLateIncoming.selector);
+        materializer.claimLateIncoming(manager, mixed);
+
         materializer.claimLateIncoming(
-            manager, abi.encode(_incomingPiV2(closedH1, bytes32(0), keccak256("closed form"), alice, 5))
+            manager, abi.encode(_incomingPiV3(closedH1, bytes32(0), bytes32(0), keccak256("closed form"), alice, 5))
         );
         assertEq(manager.withdrawalCredits(0, alice), 5);
 
-        uint256[] memory pi = _incomingPiV2(keccak256("signed head"), registered, keccak256("shape"), delegate, 5);
+        uint256[] memory pi =
+            _incomingPiV3(keccak256("signed head"), registered, here, keccak256("shape"), delegate, 5);
         pi[66] = 1;
         vm.expectRevert(CloseFundingMaterializer.InvalidLateIncoming.selector);
         materializer.claimLateIncoming(manager, abi.encode(pi));
-        pi[66] = 3;
+        pi[66] = 2;
         vm.expectRevert(CloseFundingMaterializer.InvalidLateIncoming.selector);
         materializer.claimLateIncoming(manager, abi.encode(pi));
-        pi[66] = 2;
+        pi[66] = 4;
+        vm.expectRevert(CloseFundingMaterializer.InvalidLateIncoming.selector);
+        materializer.claimLateIncoming(manager, abi.encode(pi));
+        pi[66] = 3;
         pi[60] = uint256(1) << 32;
         vm.expectRevert(CloseFundingMaterializer.InvalidLateIncoming.selector);
         materializer.claimLateIncoming(manager, abi.encode(pi));
         pi[60] = uint32(uint256(registered) >> (224 - 32 * 2));
+        // A non-canonical deployment limb is refused by the same range rule.
+        uint256 limb70 = pi[70];
+        pi[70] = limb70 + (uint256(1) << 32);
+        vm.expectRevert(CloseFundingMaterializer.InvalidLateIncoming.selector);
+        materializer.claimLateIncoming(manager, abi.encode(pi));
+        pi[70] = limb70;
         _word(pi, 17, keccak256("not a start"));
         vm.expectRevert(CloseFundingMaterializer.InvalidLateIncoming.selector);
         materializer.claimLateIncoming(manager, abi.encode(pi));
         _word(pi, 17, INITIAL);
-        uint256[] memory truncated = new uint256[](66);
-        for (uint256 i; i < 66; ++i) truncated[i] = pi[i];
+        uint256[] memory truncated = new uint256[](74);
+        for (uint256 i; i < 74; ++i) truncated[i] = pi[i];
         vm.expectRevert(CloseFundingMaterializer.InvalidLateIncoming.selector);
         materializer.claimLateIncoming(manager, abi.encode(truncated));
+        uint256[] memory extended = new uint256[](76);
+        for (uint256 i; i < 75; ++i) extended[i] = pi[i];
+        vm.expectRevert(CloseFundingMaterializer.InvalidLateIncoming.selector);
+        materializer.claimLateIncoming(manager, abi.encode(extended));
         materializer.claimLateIncoming(manager, abi.encode(pi));
         assertEq(manager.withdrawalCredits(0, delegate), 5);
     }

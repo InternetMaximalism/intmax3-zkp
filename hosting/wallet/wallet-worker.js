@@ -52,6 +52,11 @@ const CALLS = {
   // B-1b: `recipient` (the user's L1/MetaMask address) is REQUIRED - it becomes the slot's
   // cosigner-signed leaf-bound exit address (the delegate's only payout binding).
   genesisContribution: (a) => wasm.wallet_genesis_contribution(BigInt(a.balance), a.recipient),
+  // hunt-2 T1-7: bind this session to one deployment (L1 chain id + IntmaxRollup address) before
+  // a genesis signature. The page passes the values it verified with its own L1 provider, never
+  // ones read from the state it is about to have signed. After an import the session is already
+  // pinned to the deployment of its first verified head.
+  setDeployment: (a) => wasm.wallet_set_deployment(String(a.chainId), a.rollup),
   signState: (a) => wasm.wallet_sign_state(a.slot, a.stateJson),
   // Co-signer sessions only: the wasm refuses a full snapshot for a delegate slot.
   importChannel: (a) => wasm.wallet_import_channel(a.snapshotJson),

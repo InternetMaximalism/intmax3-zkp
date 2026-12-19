@@ -205,16 +205,26 @@ fn binding_over(
     w
 }
 
-/// Native mirror of `CloseFundingMaterializer._requireLateRecipientHead` (statement v2).
+/// Native mirror of `CloseFundingMaterializer._requireLateRecipientHead` (statement v3).
+///
+/// hunt-2 T1-7: `l1_deployment` is the materializer's immutable deployment digest. In
+/// signed-head mode limbs 67..75 must equal it; in closed-head mode they must be zero.
 fn l1_recipient_head_rule(
     statement: &[u64],
     finalized_balance_state_h1: Bytes32,
     registered_member_set: Bytes32,
+    l1_deployment: Bytes32,
 ) -> bool {
     let pis = LateIncomingPublicInputs::from_u64_slice(statement).expect("canonical statement");
+    let deployment_limbs = Bytes32::from_u64_slice(&statement[67..75]).expect("u32 limbs");
     match LateIncomingPublicInputs::signed_head_member_set(statement).expect("canonical") {
-        None => pis.final_balance_state_h1 == finalized_balance_state_h1,
-        Some(member_set) => member_set == registered_member_set,
+        None => {
+            deployment_limbs == Bytes32::default()
+                && pis.final_balance_state_h1 == finalized_balance_state_h1
+        }
+        Some(member_set) => {
+            member_set == registered_member_set && deployment_limbs == l1_deployment
+        }
     }
 }
 
@@ -630,7 +640,7 @@ fn immunefi_105082_payment_to_a_delegate_of_an_unbacked_signed_head_is_claimable
     );
     let late_vd = late.data.verifier_data();
     println!(
-        "MEASURE late_incoming_circuit v2 degree=2^{} public_inputs={} (binding 2^{}, signed head 2^{})",
+        "MEASURE late_incoming_circuit v3 degree=2^{} public_inputs={} (binding 2^{}, signed head 2^{})",
         late.data.common.degree_bits(),
         late.data.common.num_public_inputs,
         binding_circuit.data.common.degree_bits(),
@@ -641,7 +651,7 @@ fn immunefi_105082_payment_to_a_delegate_of_an_unbacked_signed_head_is_claimable
     // too, with the same keys, and the padded degrees are compared.
     let (gates, signed_head_gates) = late.gate_counts();
     println!(
-        "MEASURE late_incoming_circuit builder gates before build: v2={gates}, signed-head \
+        "MEASURE late_incoming_circuit builder gates before build: v3={gates}, signed-head \
          branch={signed_head_gates}; version-1 shape degree=2^{}",
         version_1_shape_degree_bits(
             &receive.balance_vd,
@@ -682,11 +692,22 @@ fn immunefi_105082_payment_to_a_delegate_of_an_unbacked_signed_head_is_claimable
     late.data.verify(claim.clone()).expect("verify");
     let limbs = claim.public_inputs.to_u64_vec();
     let statement = LateIncomingPublicInputs::from_u64_slice(&limbs).unwrap();
-    assert_eq!(limbs[66], 2);
+    assert_eq!(limbs.len(), 75);
+    assert_eq!(limbs[66], 3);
     assert_eq!(
         LateIncomingPublicInputs::signed_head_member_set(&limbs).unwrap(),
         Some(registered)
     );
+    // hunt-2 T1-7: the statement names the deployment of the signed head (limbs 67..75); the
+    // fixture head lives on the devnet deployment, which is L1's here.
+    let l1_deployment = crate::common::channel::devnet_deployment();
+    assert_eq!(v3_state.deployment, l1_deployment);
+    assert_eq!(v3_pis.deployment, l1_deployment);
+    assert_eq!(
+        LateIncomingPublicInputs::signed_head_deployment(&limbs).unwrap(),
+        Some(l1_deployment)
+    );
+    assert_eq!(limbs[67..75], l1_deployment.to_u64_vec()[..]);
     assert_eq!(statement.channel_id as u64, channel);
     assert_eq!(statement.final_balance_state_h1, h1_v3);
     assert_eq!(statement.recipient, del_address());
@@ -696,8 +717,13 @@ fn immunefi_105082_payment_to_a_delegate_of_an_unbacked_signed_head_is_claimable
         statement.receive_nullifier,
         receive.witness.update_private_state.nullifier
     );
-    assert!(l1_recipient_head_rule(&limbs, h1_v1, registered));
-    // Every signed-head limb and the version are authenticated by the proof.
+    assert!(l1_recipient_head_rule(
+        &limbs,
+        h1_v1,
+        registered,
+        l1_deployment
+    ));
+    // Every signed-head limb, the version and the deployment word are authenticated by the proof.
     for offset in 58..LATE_INCOMING_PUBLIC_INPUTS_LEN {
         let mut forged = claim.clone();
         forged.public_inputs[offset] += F::ONE;
@@ -712,15 +738,83 @@ fn immunefi_105082_payment_to_a_delegate_of_an_unbacked_signed_head_is_claimable
         .expect("closed-head mode needs no signed-head proof");
     late.data.verify(closed_mode.clone()).expect("verify");
     let closed_limbs = closed_mode.public_inputs.to_u64_vec();
-    assert_eq!(closed_limbs[66], 2);
+    assert_eq!(closed_limbs[66], 3);
     assert_eq!(closed_limbs[58..66], [0u64; 8]);
+    assert_eq!(
+        closed_limbs[67..75],
+        [0u64; 8],
+        "no deployment word in closed-head mode"
+    );
     assert_eq!(
         LateIncomingPublicInputs::signed_head_member_set(&closed_limbs).unwrap(),
         None
     );
+    assert_eq!(
+        LateIncomingPublicInputs::signed_head_deployment(&closed_limbs).unwrap(),
+        None
+    );
     assert_eq!(closed_limbs[..58], limbs[..58], "same statement otherwise");
-    assert!(!l1_recipient_head_rule(&closed_limbs, h1_v1, registered));
-    assert!(l1_recipient_head_rule(&closed_limbs, h1_v3, registered));
+    assert!(!l1_recipient_head_rule(
+        &closed_limbs,
+        h1_v1,
+        registered,
+        l1_deployment
+    ));
+    assert!(l1_recipient_head_rule(
+        &closed_limbs,
+        h1_v3,
+        registered,
+        l1_deployment
+    ));
+
+    // 2b. hunt-2 T1-7: A SIGNED HEAD OF ANOTHER DEPLOYMENT. The same registered co-signers, with
+    //     the same keys and the same channel id, signed this very balance state on another
+    //     Rollup. Its member-set commitment is the registered one (IMCM is a hash of keys), its
+    //     H1 is the one Del's binding opens, and under statement version 2 that was all L1 saw.
+    //     The proof exists; its statement names the other deployment, and L1 refuses it.
+    let other_deployment = crate::common::channel::deployment_digest(
+        1,
+        Address::from_u32_slice(&[0x1111_1111; 5]).unwrap(),
+    );
+    let mut foreign_state = v3_state.clone();
+    foreign_state.deployment = other_deployment;
+    let foreign_state = foreign_state.with_computed_digest();
+    assert_ne!(foreign_state.digest, v3_state.digest);
+    let foreign_proof = signed_head_proof(&foreign_state, &keys);
+    let foreign_claim = late
+        .prove_with_signed_head(
+            &receive.witness,
+            &del_binding,
+            &receive.extended,
+            &foreign_proof,
+        )
+        .expect("a true statement about a head of the other deployment");
+    late.data.verify(foreign_claim.clone()).expect("verify");
+    let foreign_limbs = foreign_claim.public_inputs.to_u64_vec();
+    assert_eq!(
+        LateIncomingPublicInputs::signed_head_member_set(&foreign_limbs).unwrap(),
+        Some(registered),
+        "the member set alone does not tell the two deployments apart"
+    );
+    assert_eq!(
+        foreign_limbs[..67],
+        limbs[..67],
+        "identical up to the deployment word"
+    );
+    assert_eq!(
+        LateIncomingPublicInputs::signed_head_deployment(&foreign_limbs).unwrap(),
+        Some(other_deployment)
+    );
+    assert!(
+        !l1_recipient_head_rule(&foreign_limbs, h1_v1, registered, l1_deployment),
+        "a head signed on another deployment is not late-claim authority here"
+    );
+    assert!(l1_recipient_head_rule(
+        &foreign_limbs,
+        h1_v1,
+        registered,
+        other_deployment
+    ));
 
     // 3. The relaxed L1 branch cannot be reached without a verified signed head. (a) Mode bit set,
     //    dummy proof.
@@ -837,7 +931,12 @@ fn immunefi_105082_payment_to_a_delegate_of_an_unbacked_signed_head_is_claimable
         LateIncomingPublicInputs::signed_head_member_set(&forged_limbs).unwrap(),
         Some(registered_member_set(colluders))
     );
-    assert!(!l1_recipient_head_rule(&forged_limbs, h1_v1, registered));
+    assert!(!l1_recipient_head_rule(
+        &forged_limbs,
+        h1_v1,
+        registered,
+        l1_deployment
+    ));
     //    Nor can they attach the genuine v3 proof (registered commitment) to their binding ...
     assert!(
         refused(&late_vd, || late.prove_unchecked(

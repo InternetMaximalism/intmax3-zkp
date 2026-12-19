@@ -68,6 +68,29 @@ test('a signed bundle is stored on the peer and acknowledged', async () => {
   assert.equal(await replica.ensureReplicated(7, 'test'), true);
 });
 
+test('pending inter-channel credits are shipped with the channel and never deleted on the standby', async () => {
+  // hunt-2 T1-5: between the source's debit and the destination's import the package is the
+  // destination's copy of the signed debit; a standby without it could not import the credit.
+  replica.configure({ selfUrl: SELF, peers: [{ url: PEER }], log: { error() {} } });
+  const stem = 'ab'.repeat(32);
+  const pending = path.join(WORK, 'ch7', 'pending_inter_credits');
+  fs.mkdirSync(pending, { recursive: true });
+  fs.writeFileSync(path.join(pending, `${stem}.json`), JSON.stringify({ magic: 'INTMAX_PENDING_INTER_CREDIT' }));
+  fs.writeFileSync(path.join(pending, `${stem}.handoff.json`), JSON.stringify({ sourceChannelId: 8 }));
+  fs.writeFileSync(path.join(pending, `${stem}.json.tmp-1-2`), 'torn write');
+  const r = await replica.replicate(7, 'pending credit', { sync: true });
+  assert.deepEqual(r.acked, [PEER]);
+  const held = path.join(process.env.INTMAX_REPLICA_ROOT, replica.hostKey(SELF), 'ch7', 'pending_inter_credits');
+  assert.deepEqual(fs.readdirSync(held).sort(), [`${stem}.handoff.json`, `${stem}.json`]);
+  assert.equal(fs.statSync(path.join(held, `${stem}.json`)).mode & 0o777, 0o600);
+  // The sender imports the credit and retires its files; the standby keeps its copy (the import
+  // is idempotent, so a stale package there is retired by the replay ledger after a failover).
+  fs.rmSync(pending, { recursive: true });
+  const after = await replica.replicate(7, 'credit imported', { sync: true });
+  assert.deepEqual(after.acked, [PEER]);
+  assert.deepEqual(fs.readdirSync(held).sort(), [`${stem}.handoff.json`, `${stem}.json`]);
+});
+
 test('a bundle with a wrong signature, a tampered file or a stale generation is refused', async () => {
   replica.configure({ selfUrl: PEER, peers: [{ url: SELF }], log: { error() {} } });
   const body = JSON.parse(posted[0].init.body);

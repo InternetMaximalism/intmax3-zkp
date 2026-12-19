@@ -132,18 +132,27 @@ function harness({ response = 'cancel', run }) {
   return { ctx, signals, runs, alerts, logs, state, actions };
 }
 const EVENT = { blockNumber: 91, txHash: '0xstale' };
+// hunt-2 T1-2: every round also asks whether our newest head can REPLACE the stale close. In the
+// cancel scenarios below it cannot (its block is not posted), which the CLI reports before proving.
+const NOT_BACKABLE = () => Object.assign(new Error('Command failed: channel_member'), {
+  stderr: 'close-head-refusal: {"code":"LatestHeadNotBackable","head":"0x00","epoch":7,"stateVersion":13,"reason":"an inter-channel debit"}\nerror: not backable\n',
+});
+const cancels = (h) => h.runs.filter((command) => command === 'cancel-close');
 
 test('a cancel the Manager defers is not retried by the chain watcher: it resumes once, at the named time', async (t) => {
   const start = 1_700_000_000_000;
   t.mock.timers.enable({ apis: ['Date'], now: start });
   const notBefore = start / 1000 + 3600;
   let admit = false;
-  const h = harness({ run: (command) => { if (command === 'cancel-close' && !admit) throw TOO_EARLY(notBefore); } });
+  const h = harness({ response: 'cancel', run: (command) => {
+    if (command === 'close') throw NOT_BACKABLE();
+    if (command === 'cancel-close' && !admit) throw TOO_EARLY(notBefore);
+  } });
 
   // The handler returns normally: a throw would wedge the watcher cursor and re-run the heavy CLI
   // on every poll for an hour.
   await close.onCloseIntentObserved(EVENT, h.ctx);
-  assert.deepEqual(h.runs, ['cancel-close']);
+  assert.deepEqual(h.runs, ['cancel-close', 'close'], 'cancel deferred, then the (refused, proof-free) replace check');
   assert.equal(h.state.staleCloseDeferred.retryAt, notBefore);
   assert.equal(h.state.staleCloseDeferred.closeIntentDigest, DIGEST);
   assert.deepEqual(h.alerts, ['STALE_CLOSE_DETECTED', 'STALE_CLOSE_CANCEL_DEFERRED']);
@@ -154,46 +163,50 @@ test('a cancel the Manager defers is not retried by the chain watcher: it resume
   for (let i = 0; i < 5; i += 1) await close.resumeDeferredStaleClose({ source: 'timer' }, h.ctx);
   t.mock.timers.setTime(start + 3599_000);
   await close.resumeDeferredStaleClose({ source: 'timer' }, h.ctx);
-  assert.deepEqual(h.runs, ['cancel-close'], 'no CLI run before notBefore');
+  assert.equal(h.runs.length, 2, 'no CLI run before notBefore');
 
   // At the time, but L1 time still trails the wall clock: refused once more, re-deferred by a
   // minimum interval instead of re-running on every tick.
   t.mock.timers.setTime(start + 3600_000);
   await close.resumeDeferredStaleClose({ source: 'timer' }, h.ctx);
-  assert.deepEqual(h.runs, ['cancel-close', 'cancel-close']);
+  assert.deepEqual(cancels(h), ['cancel-close', 'cancel-close']);
   assert.equal(h.state.staleCloseDeferred.retryAt, notBefore + 30);
   await close.resumeDeferredStaleClose({ source: 'timer' }, h.ctx);
-  assert.equal(h.runs.length, 2);
+  assert.equal(cancels(h).length, 2);
   assert.deepEqual(h.alerts, ['STALE_CLOSE_DETECTED', 'STALE_CLOSE_CANCEL_DEFERRED'], 'one deferral alert');
 
   // Admitted: the saved proof is submitted, the deferral is cleared, the state machine advances.
   admit = true;
   t.mock.timers.setTime(start + 3630_000);
   await close.resumeDeferredStaleClose({ source: 'timer' }, h.ctx);
-  assert.deepEqual(h.runs, ['cancel-close', 'cancel-close', 'cancel-close']);
+  assert.deepEqual(cancels(h), ['cancel-close', 'cancel-close', 'cancel-close']);
   assert.equal(h.state.staleCloseDeferred, null);
   assert.deepEqual(h.signals, ['close_submitted', 'cancelled']);
   assert.deepEqual([...h.actions.values()], ['ok']);
+  const runsWhenDone = h.runs.length;
   await close.resumeDeferredStaleClose({ source: 'timer' }, h.ctx);
-  assert.equal(h.runs.length, 3);
+  assert.equal(h.runs.length, runsWhenDone);
 });
 
 test('a deferred cancel is dropped when that close is no longer the pending one', async (t) => {
   const start = 1_700_000_000_000;
   t.mock.timers.enable({ apis: ['Date'], now: start });
-  const h = harness({ run: (command) => { if (command === 'cancel-close') throw TOO_EARLY(start / 1000 + 3600); } });
+  const h = harness({ response: 'cancel', run: (command) => {
+    if (command === 'close') throw NOT_BACKABLE();
+    if (command === 'cancel-close') throw TOO_EARLY(start / 1000 + 3600);
+  } });
   await close.onCloseIntentObserved(EVENT, h.ctx);
   // Replaced by a newer backed state meanwhile (the honest answer inside the cancel delay).
   h.ctx.pending = { active: true, epoch: 7, stateVersion: 13, closeIntentDigest: `0x${'33'.repeat(32)}` };
   t.mock.timers.setTime(start + 3600_000);
   await close.resumeDeferredStaleClose({ source: 'timer' }, h.ctx);
-  assert.deepEqual(h.runs, ['cancel-close']);
+  assert.deepEqual(cancels(h), ['cancel-close']);
   assert.equal(h.state.staleCloseDeferred, null);
   assert.ok(h.logs.includes('STALE_CLOSE_DEFERRAL_DROPPED'));
 });
 
 test('a close that already had its one cancel is never cancelled again: one replacement attempt instead', async () => {
-  const h = harness({ run: (command) => { if (command === 'cancel-close') throw SPENT(); } });
+  const h = harness({ response: 'cancel', run: (command) => { if (command === 'cancel-close') throw SPENT(); } });
   await close.onCloseIntentObserved(EVENT, h.ctx);
   assert.deepEqual(h.runs, ['cancel-close', 'close'], 'no second cancel; the newer head replaces the stale close');
   assert.ok(h.alerts.includes('STALE_CLOSE_CANCEL_SPENT'));
@@ -202,10 +215,17 @@ test('a close that already had its one cancel is never cancelled again: one repl
   assert.deepEqual([...h.actions.values()], ['ok']);
 });
 
-test('any other failure of the defense still keeps the chain event live for retry', async () => {
-  const h = harness({ run: () => { throw Object.assign(new Error('nonce too low'), { stderr: 'error: nonce too low' }); } });
-  await assert.rejects(close.onCloseIntentObserved(EVENT, h.ctx), /nonce too low/);
-  assert.equal(h.state.staleCloseDeferred, undefined);
-  assert.equal(h.actions.size, 0);
+// hunt-2 J2-01: this used to reject, which stopped the chain watcher at that block and re-ran the
+// failing CLI on every poll. The handler now returns; the timer owns the retry.
+test('any other failure of the defense is retried by the timer, not by wedging the chain watcher', async (t) => {
+  const start = 1_700_000_000_000;
+  t.mock.timers.enable({ apis: ['Date'], now: start });
+  const h = harness({ response: 'cancel', run: () => { throw Object.assign(new Error('nonce too low'), { stderr: 'error: nonce too low' }); } });
+  const outcome = await close.onCloseIntentObserved(EVENT, h.ctx);
+  assert.equal(outcome, undefined, 'the handler returns: the watcher cursor advances');
+  assert.deepEqual(h.runs, ['cancel-close', 'close'], 'both responses were tried once');
+  assert.equal(h.state.staleCloseDeferred.failedRounds, 1);
+  assert.equal(h.state.staleCloseDeferred.retryAt, start / 1000 + 60);
+  assert.equal(h.actions.size, 0, 'the action is released for the timer');
   assert.ok(h.alerts.includes('STALE_CLOSE_RESPONSE_FAILED'));
 });

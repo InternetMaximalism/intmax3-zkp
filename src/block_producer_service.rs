@@ -21,8 +21,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     block_producer::{
-        ProductionBlockProducer, ProductionBlockProducerError, ProductionChannelHead,
-        ProductionDepositRequest,
+        MAX_DEPOSITS_PER_BLOCK, ProductionBlockProducer, ProductionBlockProducerError,
+        ProductionChannelHead, ProductionDepositRequest,
     },
     circuits::validity::block_hash_chain::ext_public_state::ExtendedPublicState,
     close_funding::CloseFundingPlan,
@@ -98,6 +98,14 @@ enum ProductionJournalAction {
         deposit: ProductionDepositRequest,
         timestamp: u64,
     },
+    /// Several consecutive L1 deposits sealed in ONE keyless block (hunt-2 "dust", see
+    /// `ProductionBlockProducer::produce_deposit_batch_block`). A variant added after journal v1
+    /// shipped: a journal that contains it is not readable by a binary older than this variant,
+    /// while every older journal still replays unchanged.
+    PostDepositBatch {
+        deposits: Vec<ProductionDepositRequest>,
+        timestamp: u64,
+    },
     SyncOffchainHeads {
         signed_states: Vec<ChannelState>,
         timestamp: u64,
@@ -145,6 +153,7 @@ impl ProductionJournalAction {
         match self {
             Self::Register { timestamp, .. }
             | Self::PostDeposit { timestamp, .. }
+            | Self::PostDepositBatch { timestamp, .. }
             | Self::SyncOffchainHeads { timestamp, .. }
             | Self::PostInterChannel { timestamp, .. }
             | Self::PostCloseFunding { timestamp, .. }
@@ -356,6 +365,12 @@ pub enum BlockProducerCommand {
         request_id: String,
         deposit: ProductionDepositRequest,
     },
+    /// Seal a run of consecutive L1 deposits in one block (see
+    /// [`BlockProducerService::post_deposit_batch`]).
+    PostDepositBatch {
+        request_id: String,
+        deposits: Vec<ProductionDepositRequest>,
+    },
     SyncOffchainHeads {
         request_id: String,
         signed_states: serde_json::Value,
@@ -417,6 +432,9 @@ pub struct BlockProducerService {
     producer: ProductionBlockProducer,
     prepared_producer: Option<ProductionBlockProducer>,
     poisoned: bool,
+    /// The deployment digest of the Rollup this producer posts to, once pinned
+    /// ([`Self::pin_deployment`]). Process configuration, not journal content.
+    expected_deployment: Option<Bytes32>,
 }
 
 impl BlockProducerService {
@@ -457,7 +475,63 @@ impl BlockProducerService {
             producer,
             prepared_producer,
             poisoned: false,
+            expected_deployment: None,
         })
+    }
+
+    /// Pin the deployment this producer serves: `deployment_digest(L1 chain id, IntmaxRollup)`.
+    ///
+    /// SECURITY (hunt-2 T1-7): a signing block seals the block hash chain with the deployment
+    /// word inside the head its members signed, and `IntmaxRollup` seals with its own digest. A
+    /// head that names another deployment therefore gives a block whose validity proof can
+    /// never be finalized on this Rollup, and every later block is built on it. A registered
+    /// sig-cluster can sign such a head for its own channel, so without this check one cluster
+    /// could stall the producer for every channel. Once pinned, every head that enters the
+    /// journal (registration, block posts, staged exit kits, synced and joined heads) must name
+    /// this deployment. Refuses to pin over a journal that already holds a head of another one.
+    pub fn pin_deployment(&mut self, deployment: Bytes32) -> Result<(), BlockProducerServiceError> {
+        if deployment == Bytes32::default() {
+            return Err(BlockProducerServiceError::InvalidConfiguration(
+                "the producer's deployment digest must be nonzero".into(),
+            ));
+        }
+        for producer in std::iter::once(&self.producer).chain(self.prepared_producer.iter()) {
+            for (channel_id, head_deployment) in producer.channel_head_deployments() {
+                if head_deployment != deployment {
+                    return Err(BlockProducerServiceError::InvalidConfiguration(format!(
+                        "journal head of channel {} names deployment {head_deployment}, this \
+                         producer is configured for {deployment}",
+                        channel_id.as_u64()
+                    )));
+                }
+            }
+        }
+        self.expected_deployment = Some(deployment);
+        Ok(())
+    }
+
+    /// Admission rule for every channel head a request carries (see [`Self::pin_deployment`]).
+    /// A head that names no deployment is refused whether or not one is pinned.
+    fn require_head_deployment(
+        &self,
+        state: &ChannelState,
+    ) -> Result<(), BlockProducerServiceError> {
+        if state.deployment == Bytes32::default() {
+            return Err(BlockProducerServiceError::InvalidRequest(format!(
+                "channel {} head names no deployment",
+                state.channel_id.as_u64()
+            )));
+        }
+        match self.expected_deployment {
+            Some(expected) if state.deployment != expected => {
+                Err(BlockProducerServiceError::InvalidRequest(format!(
+                    "channel {} head names deployment {}, this producer serves {expected}",
+                    state.channel_id.as_u64(),
+                    state.deployment
+                )))
+            }
+            _ => Ok(()),
+        }
     }
 
     pub fn status(&self) -> Result<BlockProducerServiceStatus, BlockProducerServiceError> {
@@ -525,6 +599,12 @@ impl BlockProducerService {
                 deposit,
             } => Ok(BlockProducerCommandResult::Receipt(
                 self.post_deposit(request_id, deposit)?,
+            )),
+            BlockProducerCommand::PostDepositBatch {
+                request_id,
+                deposits,
+            } => Ok(BlockProducerCommandResult::Receipt(
+                self.post_deposit_batch(request_id, deposits)?,
             )),
             BlockProducerCommand::SyncOffchainHeads {
                 request_id,
@@ -615,6 +695,7 @@ impl BlockProducerService {
         snapshot: ChannelSnapshot,
     ) -> Result<BlockProducerReceipt, BlockProducerServiceError> {
         self.ensure_healthy()?;
+        self.require_head_deployment(&snapshot.state)?;
         self.ensure_no_prepared()?;
         validate_request_id(&request_id)?;
         let fingerprint = request_fingerprint("register", &snapshot)?;
@@ -640,6 +721,7 @@ impl BlockProducerService {
         descriptor: InterChannelTransferDescriptor,
     ) -> Result<BlockProducerReceipt, BlockProducerServiceError> {
         self.ensure_healthy()?;
+        self.require_head_deployment(&signed_state)?;
         validate_request_id(&request_id)?;
         let fingerprint = request_fingerprint(
             "postInterChannel",
@@ -1033,12 +1115,52 @@ impl BlockProducerService {
         )
     }
 
+    /// Journal a run of consecutive L1 deposits as ONE keyless block.
+    ///
+    /// SECURITY (hunt-2 "dust"): the same reconciliation as [`Self::post_deposit`], per deposit
+    /// (next index, L1 `depositHashChain` after that exact leaf), so a batch can neither skip nor
+    /// reorder nor invent a deposit; it only decides how many L1 deposits share one producer
+    /// block, which no signed state and no L1 rule fixes. Meant for deposits no channel of this
+    /// producer imports at once: a channel that imports its own deposit still gets a dedicated
+    /// block, whose number its pre-sign exit kit names.
+    pub fn post_deposit_batch(
+        &mut self,
+        request_id: String,
+        deposits: Vec<ProductionDepositRequest>,
+    ) -> Result<BlockProducerReceipt, BlockProducerServiceError> {
+        self.ensure_healthy()?;
+        self.ensure_no_prepared()?;
+        validate_request_id(&request_id)?;
+        if deposits.is_empty() || deposits.len() > MAX_DEPOSITS_PER_BLOCK {
+            return Err(BlockProducerServiceError::InvalidRequest(format!(
+                "deposits must contain 1..={MAX_DEPOSITS_PER_BLOCK} entries, got {}",
+                deposits.len()
+            )));
+        }
+        let fingerprint = request_fingerprint("postDepositBatch", &deposits)?;
+        if let Some(receipt) = self.idempotent_receipt(&request_id, fingerprint)? {
+            return Ok(receipt);
+        }
+        let timestamp = self.next_timestamp()?;
+        self.apply_and_persist(
+            request_id,
+            fingerprint,
+            ProductionJournalAction::PostDepositBatch {
+                deposits,
+                timestamp,
+            },
+        )
+    }
+
     pub fn sync_offchain_heads(
         &mut self,
         request_id: String,
         signed_states: Vec<ChannelState>,
     ) -> Result<BlockProducerReceipt, BlockProducerServiceError> {
         self.ensure_healthy()?;
+        for state in &signed_states {
+            self.require_head_deployment(state)?;
+        }
         self.ensure_no_prepared()?;
         validate_request_id(&request_id)?;
         if signed_states.is_empty() {
@@ -1094,6 +1216,7 @@ impl BlockProducerService {
         signed_state: ChannelState,
     ) -> Result<BlockProducerReceipt, BlockProducerServiceError> {
         self.ensure_healthy()?;
+        self.require_head_deployment(&signed_state)?;
         self.ensure_no_prepared()?;
         validate_request_id(&request_id)?;
         let fingerprint = request_fingerprint("adoptDelegateJoin", &(&record, &signed_state))?;
@@ -1239,6 +1362,79 @@ impl BlockProducerService {
             extended_state_commitment: extended_state_commitment(&entry.result),
             bp_sig_chain: entry.result.bp_sig_chain,
         }))
+    }
+
+    /// The first committed generation after `generation` whose block applied a channel's N-of-N
+    /// signature (it appended a signature event), or `None` when no such block is journaled yet.
+    ///
+    /// SECURITY (hunt-2 T1-6, S2 section X / KI-01): the pre-sign exit kit of a debit head is
+    /// anchored at the extended state right after that debit's block, and L1 attests a backing
+    /// only against a root that ENDS a finalized validity batch
+    /// (`IntmaxRollup.isFinalizedStateRoot`). The validity prover therefore ends every candidate
+    /// at the first such block instead of at the journal head; see
+    /// `ValidityProverService::prove_candidate`.
+    pub fn first_signed_block_anchor_after(
+        &self,
+        generation: u64,
+    ) -> Result<Option<BlockProducerAnchor>, BlockProducerServiceError> {
+        self.ensure_healthy()?;
+        if generation > self.disk.generation {
+            return Ok(None);
+        }
+        let start = usize::try_from(generation).map_err(|_| {
+            BlockProducerServiceError::Journal("journal generation does not fit usize".to_string())
+        })?;
+        let mut prior_chain = match start.checked_sub(1) {
+            Some(index) => self.disk.entries[index].result.bp_sig_chain,
+            None => {
+                let genesis = ProductionBlockProducer::new(&self.disk.supported_user_counts);
+                ProducerHeadSnapshot::capture(&genesis).bp_sig_chain
+            }
+        };
+        for entry in &self.disk.entries[start..] {
+            if entry.result.bp_sig_chain != prior_chain {
+                return Ok(Some(BlockProducerAnchor::from_entry(entry)));
+            }
+            prior_chain = entry.result.bp_sig_chain;
+        }
+        Ok(None)
+    }
+
+    /// The first committed generation after `generation` whose head is block `block_number`, or
+    /// `None` when the journal has not reached that block. Used to cut a validity candidate at a
+    /// bounded number of blocks (hunt-2 E6-2); the root after any block is a valid span end.
+    pub fn first_anchor_at_block_after(
+        &self,
+        generation: u64,
+        block_number: u64,
+    ) -> Result<Option<BlockProducerAnchor>, BlockProducerServiceError> {
+        self.ensure_healthy()?;
+        if generation > self.disk.generation {
+            return Ok(None);
+        }
+        let start = usize::try_from(generation).map_err(|_| {
+            BlockProducerServiceError::Journal("journal generation does not fit usize".to_string())
+        })?;
+        Ok(self.disk.entries[start..]
+            .iter()
+            .find(|entry| entry.result.block_number == block_number)
+            .map(BlockProducerAnchor::from_entry))
+    }
+
+    /// The exact extended public state the journal recorded at a committed generation, for a
+    /// proof that ends before the journal head. `None` for generation zero or an unknown one.
+    pub fn extended_public_state_at_generation(
+        &self,
+        generation: u64,
+    ) -> Result<Option<ExtendedPublicState>, BlockProducerServiceError> {
+        self.ensure_healthy()?;
+        if generation == 0 || generation > self.disk.generation {
+            return Ok(None);
+        }
+        Ok(usize::try_from(generation - 1)
+            .ok()
+            .and_then(|index| self.disk.entries.get(index))
+            .map(|entry| extended_public_state(&entry.result)))
     }
 
     /// Current head in the same historical-anchor format returned by
@@ -1432,6 +1628,7 @@ impl BlockProducerService {
         descriptor: InterChannelTransferDescriptor,
     ) -> Result<BlockProducerReceipt, BlockProducerServiceError> {
         self.ensure_healthy()?;
+        self.require_head_deployment(&proposed_state)?;
         validate_request_id(&request_id)?;
         // A proposal may carry the proposer's own partial signatures; the staged block is
         // identified by the state digest, so every fingerprint is taken over the
@@ -1804,6 +2001,12 @@ fn apply_action(
         ProductionJournalAction::PostDeposit { deposit, timestamp } => {
             producer.produce_deposit_block(deposit, *timestamp)?;
         }
+        ProductionJournalAction::PostDepositBatch {
+            deposits,
+            timestamp,
+        } => {
+            producer.produce_deposit_batch_block(deposits, *timestamp)?;
+        }
         ProductionJournalAction::SyncOffchainHeads { signed_states, .. } => {
             producer.sync_offchain_heads(signed_states)?;
         }
@@ -2114,6 +2317,9 @@ fn fingerprint_for_action(
         ProductionJournalAction::PostDeposit { deposit, .. } => {
             request_fingerprint("postDeposit", deposit)
         }
+        ProductionJournalAction::PostDepositBatch { deposits, .. } => {
+            request_fingerprint("postDepositBatch", deposits)
+        }
         ProductionJournalAction::SyncOffchainHeads { signed_states, .. } => {
             request_fingerprint("syncOffchainHeads", signed_states)
         }
@@ -2202,6 +2408,106 @@ fn extended_public_state(head: &ProducerHeadSnapshot) -> ExtendedPublicState {
 
 fn extended_state_commitment(head: &ProducerHeadSnapshot) -> Bytes32 {
     extended_public_state(head).commitment()
+}
+
+/// One state of a producer journal a signer replayed itself (hunt-2 T1-4): the fields a signer
+/// compares with the Rollup before it accepts a pre-sign exit kit anchored at this state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplayedJournalAnchor {
+    /// Journal generation; the staged (prepared) entry reports `journal generation + 1`.
+    pub generation: u64,
+    /// True for the durable but not yet authoritative entry (an exit-kit staging block or a
+    /// prepared close funding). A pre-sign debit kit is anchored exactly there.
+    pub staged: bool,
+    pub block_number: u64,
+    pub extended_state_commitment: Bytes32,
+    pub block_hash_chain: Bytes32,
+    pub deposit_hash_chain: Bytes32,
+    pub deposit_count: u64,
+    pub channel_reg_hash_chain: Bytes32,
+}
+
+impl ReplayedJournalAnchor {
+    fn of(generation: u64, staged: bool, head: &ProducerHeadSnapshot) -> Self {
+        Self {
+            generation,
+            staged,
+            block_number: head.block_number,
+            extended_state_commitment: extended_state_commitment(head),
+            block_hash_chain: head.block_hash_chain,
+            deposit_hash_chain: head.deposit_hash_chain,
+            deposit_count: head.deposit_count,
+            channel_reg_hash_chain: head.channel_reg_hash_chain,
+        }
+    }
+}
+
+/// Every state of a producer journal after a full hash-chain check and semantic replay from the
+/// journal genesis (N-of-N of every signed sub-block included): generation 0, one anchor per
+/// committed entry in order, then the staged entry if there is one.
+///
+/// SECURITY: this is evidence about the JOURNAL only. Whether the journal is the real chain is
+/// decided by `wallet_core::anchor_exit_kit_root`, which compares these anchors with the Rollup.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplayedJournal {
+    pub tail_hash: Bytes32,
+    pub anchors: Vec<ReplayedJournalAnchor>,
+}
+
+fn replayed_journal_of(
+    disk: &ProductionJournalFile,
+) -> Result<ReplayedJournal, BlockProducerServiceError> {
+    let genesis = ProductionBlockProducer::new(&disk.supported_user_counts);
+    let mut anchors = Vec::with_capacity(disk.entries.len() + 2);
+    anchors.push(ReplayedJournalAnchor::of(
+        0,
+        false,
+        &ProducerHeadSnapshot::capture(&genesis),
+    ));
+    for entry in &disk.entries {
+        anchors.push(ReplayedJournalAnchor::of(
+            entry.generation,
+            false,
+            &entry.result,
+        ));
+    }
+    if let Some(prepared) = &disk.prepared {
+        anchors.push(ReplayedJournalAnchor::of(
+            prepared.generation,
+            true,
+            &prepared.result,
+        ));
+    }
+    Ok(ReplayedJournal {
+        tail_hash: disk.tail_hash,
+        anchors,
+    })
+}
+
+/// Replay a producer journal file WITHOUT taking its lock and without writing anything: the
+/// signer's read of the journal its own balance service runs on, or of a replica it was handed.
+/// The file is replaced by atomic rename (`persist_journal`), so a concurrent writer can only
+/// make this read see the previous or the next complete journal.
+///
+/// SECURITY: the same `verify_and_replay` the service runs at `open`. A journal that fails any
+/// link, fingerprint, signature or replay check yields an error, never a partial anchor list.
+pub fn replay_journal_read_only(
+    journal_path: impl AsRef<Path>,
+) -> Result<ReplayedJournal, BlockProducerServiceError> {
+    let journal_path = journal_path.as_ref();
+    reject_symlink(journal_path, "journal")?;
+    let disk = read_journal(journal_path)?;
+    verify_and_replay(&disk)?;
+    replayed_journal_of(&disk)
+}
+
+impl BlockProducerService {
+    /// The anchors of this (already replayed) journal, in the format of
+    /// [`replay_journal_read_only`].
+    pub fn replayed_journal(&self) -> Result<ReplayedJournal, BlockProducerServiceError> {
+        self.ensure_healthy()?;
+        replayed_journal_of(&self.disk)
+    }
 }
 
 fn read_journal(path: &Path) -> Result<ProductionJournalFile, BlockProducerServiceError> {
@@ -2466,6 +2772,7 @@ mod journal_roundtrip_tests {
             shared_native_nullifier_root: Bytes32::default(),
             unallocated_confirmed_incoming: U256::default(),
             prev_digest: Bytes32::default(),
+            deployment: crate::common::channel::devnet_deployment(),
             digest: Bytes32::default(),
             member_signatures: Vec::new(),
         };

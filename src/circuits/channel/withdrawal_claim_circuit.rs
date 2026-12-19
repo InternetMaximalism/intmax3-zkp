@@ -892,6 +892,7 @@ pub mod test_fixture {
             shared_native_nullifier_root: Bytes32::default(),
             unallocated_confirmed_incoming: U256::zero(),
             prev_digest: Bytes32::default(),
+            deployment: crate::common::channel::devnet_deployment(),
             digest: Bytes32::default(),
             member_signatures: vec![MemberSignature {
                 member_slot: 0,
@@ -1052,6 +1053,7 @@ pub mod test_fixture {
             shared_native_nullifier_root: Bytes32::default(),
             unallocated_confirmed_incoming: U256::zero(),
             prev_digest: Bytes32::default(),
+            deployment: crate::common::channel::devnet_deployment(),
             digest: Bytes32::default(),
             member_signatures: vec![MemberSignature {
                 member_slot: 0,

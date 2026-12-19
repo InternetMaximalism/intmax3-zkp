@@ -19,6 +19,7 @@
 # then starts the relay. Every step skips work already done, so a failed run is re-run as is.
 # Usage (on the host, relay env in ~/relay): REBUILD_ARCHIVE=<name> nohup hosting/wallet/rebuild-public-rollup.sh
 # BASE_STAKE_WEI / POST_STAKE_WEI override Deploy.s.sol's posting bond (0.1 ETH + 0.001 ETH per post).
+# DEPOSIT_FEE_WEI overrides the non-refundable per-deposit fee (0.001 ETH on a public chain, 0 on 31337).
 # RELAY_HOME (default ~/relay), RELAY_SERVICE and RELAY_HEALTH_URL let the rehearsal run this script
 # against its local chain.
 set -euo pipefail
@@ -171,7 +172,7 @@ if ! deployed; then
     forge_broadcast "$STATE/rollup.log" script/Deploy.s.sol || exit 1
 fi
 ROLLUP=$(node -e 'const a=require(process.argv[1]);const t=a.transactions.find(t=>t.contractName==="IntmaxRollup"&&t.transactionType==="CREATE");process.stdout.write(t.contractAddress)' "$ART")
-log "rollup $ROLLUP (base stake $(cast call "$ROLLUP" 'baseStake()(uint256)' --rpc-url "$RPC"), post stake $(cast call "$ROLLUP" 'postStake()(uint256)' --rpc-url "$RPC"))"
+log "rollup $ROLLUP (base stake $(cast call "$ROLLUP" 'baseStake()(uint256)' --rpc-url "$RPC"), post stake $(cast call "$ROLLUP" 'postStake()(uint256)' --rpc-url "$RPC"), deposit fee $(cast call "$ROLLUP" 'depositFee()(uint256)' --rpc-url "$RPC"))"
 
 CHANNELS=${INTMAX_CHANNELS//,/ }
 for ch in $CHANNELS; do
@@ -181,6 +182,13 @@ for ch in $CHANNELS; do
     (cd "$WORK/ch$ch" && INTMAX_CHANNEL=$ch SETUP_BACKING_EMPTY_GENESIS=1 \
       "$REPO/target/release/channel_member" setup-backing "$RPC" "$ROLLUP" > "$STATE/backing-$ch.log" 2>&1) \
       || { tail -20 "$STATE/backing-$ch.log"; exit 1; }
+  elif ! grep -qi "${ROLLUP#0x}" "$WORK/ch$ch/channel_backing.json"; then
+    # The keyfile is reused across rebuilds on purpose: setup-backing records the deployment
+    # (chain id, rollup, channel id) the channel's co-signer keys are derived for, so every rebuilt
+    # rollup gets its own keys. A backing left over from ANOTHER rollup would carry that rollup's
+    # keys into this one: stop instead.
+    log "ch$ch: channel_backing.json belongs to another rollup than $ROLLUP; archive the work dir and rerun"
+    exit 1
   fi
 done
 

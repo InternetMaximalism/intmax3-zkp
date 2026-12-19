@@ -342,7 +342,8 @@ contract IntmaxRollupTest is Test {
         rollup = new IntmaxRollup(
             fraudTreasury, new MockPinnedMleVerifierV2(31337), new MockPinnedMleVerifierV2(31337), bytes32(0),
             0.1 ether,
-            0.001 ether
+            0.001 ether,
+            0
         );
         // Pin the KZG blob-binding satellite (EIP-170 relief) so the fraud path's binding check runs.
         rollup.setKzgVerifier(BlobKZGVerifierExt(address(new TestProofDaVerifier())));
@@ -493,7 +494,8 @@ contract IntmaxRollupTest is Test {
         IntmaxRollup fresh = new IntmaxRollup(
             fraudTreasury, new MockPinnedMleVerifierV2(31337), new MockPinnedMleVerifierV2(31337), bytes32(0),
             0.1 ether,
-            0.001 ether
+            0.001 ether,
+            0
         );
 
         (bytes32[] memory sphincs, bytes32[] memory pkBs, bytes32[] memory regev, address[] memory recipients) =
@@ -525,7 +527,8 @@ contract IntmaxRollupTest is Test {
         return new IntmaxRollup(
             fraudTreasury, new MockPinnedMleVerifierV2(31337), new MockPinnedMleVerifierV2(31337), bytes32(0),
             0.1 ether,
-            0.001 ether
+            0.001 ether,
+            0
         );
     }
 
@@ -1144,7 +1147,7 @@ contract IntmaxRollupTest is Test {
     function test_constructor_rejectsDuplicatePinnedAdapters() public {
         MockPinnedMleVerifierV2 adapter = new MockPinnedMleVerifierV2(31337);
         vm.expectRevert(IntmaxRollup.DuplicatePinnedMleVerifier.selector);
-        new IntmaxRollup(fraudTreasury, adapter, adapter, bytes32(0), 0.1 ether, 0.001 ether);
+        new IntmaxRollup(fraudTreasury, adapter, adapter, bytes32(0), 0.1 ether, 0.001 ether, 0);
     }
 
     function test_constructor_rejectsCrossStatementCoreReuse() public {
@@ -1153,7 +1156,7 @@ contract IntmaxRollupTest is Test {
         MockPinnedMleVerifierV2WithCore withdrawal = new MockPinnedMleVerifierV2WithCore(31337, address(sharedCore));
 
         vm.expectRevert(IntmaxRollup.DuplicatePinnedMleVerifier.selector);
-        new IntmaxRollup(fraudTreasury, validity, withdrawal, bytes32(0), 0.1 ether, 0.001 ether);
+        new IntmaxRollup(fraudTreasury, validity, withdrawal, bytes32(0), 0.1 ether, 0.001 ether, 0);
     }
 
     function test_constructor_rejectsCrossStatementAdapterCoreAlias() public {
@@ -1162,7 +1165,7 @@ contract IntmaxRollupTest is Test {
         MockPinnedMleVerifierV2WithCore validity = new MockPinnedMleVerifierV2WithCore(31337, address(withdrawal));
 
         vm.expectRevert(IntmaxRollup.DuplicatePinnedMleVerifier.selector);
-        new IntmaxRollup(fraudTreasury, validity, withdrawal, bytes32(0), 0.1 ether, 0.001 ether);
+        new IntmaxRollup(fraudTreasury, validity, withdrawal, bytes32(0), 0.1 ether, 0.001 ether, 0);
     }
 
     function test_constructor_rejectsCoreChainMismatch() public {
@@ -1178,13 +1181,13 @@ contract IntmaxRollupTest is Test {
                 uint256(31338)
             )
         );
-        new IntmaxRollup(fraudTreasury, validity, withdrawal, bytes32(0), 0.1 ether, 0.001 ether);
+        new IntmaxRollup(fraudTreasury, validity, withdrawal, bytes32(0), 0.1 ether, 0.001 ether, 0);
     }
 
     function test_constructor_rejectsPinnedAdapterWithoutCode() public {
         MockPinnedMleVerifierV2 withdrawal = new MockPinnedMleVerifierV2(31337);
         vm.expectRevert(abi.encodeWithSelector(IntmaxRollup.InvalidPinnedMleVerifier.selector, address(0xBEEF)));
-        new IntmaxRollup(fraudTreasury, IPinnedMleVerifierV2(address(0xBEEF)), withdrawal, bytes32(0), 0.1 ether, 0.001 ether);
+        new IntmaxRollup(fraudTreasury, IPinnedMleVerifierV2(address(0xBEEF)), withdrawal, bytes32(0), 0.1 ether, 0.001 ether, 0);
     }
 
     function test_constructor_rejectsWrongChainPinnedAdapter() public {
@@ -1198,7 +1201,7 @@ contract IntmaxRollupTest is Test {
                 uint256(31338)
             )
         );
-        new IntmaxRollup(fraudTreasury, wrongChain, withdrawal, bytes32(0), 0.1 ether, 0.001 ether);
+        new IntmaxRollup(fraudTreasury, wrongChain, withdrawal, bytes32(0), 0.1 ether, 0.001 ether, 0);
     }
 
     /// @notice A local-only verification bypass must not survive a chain-id
@@ -1245,7 +1248,8 @@ contract IntmaxRollupTest is Test {
             new MockPinnedMleVerifierV2(publicChain),
             bytes32(0),
             0.1 ether,
-            0.001 ether
+            0.001 ether,
+            0
         );
         assertEq(pinned.deploymentChainId(), publicChain, "deployment chain pin");
 
@@ -1276,7 +1280,7 @@ contract IntmaxRollupTest is Test {
                 IntmaxRollup.PinnedMleVerifierChainMismatch.selector, address(validity), publicChain, 31337
             )
         );
-        new IntmaxRollup(fraudTreasury, validity, withdrawal, bytes32(0), 0.1 ether, 0.001 ether);
+        new IntmaxRollup(fraudTreasury, validity, withdrawal, bytes32(0), 0.1 ether, 0.001 ether, 0);
     }
 
     function test_finalize_success() public {
@@ -1437,7 +1441,7 @@ contract IntmaxRollupTest is Test {
     /// supply a proof that (a) carries the CORRECT PI limbs, so the preimage pre-condition passes,
     /// and (b) fails WHIR verification, so fraud is confirmed for the right reason.
     function _newMleEnabledRollup() internal returns (IntmaxRollup r) {
-        r = new IntmaxRollup(fraudTreasury, new RejectingMleVerifier(), new MockPinnedMleVerifierV2(31337), bytes32(0), 0.1 ether, 0.001 ether);
+        r = new IntmaxRollup(fraudTreasury, new RejectingMleVerifier(), new MockPinnedMleVerifierV2(31337), bytes32(0), 0.1 ether, 0.001 ether, 0);
         r.setKzgVerifier(BlobKZGVerifierExt(address(new TestProofDaVerifier())));
         r.setBlockProducer(address(this), true);
         r.setBlockProducer(submitter, true);
@@ -1695,7 +1699,7 @@ contract IntmaxRollupTest is Test {
     function test_fraudProof_e2e_corruptedMleCommitment() public {
         // B-4: fraud is confirmed only by the pinned classifier's authenticated INVALID verdict.
         IntmaxRollup mleRollup =
-            new IntmaxRollup(fraudTreasury, new RejectingMleVerifier(), new MockPinnedMleVerifierV2(31337), bytes32(0), 0.1 ether, 0.001 ether);
+            new IntmaxRollup(fraudTreasury, new RejectingMleVerifier(), new MockPinnedMleVerifierV2(31337), bytes32(0), 0.1 ether, 0.001 ether, 0);
         mleRollup.setKzgVerifier(BlobKZGVerifierExt(address(new TestProofDaVerifier())));
 
         bytes memory mleProof = _defaultMleProof();
@@ -1736,7 +1740,7 @@ contract IntmaxRollupTest is Test {
     function test_fraudProof_e2e_corruptedMleEvals() public {
         // B-4: fraud is confirmed only by the pinned classifier's authenticated INVALID verdict.
         IntmaxRollup mleRollup =
-            new IntmaxRollup(fraudTreasury, new RejectingMleVerifier(), new MockPinnedMleVerifierV2(31337), bytes32(0), 0.1 ether, 0.001 ether);
+            new IntmaxRollup(fraudTreasury, new RejectingMleVerifier(), new MockPinnedMleVerifierV2(31337), bytes32(0), 0.1 ether, 0.001 ether, 0);
         mleRollup.setKzgVerifier(BlobKZGVerifierExt(address(new TestProofDaVerifier())));
 
         bytes memory mleProof = _defaultMleProof();
@@ -2120,7 +2124,8 @@ contract IntmaxRollupTest is Test {
             new MockPinnedMleVerifierV2(31337),
             bytes32(0),
             0.1 ether,
-            0.001 ether
+            0.001 ether,
+            0
         );
         rollup2.setKzgVerifier(BlobKZGVerifierExt(address(new TestProofDaVerifier())));
 
@@ -2224,7 +2229,7 @@ contract BlockHashHarness is IntmaxRollup {
         IPinnedMleVerifierV2 validityVerifier_,
         IPinnedMleVerifierV2 withdrawalVerifier_,
         bytes32 genesisStateRoot_
-    ) IntmaxRollup(fraudTreasury_, validityVerifier_, withdrawalVerifier_, genesisStateRoot_, 0.1 ether, 0.001 ether) {}
+    ) IntmaxRollup(fraudTreasury_, validityVerifier_, withdrawalVerifier_, genesisStateRoot_, 0.1 ether, 0.001 ether, 0) {}
 
     function computeBlockHashForTest(
         bytes32 prevHash,

@@ -273,6 +273,7 @@ fn genesis_state(
         shared_native_nullifier_root: nullifier_root,
         unallocated_confirmed_incoming: U256::zero(),
         prev_digest: Bytes32::default(),
+        deployment: crate::common::channel::devnet_deployment(),
         digest: Bytes32::default(),
         member_signatures: signatures_for(record),
     }

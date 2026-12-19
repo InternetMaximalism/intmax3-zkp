@@ -404,6 +404,18 @@ forfeits nothing. Both values are set at deployment (`Deploy.s.sol` reads `BASE_
 a withdrawal only while the operator can top the bond up for every producer block not yet on L1
 plus the burn's own, and holds a 0.2 ETH gas reserve (`SETTLEMENT_GAS_RESERVE_WEI`).
 
+**Deposit fee.** Every `deposit` pays the rollup's `depositFee()` in the native currency
+on top of its amount: `msg.value` is exactly `amount + depositFee()` for ETH and exactly
+`depositFee()` for an ERC-20. The fee is not refundable and is not part of the deposited amount; it
+is credited to the fraud treasury's pull ledger (`pendingWithdrawals(fraudTreasury)`). It prices the
+one recursive deposit-chain proving step (measured 2.67 s) that each deposit puts in front of every
+later one: the deploy scripts read `DEPOSIT_FEE_WEI`, default 0.001 ETH on a public chain (about
+32.4 ETH per 24 h of queued proving, plus gas) and 0 on chain 31337. The wallet page, the CLI
+(`setup-backing`) and the deposit outbox read `depositFee()` from the chain and add it themselves.
+The deployer can change the fee after deployment with `setDepositFee(uint256)`, up to
+`MAX_DEPOSIT_FEE` (1 ETH); zero disables it. A deposit built against the previous fee reverts whole
+and is re-sent; nothing is charged.
+
 **Deposits on a public chain** are consumed by the relay's deposit sequencer
 (`api/lib/deposit-sequencer.js`), not by the depositor's browser. The block producer accepts the
 rollup's deposits only in index order, for all channels at once, and a channel's live balance only
@@ -614,11 +626,16 @@ eu-north-1-locked, so the Japan↔Stockholm latency is inherent.)
 - **h2_tag must be 0 for §C-2 transitions** (intra send / refresh / join): `build_send`/`build_refresh`
   explicitly set `h2_tag = Bytes32::default()` (never inherit prev's, which an inter-channel send set to
   tx_tree_root). `build_inter_channel_send` sets `h2_tag = tx_tree_root`.
-- **Inter-channel transfer is a SINGLE atomic command** `cosign-inter-transfer` (relay owns both
-  channels). It debits A by extending A's COMMITTED on-disk head (+ records tx_hash in A's spent
-  ledger) and credits B against that IN-PROCESS debit — NEVER a request-body signed state (that was the
-  CRITICAL-1 value-creation hole, closed). Both legs persist or neither. There is exactly ONE relay
-  endpoint `/api/inter/send`; do not reintroduce a standalone credit endpoint.
+- **Inter-channel transfer is TWO commands since 2026-12-18.** `cosign-inter-transfer` (source
+  directory) debits A by extending A's COMMITTED on-disk head (+ records the tx identity in A's
+  spent ledger), validates B's credit in memory and writes a pending-credit package into B's
+  directory; it signs nothing of B. `cosign-inter-credit` (destination directory) imports the credit
+  once B's signer reads on L1 that A's block is posted (`postedHeadDigest`); exit status 3 means
+  "not yet, nothing written". B never trusts a request-body signed state (the CRITICAL-1
+  value-creation hole stays closed): the package is re-verified against A's L1 registration, A's
+  N-of-N signatures, A's anchored exit kit and the posted head. The send endpoint `/api/inter/send`
+  returns after the first command and the block's admission; the host's sweep (and the block's
+  publication hook) runs the second. Do not add an endpoint that accepts a signed source state.
 - **Witness vs decryption**: decryption needs only the secret key; PROVING a spend needs the
   encryption-randomness *witness* for the CURRENT ciphertext. A receive (homomorphic add) or a reload
   invalidates the witness → "refresh to send". The browser auto-refreshes before any send so the E-1/E-2

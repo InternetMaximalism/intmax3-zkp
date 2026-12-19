@@ -7,7 +7,10 @@ import {CloseTestLib} from "./CloseTestLib.sol";
 
 /// @dev Stand-in for `CloseFundingMaterializer` that keeps exactly the three rules the close/cancel
 ///      timing game depends on (as of commit 8a126b95), with fixed behaviour:
-///        - `recordPost` refuses a frozen channel and raises `lastPostedBlock`;
+///        - `recordPost` refuses a frozen channel and raises `lastPostedBlock` (since hunt-2
+///          T1-1 the production satellite refuses only after the freeze's post window; this
+///          double keeps the stricter rule, i.e. it models a producer that posts nothing inside
+///          that window, which is the case the cancel / thaw rules exist for);
 ///        - a backing receipt is keyed by the settled-tx chain and records its processed-send block;
 ///        - once a close is requested, `requireSignedHeadBacking` wants
 ///          `processedSend >= lastPostedBlock` (a state from before a posted block cannot close).
@@ -40,6 +43,16 @@ contract PostingJournalDouble {
 
     function attest(bytes32 settledTxChain, uint64 processedSend) external {
         processedSendPlusOne[settledTxChain] = processedSend + 1;
+    }
+
+    /// Hunt-2 T1-1: the Manager asks again at finalization and before a late replacement.
+    function hasSignedHeadBacking(address, uint32, bytes32 settledTxChain, bytes32, bool requireCurrent)
+        external
+        view
+        returns (bool)
+    {
+        uint64 plusOne = processedSendPlusOne[settledTxChain];
+        return plusOne != 0 && (!requireCurrent || plusOne - 1 >= lastPostedBlock);
     }
 
     function requireSignedHeadBacking(uint32, bytes32 settledTxChain, bytes32) external view {
@@ -174,7 +187,8 @@ contract AuditFixCSMCloseCancelTimingTest is CloseSettlementBase {
                 manager.registeredMemberSetCommitment(),
                 closeVersion,
                 request.revivedStateVersion,
-                request.revivedChannelStateDigest
+                request.revivedChannelStateDigest,
+                manager.deploymentDigest()
             )
         );
     }

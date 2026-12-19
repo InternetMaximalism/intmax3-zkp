@@ -3,6 +3,7 @@ pragma solidity ^0.8.24;
 
 import {IERC20, SafeERC20Lib} from "./SafeERC20.sol";
 import {IPinnedMleVerifierV2} from "./IPinnedMleVerifierV2.sol";
+import {DeploymentDigest} from "./DeploymentDigest.sol";
 
 /// @dev File-scope close-PI field bundle passed across the manager→verifier boundary as ONE
 /// calldata struct. Collapsing the 14 close-intent scalars into a single argument keeps the
@@ -48,17 +49,23 @@ struct CloseProofFields {
     uint32[10] tokenRegistry;
     /// Multi-token (§N-6): number of ACTIVE token slots (1..=10; in-circuit bounded).
     uint8 tokenCount;
+    /// Hunt-2 T1-7: the deployment digest D (`DeploymentDigest.ofRollup(rollup)`) the closing head must
+    /// name; close-PI limbs 103..111, the last 8 limbs of the member-signed IMCH preimage. Like
+    /// `memberSetCommitment` this is MANAGER-INJECTED (`ChannelSettlementManager.deploymentDigest`,
+    /// an immutable), never a caller request field. Last in the struct because it is last in the
+    /// close-PI vector.
+    bytes32 deployment;
 }
 
 interface IChannelSettlementVerifier {
     /// @notice The immutable close-statement adapter owned by this settlement verifier.
     /// @dev Managers cache this exact address in their constructors so the large compact proof is
     ///      relayed only once (manager -> adapter), while the settlement verifier still owns the
-    ///      canonical 103-limb application binding.
+    ///      canonical 111-limb application binding.
     function closeMleVerifier() external view returns (IPinnedMleVerifierV2);
 
     /// Phase A: the close intent is verified by a canonical compact v2 MLE/WHIR proof. The pinned
-    /// circuit adapter returns the 103 authenticated public-input limbs that the verifier rebinds.
+    /// circuit adapter returns the 111 authenticated public-input limbs that the verifier rebinds.
     function verifyCloseIntent(CloseProofFields calldata fields, bytes calldata compactProof)
         external
         view
@@ -100,8 +107,9 @@ interface IChannelSettlementVerifier {
 
     /// Phase C1 (CORRECTED): cancelClose is verified by a REAL MLE/WHIR proof of the plonky2
     /// cancel-close circuit. `memberSetCommitment` is the channel's REGISTERED member-set
-    /// commitment (injected by the manager, NOT a caller field — Finding D fix). `view` (reads the
-    /// cancel VK), not `pure`.
+    /// commitment (injected by the manager, NOT a caller field — Finding D fix). `deployment` is
+    /// the manager's immutable deployment digest, injected the same way (hunt-2 T1-7): the revived
+    /// head must be a head signed for THIS deployment. `view` (reads the cancel VK), not `pure`.
     function verifyCancelClose(
         bytes4 channelId,
         bytes32 closeIntentDigest,
@@ -109,6 +117,7 @@ interface IChannelSettlementVerifier {
         uint64 closeFinalStateVersion,
         uint64 revivedStateVersion,
         bytes32 revivedChannelStateDigest,
+        bytes32 deployment,
         bytes calldata compactProof
     ) external view returns (bool);
 
@@ -191,6 +200,13 @@ interface ICloseFundingMaterializerState {
     function unfreezeFromManager(uint32 channelId, uint64 generation) external;
     function materializedChannelExit(uint32 channelId) external view returns (bytes32);
     function requireSignedHeadBacking(uint32 channelId, bytes32 settledTxChain, bytes32 tokenFundsDigest) external view;
+    function hasSignedHeadBacking(
+        address manager,
+        uint32 channelId,
+        bytes32 settledTxChain,
+        bytes32 tokenFundsDigest,
+        bool requireCurrent
+    ) external view returns (bool);
 }
 
 // The protocol challenge period, at FILE level so deploy tooling can reference it before any
@@ -294,6 +310,9 @@ contract ChannelSettlementManager {
     /// Immunefi #104992: this exact close (same `closeIntentDigest`) was already cancelled once.
     /// It can still be replaced by a strictly newer backed state, but not cancelled again.
     error CloseAlreadyCancelledOnce();
+    /// Hunt-2 T1-1: a block of this channel was posted after the pending close was admitted and
+    /// the close's backing has not processed it. The close can be replaced, not finalized.
+    error CloseBackingNotCurrent();
     /// P6-A / detail2 §H-3: `submitSpecialClose` (C2) is DISABLED — its on-chain verification is a
     /// forgeable `_matches` stub, so a SOUND proof of BP non-inclusion (a cross-layer commitment in
     /// the validity/rollup layer) does not yet exist. Re-enable only once that commitment lands.
@@ -640,7 +659,9 @@ contract ChannelSettlementManager {
     /// `ChannelThawing` before `closeThawUntil`.
     ///
     /// SECURITY — why a thaw must have a length. A freeze stops every post for the channel
-    /// (`CloseFundingMaterializer.recordPost`), so a signed head whose block is not on L1 yet can
+    /// (`CloseFundingMaterializer.recordPost`; since hunt-2 T1-1 only once the freeze's post
+    /// window `frozenPostDeadline` is over, so the thaw is now the SECOND chance of a withheld
+    /// block, after that window), so a signed head whose block is not on L1 yet can
     /// be neither backed nor closed on while the freeze lasts. The remedy is `cancelClose`: it
     /// thaws, the pending block posts, the stale head stops being closable (its backing predates
     /// the post) and the newer head becomes backable. Without a minimum thaw, `requestClose` could
@@ -689,7 +710,7 @@ contract ChannelSettlementManager {
     IChannelSettlementVerifier public immutable verifier;
     /// @notice The close adapter derived from `verifier` exactly once during construction.
     /// @dev The Manager calls it directly so the ~195 KiB compact proof crosses one parent ABI
-    ///      boundary instead of two. Its authenticated 103-limb result is still passed through the
+    ///      boundary instead of two. Its authenticated 111-limb result is still passed through the
     ///      settlement verifier's complete canonical/equality binding before any state mutation.
     IPinnedMleVerifierV2 public immutable closeMleVerifier;
 
@@ -701,6 +722,22 @@ contract ChannelSettlementManager {
     /// deployer-supplied constructor args with no on-chain back-link from the rollup. Integrators
     /// MUST verify `registry()` and `channelId()` on the deployed manager before funding a channel.
     IChannelRegistry public immutable registry;
+
+    /// @notice The deployment digest D this Manager settles for: `DeploymentDigest.ofRollup(registry)`,
+    ///         i.e. keccak256("IMDP" || chain id || Rollup address), the address zeroed on the
+    ///         local devnet. Equal to `IntmaxRollup.deploymentDigest()` of `registry` when both
+    ///         were constructed on the same chain.
+    /// @dev SECURITY (hunt-2 T1-7): the close and the cancel-close statements expose, as their
+    ///      last 8 public-input limbs, the deployment words that end the IMCH preimage the proof
+    ///      saw N-of-N signed (or, for a posted-head close, the preimage it opened). This value is
+    ///      what the Manager hands the verifier as the expected limbs, exactly as it hands over
+    ///      `registeredMemberSetCommitment()` (Finding D): it is computed once from the pinned
+    ///      `registry` address and `block.chainid` at construction and is never read from a
+    ///      `CloseIntent` or `CancelCloseRequest`. Before this, a head signed on deployment A
+    ///      cancelled a pending close on deployment B whenever the two registered the same
+    ///      member set and channel id, and raised B's cancel floor for good. Computed locally
+    ///      (no call into `registry`), so a registry that misreports cannot move it.
+    bytes32 public immutable deploymentDigest;
 
     /// @notice The number of ACTIVE members (2..=MAX_MEMBER_COUNT). Mirrors the Rust
     /// `ChannelRecord.member_count` (src/common/channel.rs). Seeded by the constructor and frozen
@@ -954,6 +991,7 @@ contract ChannelSettlementManager {
         verifier = verifier_;
         closeMleVerifier = derivedCloseMleVerifier;
         registry = registry_;
+        deploymentDigest = DeploymentDigest.ofRollup(address(registry_));
         if (closeFundingMaterializer_ == address(0) || closeFundingMaterializer_.code.length == 0) {
             revert InvalidCloseFundingMaterializer();
         }
@@ -1152,8 +1190,9 @@ contract ChannelSettlementManager {
         channelStatus = ChannelLifecycleStatus.ClosePending;
         closeRequestedAt = uint64(block.timestamp);
         // Atomic with the local transition: a revert in the rollup-side exact manager/channel
-        // binding unwinds the nonce, generation and status writes above. Once frozen, no new block
-        // for this channel can race the signed head being closed.
+        // binding unwinds the nonce, generation and status writes above. Hunt-2 T1-1: blocks the
+        // sig-cluster already signed may still be posted for grace + challengePeriod after this
+        // freeze; a close that such a post overtakes cannot finalize (`_finalizeClose`).
         ICloseFundingMaterializerState(closeFundingMaterializer)
             .freezeFromManager(uint32(channelId), closeRequestGeneration);
         emit CloseRequested(msg.sender, closeRequestedAt, currentCloseFreezeNonce);
@@ -1171,15 +1210,25 @@ contract ChannelSettlementManager {
         _checkCloseProof(intent, compactProof);
 
         bytes32 closeIntentDigest = computeCloseIntentDigest(intent);
+        // Hunt-2 T1-1: true when this intent replaces a pending close that a later post made stale.
+        bool replacesStaleClose;
         if (pendingClose.active) {
             // Challenge path: a newer signed state replaces the pending one.
             //
             // SECURITY: the grace period deliberately does NOT apply here — challenges race the
             // fixed `challengeDeadline`, and re-imposing the grace delay would shrink the
             // effective challenge window for honest members holding a newer state.
-            if (block.timestamp > pendingClose.challengeDeadline) {
+            //
+            // SECURITY (hunt-2 T1-1): a pending close whose backing is no longer current can never
+            // finalize (`_finalizeClose`), so its deadline must not close the replacement lane:
+            // the channel would stay frozen with a close that can be neither finalized nor
+            // replaced. Such a close stays replaceable by a strictly newer, currently backed head
+            // at any time. A close that is current keeps the deadline as its only admission bound.
+            (, bool pendingBackingCurrent) = _pendingCloseBacking();
+            if (pendingBackingCurrent && block.timestamp > pendingClose.challengeDeadline) {
                 revert ChallengeWindowClosed();
             }
+            replacesStaleClose = !pendingBackingCurrent;
             // ── SECURITY (A2 / R3-2 / R3-4, corrected by Immunefi #104922): THE PENDING DEADLINE
             //    ABOVE IS THE ONLY ADMISSION BOUND.
             //
@@ -1228,7 +1277,7 @@ contract ChannelSettlementManager {
         }
 
         // Isolated frame for the 15-field PendingClose build (via-IR stack limit).
-        _storePendingClose(intent, closeIntentDigest);
+        _storePendingClose(intent, closeIntentDigest, replacesStaleClose);
 
         emit CloseSubmitted(
             closeIntentDigest,
@@ -1292,10 +1341,22 @@ contract ChannelSettlementManager {
     /// completed signature set a coordinator withheld — the supply the honest members control by
     /// not signing a successor of a head they have not received in full. That is 1/24 of the
     /// per-rung cost H-3 removed, and it is paid for a NEWER signed state, never for a stale one.
-    function _storePendingClose(CloseIntent calldata intent, bytes32 closeIntentDigest) internal {
+    ///
+    /// FRESH WINDOW (hunt-2 T1-1): `freshWindow` is set when the replaced close had been made
+    /// stale by a post inside the freeze window (`CloseFundingMaterializer.recordPost`). The new
+    /// rung then gets a full `challengePeriod`, not the horizon clamp: the head of the newly
+    /// posted block became backable only when that block finalized, so whoever replaces first
+    /// must not be able to leave the holders of a newer head on that block only the tail of an
+    /// era that started before the block existed on L1. This does not reopen the H-3 ladder. A
+    /// replacement is admitted only with a backing that is current, so the replaced close can
+    /// be stale only through a post made after it was admitted, and such a post (a) is N-of-N
+    /// signed and finalized, or no current backing above it exists, and (b) landed inside the
+    /// freeze window. One full window per own block the sig-cluster signed and the block
+    /// producer posted inside one freeze window; the horizon itself is not moved.
+    function _storePendingClose(CloseIntent calldata intent, bytes32 closeIntentDigest, bool freshWindow) internal {
         uint256 naturalDeadline = block.timestamp + challengePeriod;
         uint256 horizon = closeChallengeHorizon;
-        uint256 deadline = naturalDeadline < horizon ? naturalDeadline : horizon;
+        uint256 deadline = (freshWindow || naturalDeadline < horizon) ? naturalDeadline : horizon;
         // R3-2: floor the clamped deadline so no admitted rung is unanswerable. `minResponse`
         // degrades to `challengePeriod` on the devnet (see the constant), and `challengePeriod` is
         // never below it elsewhere — so for the era's FIRST intent, where `naturalDeadline` is
@@ -1492,6 +1553,12 @@ contract ChannelSettlementManager {
         // (NOT a caller request field), exactly as the close path does via `_runCloseVerify`. The
         // verifier strict-binds the proof's in-circuit member-set commitment to this value, so the
         // members who signed the higher-version revived state are the channel's registered members.
+        //
+        // SECURITY (hunt-2 T1-7): the same injection for the deployment. `deploymentDigest` is
+        // this Manager's immutable; the verifier strict-binds limbs 29..37, the deployment words
+        // of the revived head's signed IMCH preimage, to it. A head the same keys signed for the
+        // same channel id on ANOTHER Rollup or chain therefore cancels nothing here and cannot
+        // raise `highestCancelledRevivedStateVersion` (the effect below runs only after this).
         if (!verifier.verifyCancelClose(
                 channelId,
                 request.closeIntentDigest,
@@ -1499,6 +1566,7 @@ contract ChannelSettlementManager {
                 pendingClose.finalStateVersion,
                 request.revivedStateVersion,
                 request.revivedChannelStateDigest,
+                deploymentDigest,
                 compactProof
             )) revert InvalidCancelProof();
 
@@ -1641,6 +1709,19 @@ contract ChannelSettlementManager {
         if (block.timestamp <= pendingClose.challengeDeadline) {
             revert ChallengeWindowOpen();
         }
+        // SECURITY (hunt-2 T1-1, close-vs-burn ordering): the backing was current when this close
+        // was admitted, but a block the sig-cluster signed before the freeze may have been posted
+        // since (`CloseFundingMaterializer.recordPost` journals posts for a frozen channel until
+        // `frozenPostDeadline`). Finalizing on a backing that has not processed that block would
+        // settle a head older than a posted own send: a burn in the block would be paid by the
+        // Rollup and returned by this close, and every payment signed on top of the block would
+        // roll back. So the close must be current NOW. No post can follow this check: it runs
+        // strictly after the post window of this freeze (the deadline above is at least
+        // grace + challengePeriod after the freeze). A stale close is not lost: it stays
+        // replaceable by a newer backed head (`submitCloseIntent`), and it is current again if
+        // the block that made it stale is removed without ever becoming final.
+        (bytes32 pendingTokenFundsDigest, bool pendingBackingCurrent) = _pendingCloseBacking();
+        if (!pendingBackingCurrent) revert CloseBackingNotCurrent();
         finalizedCloseIntentDigest = pendingClose.closeIntentDigest;
         finalizedChannelStateDigest = pendingClose.finalChannelStateDigest;
         finalizedBalanceStateH1 = pendingClose.finalBalanceStateH1;
@@ -1670,8 +1751,7 @@ contract ChannelSettlementManager {
         }
 
         // IMCF authenticates the exact registry and amount vector of this ONE finalized state.
-        finalizedTokenFundsDigest =
-            verifier.tokenFundsDigest(pendingClose.tokenRegistry, tc, pendingClose.channelFundAmounts);
+        finalizedTokenFundsDigest = pendingTokenFundsDigest;
 
         // NOTE (Phase 2b review MINOR 3; corrected 2026-10-15): the Rust-side
         // `unallocated_confirmed_incoming` scalar is NOT consumed anywhere in this Manager (it is
@@ -1704,8 +1784,8 @@ contract ChannelSettlementManager {
     // Partial withdrawals are not handled here. A burn is an ordinary inter-channel send to the
     // reserved BURN channel, paid by the rollup (`withdrawNative` / `withdrawERC20`) on its base
     // withdrawal proof alone, and ordered against a close by the `CloseFundingMaterializer`
-    // journal: no post to a frozen channel, and a close needs backing anchored at or after the
-    // channel's last posted block.
+    // journal: no post to a frozen channel after its post window, and a close needs, at admission
+    // and again at finalization, a backing that processed the channel's last posted block.
 
     function submitWithdrawalClaim(WithdrawalClaim calldata claim, bytes calldata compactProof)
         external
@@ -1943,6 +2023,18 @@ contract ChannelSettlementManager {
         return pendingClose;
     }
 
+    /// @dev The pending close's token-funds digest (the verifier's canonical recompute over the
+    ///      stored, proof-bound vectors) and whether its attested backing has processed every
+    ///      block the channel has posted so far (hunt-2 T1-1; see `_finalizeClose`).
+    function _pendingCloseBacking() private view returns (bytes32 fundsDigest, bool current) {
+        fundsDigest = verifier.tokenFundsDigest(
+            pendingClose.tokenRegistry, pendingClose.tokenCount, pendingClose.channelFundAmounts
+        );
+        current = ICloseFundingMaterializerState(closeFundingMaterializer).hasSignedHeadBacking(
+            address(this), uint32(channelId), pendingClose.finalSettledTxChain, fundsDigest, true
+        );
+    }
+
     /// @dev Byte-exact mirror of Rust `close_state_id` and the close/cancel circuits:
     /// `keccak(IMCS, channelId, finalChannelStateDigest, closeFreezeNonce)`. The ABI-retained name
     /// `closeIntentDigest` now denotes this canonical state-derived identity. ABI-retained close
@@ -1964,7 +2056,9 @@ contract ChannelSettlementManager {
         // equal this channel's `activeMemberCount`, so a close can only finalize with the channel's
         // registered members at the registered active/padding boundary (no non-member-key
         // substitution, no signer-set shrinking). Both are part of the close-proof public inputs
-        // (103 raw limbs incl. the delegateCount and the multi-token tokenFundsDigest).
+        // (111 raw limbs incl. the delegateCount, the multi-token tokenFundsDigest and the
+        // deployment digest, limbs 103..111, which `_runCloseVerify` injects from this Manager's
+        // immutable so a head signed for another deployment cannot close this channel).
         //
         // The member/delegate boundary is frozen at settlement activation and checked exactly:
         //   * MEMBER side (limb 93 + memberSetCommitment limbs 85..92): L1-rooted. The commitment
@@ -2023,7 +2117,7 @@ contract ChannelSettlementManager {
     /// Relaying the ~195 KiB blob through `ChannelSettlementVerifier` first duplicated ABI-copy and
     /// EIP-150 forwarding costs and made the real close transaction exceed a 30M block. The adapter
     /// still performs the identical immutable-VK MLE/WHIR verification. Only its authenticated,
-    /// small 103-limb result crosses into the settlement verifier, whose strict binder remains the
+    /// small 111-limb result crosses into the settlement verifier, whose strict binder remains the
     /// single source of truth for application semantics. Calling that stateless binder alone cannot
     /// reach this function or mutate Manager state: this path always executes the adapter call first.
     function _runCloseVerify(CloseIntent calldata intent, bytes calldata compactProof)
@@ -2058,7 +2152,11 @@ contract ChannelSettlementManager {
             memberCount: activeMemberCount,
             // Legacy field name, exact semantics: settlement activation froze this count and the
             // verifier requires PI limb 94 to equal it (not merely to meet a floor).
-            minDelegateCount: uint32(activeDelegateCount)
+            minDelegateCount: uint32(activeDelegateCount),
+            // SECURITY (hunt-2 T1-7): Manager-injected like `memberSetCommitment` above, never an
+            // intent field. Strict-bound to PI limbs 103..111 (the deployment words of the closing
+            // head's IMCH preimage), in the signature mode and in the posted-head mode alike.
+            deployment: deploymentDigest
         });
         publicInputs = closeMleVerifier.verifyCompactPublicInputs(compactProof);
         verified = verifier.bindCloseIntentPublicInputs(fields, publicInputs);

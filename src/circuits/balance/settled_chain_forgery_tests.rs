@@ -119,6 +119,7 @@ fn signed_head(
         shared_native_nullifier_root: Bytes32::default(),
         unallocated_confirmed_incoming: U256::default(),
         prev_digest: Bytes32::default(),
+        deployment: crate::common::channel::devnet_deployment(),
         digest: Bytes32::default(),
         member_signatures: Vec::new(),
     }

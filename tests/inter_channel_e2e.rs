@@ -723,6 +723,7 @@ fn build_signed_genesis(
         .map(|k| Bytes32::from(k.regev_pk.poseidon_digest()))
         .collect();
     let mut state = assemble_genesis_state_backed(
+        intmax3_zkp::common::channel::devnet_deployment(),
         record,
         cts,
         &regev_pk_digests,

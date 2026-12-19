@@ -55,7 +55,8 @@ contract CloseLifecycleRedTeamTest is CloseSettlementBase {
                 manager.registeredMemberSetCommitment(),
                 closeFinalStateVersion,
                 request.revivedStateVersion,
-                request.revivedChannelStateDigest
+                request.revivedChannelStateDigest,
+                manager.deploymentDigest()
             )
         );
     }

@@ -94,7 +94,8 @@ abstract contract WithdrawNativeE2EBase is Test {
             IPinnedMleVerifierV2(address(withdrawalAdapter)),
             genesis,
             0.1 ether,
-            0.001 ether
+            0.001 ether,
+            0
         );
         rollup.setKzgVerifier(BlobKZGVerifierExt(address(new TestProofDaVerifier())));
         rollup.setBlockProducer(poster, true); // permissioned posting

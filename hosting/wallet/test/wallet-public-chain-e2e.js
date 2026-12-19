@@ -106,13 +106,18 @@ async function join(user) {
   return report;
 }
 
+// msg.value of a native deposit: the amount plus the rollup's non-refundable `depositFee()`.
+function depositValue(rollup, amount) {
+  return String(BigInt(amount) + BigInt(cast('call', rollup, 'depositFee()(uint256)').split(/\s+/)[0]));
+}
+
 async function deposit(user, amount, tag) {
   const u = USERS[user];
   const report = await load(user);
   const info = await api(u.ch, '/api/deposit-info');
   if (Number(info.chainId) !== Number(cast('chain-id'))) throw Error('deposit-info chainId differs from the chain');
   const tx = await once(tag + '-tx', async () => JSON.parse(cast('send', info.rollup, 'deposit(bytes32,uint32,uint256,bytes32)',
-    info.depositRecipient, '0', amount, '0x' + '00'.repeat(32), '--value', amount, '--unlocked', '--from', u.address, '--json')));
+    info.depositRecipient, '0', amount, '0x' + '00'.repeat(32), '--value', depositValue(info.rollup, amount), '--unlocked', '--from', u.address, '--json')));
   if (tx.status !== '0x1') throw Error(`${tag}: L1 deposit reverted`);
   await once(tag + '-ticket', () => api(u.ch, '/api/ticket/deposit', { amount, depositor: u.address, txHash: tx.transactionHash, recipientSlot: report.slot, tokenIndex: 0 }).catch(e => ({ ticketError: e.message })));
   const t0 = Date.now();
@@ -135,7 +140,7 @@ async function deposit(user, amount, tag) {
 async function depositWithoutImport(from, recipient, amount, tag) {
   const info = await api(7, '/api/deposit-info');
   const tx = await once(tag + '-tx', async () => JSON.parse(cast('send', info.rollup, 'deposit(bytes32,uint32,uint256,bytes32)',
-    recipient, '0', amount, '0x' + '00'.repeat(32), '--value', amount, '--unlocked', '--from', from, '--json')));
+    recipient, '0', amount, '0x' + '00'.repeat(32), '--value', depositValue(info.rollup, amount), '--unlocked', '--from', from, '--json')));
   if (tx.status !== '0x1') throw Error(`${tag}: L1 deposit reverted`);
   log(`deposit ${tag}: ${amount} to ${recipient.slice(0, 10)}… from ${from.slice(0, 10)}… (no import request)`);
   return tx.transactionHash;
@@ -261,6 +266,19 @@ async function sendInter(from, to, amount, tag) {
   });
   const t0 = Date.now();
   await once(tag + '-result', () => untilBacked(() => api(f.ch, '/api/inter/send', payload), `send ${tag}`));
+  // Since 2026-12-18 the send returns once the SOURCE debit is durable; the destination imports
+  // the credit only after the source block is posted on L1 (minutes here). Everything below is
+  // about the destination, so wait for the import first.
+  await once(tag + '-imported', async () => {
+    const txHash = payload.transferDescriptor.txHash;
+    const deadline = Date.now() + 40 * 60 * 1000;
+    for (;;) {
+      const pending = await api(t.ch, '/api/inter/pending');
+      if (!(pending.incomingCredits || []).some(c => c.txHash === txHash)) return { at: Date.now() };
+      if (Date.now() > deadline) throw Error(`send ${tag}: credit ${txHash} was not imported by channel ${t.ch} within 40 min (is the source block posted?)`);
+      await sleep(5000);
+    }
+  });
   // A repeated delivery of the same transfer must not credit twice (checked once, right after it
   // landed: a resumed run may meet the channel paused by a later withdrawal).
   await once(tag + '-replayed', async () => {

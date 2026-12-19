@@ -2,9 +2,16 @@
 //! processes (A = ch7, B = ch8), each in its own temp cwd, mirroring the live relay layout
 //! (`wallet-live-work/ch7`, `wallet-live-work/ch8`).
 //!
-//! This is the CLI counterpart to `tests/inter_channel_live.rs`. It exercises the binary's SINGLE
-//! atomic `cosign-inter-transfer` command (which REPLACES the old two-step
-//! `cosign-inter-debit` / `cosign-inter-credit` pair) plus the binary-only security wiring it adds
+//! SINCE 2026-12-18 (hunt-2 T1-5) THE TRANSFER IS TWO COMMANDS: `cosign-inter-transfer` signs and
+//! commits the SOURCE debit and only validates the destination's credit (it writes a pending-credit
+//! package into B's directory); `cosign-inter-credit`, run in B, imports the credit once B's signer
+//! reads on L1 that A's block is posted. The success path of the second command needs a Rollup and
+//! real exit kits and is NOT driven here (unit-tested with the L1 answers passed as values in
+//! `src/bin/channel_member/credit_source_evidence_tests.rs`); its refusal paths are
+//! (`inter_credit_cli_*` below).
+//!
+//! This is the CLI counterpart to `tests/inter_channel_live.rs`. It exercises the binary's
+//! `cosign-inter-transfer` command plus the binary-only security wiring it adds
 //! on top of the library: the credit is bound to A's COMMITTED on-disk head and an
 //! IN-PROCESS-co-signed debit (NEVER a request-body `aSignedState`), the A-side SPENT ledger +
 //! B-side APPLIED ledger, the atomic both-or-neither persistence, and the idempotent `init` pk_g
@@ -832,12 +839,17 @@ fn inter_channel_cli_end_to_end() {
         a_fund_before,
         "A channel_fund decreased by EXACTLY AMT (read from disk)"
     );
+    // PHASE 1 ONLY (2026-12-18): the destination is NOT credited by this command. Its head, fund
+    // and recipient balance are exactly what they were; the credit is a pending package that B
+    // imports with `cosign-inter-credit` after A's block is posted on L1.
     assert_eq!(
-        b_after.snapshot.state.channel_fund.amounts[0],
-        b_fund_before + amt_u,
-        "B channel_fund increased by EXACTLY AMT (read from disk)"
+        b_after.snapshot.state.digest, b_committed_digest,
+        "B's head is unchanged by the source's debit"
     );
-    // Recipient slot in B credited exactly AMT (decrypt with the recipient's own key).
+    assert_eq!(
+        b_after.snapshot.state.channel_fund.amounts[0], b_fund_before,
+        "B channel_fund is unchanged until B imports the credit (read from disk)"
+    );
     let recipient_after = decrypt_balance(
         &b_keys[recipient_slot as usize],
         &b_after.snapshot,
@@ -845,9 +857,8 @@ fn inter_channel_cli_end_to_end() {
     )
     .unwrap();
     assert_eq!(
-        recipient_after,
-        recipient_before + AMT,
-        "recipient slot in B credited EXACTLY AMT"
+        recipient_after, recipient_before,
+        "recipient slot in B is not credited before the import"
     );
     // SECURITY (replay ledgers are LIVE, not merely absent): both persisted ledgers must hold
     // EXACTLY the one token-FREE `replay_identity()` of this transfer. This is the POSITIVE half
@@ -873,13 +884,8 @@ fn inter_channel_cli_end_to_end() {
         "A's SPENT ledger must hold EXACTLY the one debited identity"
     );
     assert!(
-        b_after.applied_tx_identities.contains(&replay_identity),
-        "replay identity must be recorded in B's persisted APPLIED ledger"
-    );
-    assert_eq!(
-        b_after.applied_tx_identities.len(),
-        1,
-        "B's APPLIED ledger must hold EXACTLY the one credited identity"
+        b_after.applied_tx_identities.is_empty(),
+        "B's APPLIED ledger is written only when B imports the credit"
     );
     // The ledgers are SIDE-SPECIFIC: A debited (never credited), B credited (never debited).
     assert!(
@@ -898,9 +904,20 @@ fn inter_channel_cli_end_to_end() {
             .is_none(),
         "a fully committed transfer must leave no pending two-phase journal"
     );
+    let pending_credit = ch_b.join("pending_inter_credits").join(format!(
+        "{}.json",
+        transfer_descriptor
+            .tx_hash
+            .to_hex()
+            .trim_start_matches("0x")
+    ));
     assert!(
-        ch_b.join("incoming_inter_transfer.json").is_file(),
-        "the destination recovery artifact must be published before the journal is retired"
+        pending_credit.is_file(),
+        "the pending-credit package must be handed to the destination before the journal is retired"
+    );
+    assert!(
+        !ch_b.join("incoming_inter_transfer.json").exists(),
+        "no signed destination state exists before the import"
     );
     // A's head ADVANCED past the committed genesis digest.
     assert_ne!(
@@ -947,10 +964,9 @@ fn inter_channel_cli_end_to_end() {
         a_replayed.spent_tx_identities.contains(&replay_identity),
         "refused replay must leave A's SPENT entry intact (not clear the ledger)"
     );
-    assert_eq!(
-        b_replayed.applied_tx_identities.len(),
-        1,
-        "refused replay must not add a second APPLIED entry"
+    assert!(
+        b_replayed.applied_tx_identities.is_empty(),
+        "refused replay must not touch B's APPLIED ledger"
     );
     assert_eq!(
         a_replayed.snapshot.state.digest, a_head_after_transfer,
@@ -962,15 +978,14 @@ fn inter_channel_cli_end_to_end() {
         "refused replay must not debit A a second time"
     );
     assert_eq!(
-        b_replayed.snapshot.state.channel_fund.amounts[0],
-        b_fund_before + amt_u,
-        "refused replay must not credit B a second time"
+        b_replayed.snapshot.state.channel_fund.amounts[0], b_fund_before,
+        "refused replay must not credit B"
     );
 
     let _ = std::fs::remove_dir_all(&root);
     eprintln!(
-        "[inter_channel_cli] OK (positive): atomic transfer debited A -AMT, credited B +AMT \
-         (full conservation from disk), both ledgers recorded, replay refused."
+        "[inter_channel_cli] OK (positive, phase 1): source debited A -AMT and committed, B \
+         untouched with a pending-credit package, replay refused."
     );
 }
 
@@ -1193,6 +1208,205 @@ fn inter_channel_cli_tampered_amount_refused() {
     );
 }
 
+/// Run `channel_member` and return its exit status and combined output.
+fn run_status(
+    cwd: &std::path::Path,
+    channel: u32,
+    args: &[&str],
+    envs: &[(&str, &str)],
+) -> (Option<i32>, String) {
+    let mut command = Command::new(bin());
+    command
+        .args(args)
+        .current_dir(cwd)
+        .env("INTMAX_CHANNEL", channel.to_string())
+        .env("INTMAX_INSECURE_DETERMINISTIC_KEYS", "1");
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    let out = command.output().expect("spawn channel_member");
+    let mut s = String::from_utf8_lossy(&out.stdout).to_string();
+    s.push_str(&String::from_utf8_lossy(&out.stderr));
+    (out.status.code(), s)
+}
+
+/// PHASE 2 (`cosign-inter-credit`) through the real binary, refusal side. The destination's
+/// signer cannot read the Rollup (the RPC answers nothing): the command must stop with the
+/// "not posted yet" status 3, having signed nothing and written nothing, so the very same package
+/// can be presented again later. Also: a package for another channel is refused, and a credit
+/// already in the replay ledger is a no-op.
+///
+/// NOT covered here: the success path (needs a Rollup with the source block posted and real exit
+/// kits). The package below is hand-built the way `cosign-inter-transfer` writes it.
+#[test]
+fn inter_credit_cli_signs_nothing_when_the_rollup_cannot_be_read() {
+    let root = std::env::temp_dir().join(format!("intmax_ic_credit_{}", std::process::id()));
+    let ch_a = root.join(format!("ch{A_ID}"));
+    let ch_b = root.join(format!("ch{B_ID}"));
+    std::fs::create_dir_all(&ch_a).unwrap();
+    std::fs::create_dir_all(&ch_b).unwrap();
+    let a = build_cli_channel(A_ID, &[50, 10, 30]);
+    let b = build_cli_channel(B_ID, &[20, 40, 60]);
+    let a_snapshot = a.snapshot.clone();
+    let a_record = a.record.clone();
+    let b_record = b.record.clone();
+    write_state(&ch_a, &cli_state(a));
+    write_state(&ch_b, &cli_state(b));
+    // The destination's own verification context: a pinned rollup and Balance verifier data.
+    std::fs::write(
+        ch_b.join("channel_backing.json"),
+        serde_json::to_vec(&json!({
+            "settled_tx_chain": Bytes32::default().to_hex(),
+            "intmax_state_root": Bytes32::default().to_hex(),
+            "fund": 0,
+            "rollup": "0x0000000000000000000000000000000000000043",
+            "backing_deposit_status": "deferred",
+            "base_private_state": FullPrivateState::new(Salt::default()),
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(ch_b.join("balance_vd.bin"), b"test verifier data").unwrap();
+
+    let built = build_transfer(&a_snapshot, &b_record, 0, 1, AMT, 0x4c1, 0x1C_C1_4);
+    let a_keys: Vec<MemberKeys> = CLI_SLOTS.iter().map(|&s| cli_keys(s)).collect();
+    let mut a_head = built.debit_payload.proposed_next_state.clone();
+    a_head.member_signatures.clear();
+    for (slot, keys) in a_keys.iter().enumerate() {
+        let signature = sign_state(keys, slot as u8, &a_head).expect("sign debit head");
+        add_signature(&mut a_head, signature);
+    }
+    let tx_hash = built.transfer_descriptor.tx_hash;
+    let package = json!({
+        "magic": "INTMAX_PENDING_INTER_CREDIT",
+        "version": 1,
+        "txHash": tx_hash,
+        "sourceChannelId": A_ID,
+        "destinationChannelId": B_ID,
+        "producerRequestId": "inter:test",
+        "descriptor": built.transfer_descriptor,
+        "debitPayload": built.debit_payload,
+        "sourceHead": a_head,
+        "sourceRecord": a_record,
+        "sourceDebitKit": {},
+    });
+    let package_dir = ch_b.join("pending_inter_credits");
+    std::fs::create_dir_all(&package_dir).unwrap();
+    let package_path = package_dir.join(format!(
+        "{}.json",
+        tx_hash.to_hex().trim_start_matches("0x")
+    ));
+    write_json_file(&package_path, &package);
+    let package_arg = package_path.to_str().unwrap();
+    let state_before = std::fs::read(ch_b.join("cli_state.json")).unwrap();
+    // Nothing listens on the discard port: every read of the Rollup fails.
+    let dead_rpc = [("RPC", "http://127.0.0.1:9")];
+
+    let (status, log) = run_status(
+        &ch_b,
+        B_ID,
+        &["cosign-inter-credit", package_arg, "--source-block=1"],
+        &dead_rpc,
+    );
+    assert_eq!(
+        status,
+        Some(3),
+        "an unreadable Rollup is the retry-later status, not a success and not a crash:\n{log}"
+    );
+    assert!(
+        log.contains("fail-closed") && log.contains("nothing signed, nothing written"),
+        "the refusal must say that it failed closed:\n{log}"
+    );
+    assert_eq!(
+        std::fs::read(ch_b.join("cli_state.json")).unwrap(),
+        state_before,
+        "the destination state file is byte-identical after the refusal"
+    );
+    assert!(package_path.is_file(), "the package stays for the retry");
+    assert!(!ch_b.join("incoming_inter_transfer.json").exists());
+    assert!(
+        !root.join(".inter-transfer-journal").exists(),
+        "no journal is written for a refused credit"
+    );
+    // The retry behaves the same (no trace was left by the first attempt).
+    let (status, _) = run_status(
+        &ch_b,
+        B_ID,
+        &["cosign-inter-credit", package_arg, "--source-block=1"],
+        &dead_rpc,
+    );
+    assert_eq!(status, Some(3));
+    assert_eq!(
+        std::fs::read(ch_b.join("cli_state.json")).unwrap(),
+        state_before
+    );
+
+    // A package addressed to another channel is refused outright by the wrong channel.
+    let a_before = std::fs::read(ch_a.join("cli_state.json")).unwrap();
+    let (status, log) = run_status(
+        &ch_a,
+        A_ID,
+        &["cosign-inter-credit", package_arg, "--source-block=1"],
+        &dead_rpc,
+    );
+    assert_eq!(status, Some(1), "{log}");
+    assert!(log.contains("pending credit is for channel"), "{log}");
+    assert_eq!(
+        std::fs::read(ch_a.join("cli_state.json")).unwrap(),
+        a_before
+    );
+
+    // A package whose parts do not describe one debit is refused before any read.
+    let mut altered = package.clone();
+    altered["descriptor"]["amount"] = json!(AMT + 1);
+    let altered_path = package_dir.join("altered.json");
+    write_json_file(&altered_path, &altered);
+    let (status, log) = run_status(
+        &ch_b,
+        B_ID,
+        &[
+            "cosign-inter-credit",
+            altered_path.to_str().unwrap(),
+            "--source-block=1",
+        ],
+        &dead_rpc,
+    );
+    assert_eq!(status, Some(1), "{log}");
+    assert_eq!(
+        std::fs::read(ch_b.join("cli_state.json")).unwrap(),
+        state_before
+    );
+
+    // IDEMPOTENT: a credit already in the replay ledger is a no-op that needs no Rollup read,
+    // signs nothing and retires the spent package.
+    let replay_identity = built
+        .transfer_descriptor
+        .inter_channel_tx
+        .replay_identity()
+        .expect("replay identity");
+    let mut applied = read_state(&ch_b);
+    applied.applied_tx_identities.insert(replay_identity);
+    std::fs::write(
+        ch_b.join("cli_state.json"),
+        serde_json::to_string_pretty(&applied).unwrap(),
+    )
+    .unwrap();
+    let head_before = read_state(&ch_b).snapshot.state.digest;
+    let (status, log) = run_status(
+        &ch_b,
+        B_ID,
+        &["cosign-inter-credit", package_arg, "--source-block=1"],
+        &dead_rpc,
+    );
+    assert_eq!(status, Some(0), "{log}");
+    assert!(log.contains("alreadyApplied"), "{log}");
+    assert_eq!(read_state(&ch_b).snapshot.state.digest, head_before);
+    assert_eq!(read_state(&ch_b).applied_tx_identities.len(), 1);
+    assert!(!package_path.exists(), "the spent package is retired");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// DEDUP: idempotent re-join — `init` with an already-present pk_g returns the SAME slot, with NO
 /// state_version / delegate_count inflation (no slot collision). Drives the REAL binary (the dedup
 /// branch short-circuits before any deposit backing is needed).
@@ -1308,7 +1522,7 @@ fn inter_channel_cli_idempotent_rejoin() {
     );
     assert!(!new_ok, "a new pk_g after PREPARED must fail:\n{new_log}");
     assert!(
-        new_log.contains("delegate join is frozen") && new_log.contains("Prepared"),
+        new_log.contains("delegate join is paused") && new_log.contains("PREPARED"),
         "the crash-boundary refusal must name the durable freeze:\n{new_log}"
     );
     assert!(!ch_join.join("settlement.json").exists());
@@ -1908,6 +2122,7 @@ fn malformed_key_files_are_rejected() {
     #[cfg(unix)]
     {
         let d = provenance_tmp("perm");
+        write_key_derivation_context(&d, 1, PROVENANCE_ROLLUP_A, 7);
         let kf = write_keyfile(&d, "cosigner.key", &"ab".repeat(32), 0o644);
         let (ok, out) = run_provenance(&d, &[("INTMAX_COSIGNER_KEYFILE", kf.as_str())]);
         assert!(!ok, "a world-readable key file must be refused:\n{out}");
@@ -1918,16 +2133,19 @@ fn malformed_key_files_are_rejected() {
     }
     // All zeros: a `truncate`d placeholder must not become a fixed key.
     let d = provenance_tmp("zero");
+    write_key_derivation_context(&d, 1, PROVENANCE_ROLLUP_A, 7);
     let kf = write_keyfile(&d, "cosigner.key", &"00".repeat(32), 0o600);
     let (ok, out) = run_provenance(&d, &[("INTMAX_COSIGNER_KEYFILE", kf.as_str())]);
     assert!(!ok, "all-zero key material must be refused:\n{out}");
     // Too short: a truncated file must not silently yield a weaker key.
     let d = provenance_tmp("short");
+    write_key_derivation_context(&d, 1, PROVENANCE_ROLLUP_A, 7);
     let kf = write_keyfile(&d, "cosigner.key", "abcd", 0o600);
     let (ok, out) = run_provenance(&d, &[("INTMAX_COSIGNER_KEYFILE", kf.as_str())]);
     assert!(!ok, "a short key file must be refused:\n{out}");
     // Not hex at all.
     let d = provenance_tmp("nothex");
+    write_key_derivation_context(&d, 1, PROVENANCE_ROLLUP_A, 7);
     let kf = write_keyfile(
         &d,
         "cosigner.key",
@@ -1936,6 +2154,100 @@ fn malformed_key_files_are_rejected() {
     );
     let (ok, out) = run_provenance(&d, &[("INTMAX_COSIGNER_KEYFILE", kf.as_str())]);
     assert!(!ok, "a non-hex key file must be refused:\n{out}");
+}
+
+/// The key-derivation context `setup-backing` records in `channel_backing.json` (hunt-2 T1-7):
+/// under an operator secret, keys are derived for (chain id, Rollup, channel id). Written here
+/// directly so the provenance tests need no L1. Only the fields the derivation lookup reads.
+fn write_key_derivation_context(dir: &std::path::Path, chain_id: u64, rollup: &str, channel: u32) {
+    let backing = serde_json::json!({
+        "settled_tx_chain": "0x0000000000000000000000000000000000000000000000000000000000000000",
+        "intmax_state_root": "0x0000000000000000000000000000000000000000000000000000000000000000",
+        "fund": 0,
+        "rollup": rollup,
+        "key_derivation": {
+            "version": 2, "chainId": chain_id, "rollup": rollup, "channelId": channel
+        },
+    });
+    std::fs::write(dir.join("channel_backing.json"), backing.to_string()).unwrap();
+}
+const PROVENANCE_ROLLUP_A: &str = "0x00000000000000000000000000000000000000a1";
+const PROVENANCE_ROLLUP_B: &str = "0x00000000000000000000000000000000000000b2";
+
+/// (6) hunt-2 T1-7, through the real binary: one operator secret, one channel id, two deployments
+/// => two different identities; no recorded deployment => refused; a record of another channel or
+/// an unknown derivation version => refused.
+#[test]
+fn operator_secret_keys_are_bound_to_the_deployment() {
+    let secret = "33".repeat(32);
+    let pk_on = |tag: &str, chain_id: u64, rollup: &str| {
+        let d = provenance_tmp(tag);
+        let kf = write_keyfile(&d, "cosigner.key", &secret, 0o600);
+        write_key_derivation_context(&d, chain_id, rollup, 7);
+        let (ok, out) = run_provenance(&d, &[("INTMAX_COSIGNER_KEYFILE", kf.as_str())]);
+        assert!(ok, "{tag}: a recorded deployment must be accepted:\n{out}");
+        contribution_pk_g(&d)
+    };
+    let a = pk_on("dep_a", 1, PROVENANCE_ROLLUP_A);
+    assert_eq!(
+        a,
+        pk_on("dep_a_again", 1, PROVENANCE_ROLLUP_A),
+        "same deployment, same key"
+    );
+    assert_ne!(
+        a,
+        pk_on("dep_b_rollup", 1, PROVENANCE_ROLLUP_B),
+        "another Rollup, same chain"
+    );
+    assert_ne!(
+        a,
+        pk_on("dep_b_chain", 11155111, PROVENANCE_ROLLUP_A),
+        "another chain"
+    );
+
+    // No recorded deployment and no channel: refused, nothing derived.
+    let d = provenance_tmp("no_context");
+    let kf = write_keyfile(&d, "cosigner.key", &secret, 0o600);
+    let (ok, out) = run_provenance(&d, &[("INTMAX_COSIGNER_KEYFILE", kf.as_str())]);
+    assert!(
+        !ok,
+        "a directory with no key-derivation record must be refused:\n{out}"
+    );
+    assert!(
+        out.contains("setup-backing"),
+        "the refusal names the fix:\n{out}"
+    );
+    assert!(!d.join("contribution.json").exists());
+
+    // A record for another channel id than the one this process operates: refused.
+    let d = provenance_tmp("other_channel");
+    let kf = write_keyfile(&d, "cosigner.key", &secret, 0o600);
+    write_key_derivation_context(&d, 1, PROVENANCE_ROLLUP_A, 8);
+    let (ok, out) = run_provenance(&d, &[("INTMAX_COSIGNER_KEYFILE", kf.as_str())]);
+    assert!(!ok, "a record of another channel must be refused:\n{out}");
+
+    // A derivation version this build does not know: refused, not read as legacy.
+    let d = provenance_tmp("future_version");
+    let kf = write_keyfile(&d, "cosigner.key", &secret, 0o600);
+    write_key_derivation_context(&d, 1, PROVENANCE_ROLLUP_A, 7);
+    let raw = std::fs::read_to_string(d.join("channel_backing.json")).unwrap();
+    std::fs::write(
+        d.join("channel_backing.json"),
+        raw.replace("\"version\":2", "\"version\":9"),
+    )
+    .unwrap();
+    let (ok, out) = run_provenance(&d, &[("INTMAX_COSIGNER_KEYFILE", kf.as_str())]);
+    assert!(!ok, "an unknown derivation version must be refused:\n{out}");
+
+    // The test keys ignore the record entirely (checked-in fixtures depend on them).
+    let d_plain = provenance_tmp("insecure_plain");
+    let (ok, _) = run_provenance(&d_plain, &[("INTMAX_INSECURE_DETERMINISTIC_KEYS", "1")]);
+    assert!(ok);
+    let d_ctx = provenance_tmp("insecure_ctx");
+    write_key_derivation_context(&d_ctx, 1, PROVENANCE_ROLLUP_A, 7);
+    let (ok, _) = run_provenance(&d_ctx, &[("INTMAX_INSECURE_DETERMINISTIC_KEYS", "1")]);
+    assert!(ok);
+    assert_eq!(contribution_pk_g(&d_plain), contribution_pk_g(&d_ctx));
 }
 
 /// (5) THE PROOF THAT THE FIX IS REAL. A valid external secret must produce an identity that is
@@ -1959,6 +2271,7 @@ fn external_secret_changes_the_derived_identity_and_insecure_mode_warns() {
 
     // Two distinct operator secrets.
     let d_a = provenance_tmp("secret_a");
+    write_key_derivation_context(&d_a, 1, PROVENANCE_ROLLUP_A, 7);
     let kf_a = write_keyfile(&d_a, "cosigner.key", &"11".repeat(32), 0o600);
     let (ok, out) = run_provenance(&d_a, &[("INTMAX_COSIGNER_KEYFILE", kf_a.as_str())]);
     assert!(ok, "a well-formed key file must be accepted:\n{out}");
@@ -1969,6 +2282,7 @@ fn external_secret_changes_the_derived_identity_and_insecure_mode_warns() {
     let pk_a = contribution_pk_g(&d_a);
 
     let d_b = provenance_tmp("secret_b");
+    write_key_derivation_context(&d_b, 1, PROVENANCE_ROLLUP_A, 7);
     let kf_b = write_keyfile(&d_b, "cosigner.key", &"22".repeat(32), 0o600);
     let (ok, _out) = run_provenance(&d_b, &[("INTMAX_COSIGNER_KEYFILE", kf_b.as_str())]);
     assert!(ok);
@@ -1989,6 +2303,7 @@ fn external_secret_changes_the_derived_identity_and_insecure_mode_warns() {
     // Determinism under a FIXED secret is required: the same host must reproduce its own keys
     // across invocations, or every channel it created becomes unclosable.
     let d_a2 = provenance_tmp("secret_a2");
+    write_key_derivation_context(&d_a2, 1, PROVENANCE_ROLLUP_A, 7);
     let kf_a2 = write_keyfile(&d_a2, "cosigner.key", &"11".repeat(32), 0o600);
     let (ok, _out) = run_provenance(&d_a2, &[("INTMAX_COSIGNER_KEYFILE", kf_a2.as_str())]);
     assert!(ok);

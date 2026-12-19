@@ -191,7 +191,8 @@ contract CloseExitLivenessInvariantTest is CloseSettlementBase, ICloseExitOracle
             intent,
             manager.registeredMemberSetCommitment(),
             manager.activeMemberCount(),
-            uint32(manager.activeDelegateCount())
+            uint32(manager.activeDelegateCount()),
+            manager.deploymentDigest()
         );
     }
 
@@ -212,7 +213,8 @@ contract CloseExitLivenessInvariantTest is CloseSettlementBase, ICloseExitOracle
                 manager.registeredMemberSetCommitment(),
                 pending.finalStateVersion,
                 revivedStateVersion,
-                keccak256(abi.encodePacked("revived", revivedStateVersion))
+                keccak256(abi.encodePacked("revived", revivedStateVersion)),
+                manager.deploymentDigest()
             )
         );
     }

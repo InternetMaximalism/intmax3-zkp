@@ -33,13 +33,14 @@ import {CloseFundingMaterializer} from "../src/CloseFundingMaterializer.sol";
 import {MockPinnedMleVerifierV2} from "./helpers/MockPinnedMleVerifierV2.sol";
 import {TestProofDaVerifier} from "./helpers/ProofDaTestHelper.sol";
 
-/// @dev Exposes the two pure hash helpers so the test can state the sealed chain value exactly.
+/// @dev Exposes the two hash helpers so the test can state the sealed chain value exactly. The
+///      seal reads the Rollup's immutable `deploymentDigest` (hunt-2 T1-7), so it is `view`.
 contract AuditFixHRollupHarness is IntmaxRollup {
     constructor(address treasury, IPinnedMleVerifierV2 validity, IPinnedMleVerifierV2 withdrawal)
-        IntmaxRollup(treasury, validity, withdrawal, bytes32(0), 0.1 ether, 0.001 ether)
+        IntmaxRollup(treasury, validity, withdrawal, bytes32(0), 0.1 ether, 0.001 ether, 0)
     {}
 
-    function sealForTest(bytes32 blockHash, bytes32 headDigest) external pure returns (bytes32) {
+    function sealForTest(bytes32 blockHash, bytes32 headDigest) external view returns (bytes32) {
         return _sealPostedHead(blockHash, headDigest);
     }
 
@@ -174,15 +175,106 @@ contract AuditFixHPostedHeadTest is AuditFixHRollupDriver {
     }
 
     /// Byte-exact differential with Rust `posted_head::tests::posted_head_seal_differential`:
-    /// block hash = 0x0a.., head digest = 0x0e.. MUST give the same pinned constant on both sides.
+    /// block hash = 0x0a.., head digest = 0x0e.. MUST give the same pinned constants on both sides,
+    /// for the two deployments the shared `DeploymentDigest` golden vector pins:
+    ///   - the local devnet (chain 31337, any Rollup address): `PINNED_SEAL`;
+    ///   - chain 1, Rollup 0x1111…1111: `PINNED_SEAL_CHAIN_1`.
+    /// Both constants were also computed outside both code bases, as `cast keccak` of the 100
+    /// packed bytes `494d5048 || 0a*32 || 0e*32 || D`.
     /// SECURITY: a drift means the L1 chain and the validity circuit seal differently and no
-    /// signed sub-block can be finalized. Do not update the constant blindly.
-    function test_sealMatchesRustVector() public view {
-        assertEq(
-            harness.sealForTest(_rep32(0x0a), _rep32(0x0e)),
-            0x99d4031dd4f7b42fdca554d94c7d47e6628baaf4726d4fa1af655444e323ffcc,
-            "posted-head seal preimage drifted from Rust"
+    /// signed sub-block can be finalized. Do not update the constants blindly.
+    function test_sealMatchesRustVector() public {
+        // Local devnet: the Rollup address is not part of D, so any deployment address gives it.
+        vm.chainId(31337);
+        AuditFixHRollupHarness devnet = new AuditFixHRollupHarness(
+            makeAddr("treasury"), new MockPinnedMleVerifierV2(31337), new MockPinnedMleVerifierV2(31337)
         );
+        assertEq(
+            devnet.deploymentDigest(),
+            0xd29ada7b3e2aef9da667109027521778e4f3b9f59ede9d1816039f6e2f4fb0f1,
+            "D(31337, any)"
+        );
+        assertEq(
+            devnet.sealForTest(_rep32(0x0a), _rep32(0x0e)),
+            0xdcdd6ca646b4fe08324f3e47a6bd56132a16083fb42a826a575f0a0766410a0d,
+            "posted-head seal preimage drifted from Rust (devnet vector)"
+        );
+
+        // Chain 1, a Rollup constructed AT 0x1111…1111 (the constructor runs there, so
+        // `address(this)` inside it is that address).
+        vm.chainId(1);
+        address ones = 0x1111111111111111111111111111111111111111;
+        deployCodeTo(
+            "AuditFixHPostedHead.t.sol:AuditFixHRollupHarness",
+            abi.encode(makeAddr("treasury"), new MockPinnedMleVerifierV2(1), new MockPinnedMleVerifierV2(1)),
+            ones
+        );
+        AuditFixHRollupHarness mainnet = AuditFixHRollupHarness(ones);
+        assertEq(
+            mainnet.deploymentDigest(),
+            0xad151a8de6adaf355d4ca8c473fa8aee746e8a2db3d07b07b87761b11d3caaac,
+            "D(1, 0x1111...1111)"
+        );
+        assertEq(
+            mainnet.sealForTest(_rep32(0x0a), _rep32(0x0e)),
+            0xff0ff574ca9cbb323454c5f365d36ad53a710302add4bfb0572c05cfcfcc7e01,
+            "posted-head seal preimage drifted from Rust (chain-1 vector)"
+        );
+    }
+
+    /// The seal is the 100-byte keccak the docs state, with the Rollup's OWN deployment digest as
+    /// its last word (hunt-2 T1-7).
+    function test_sealIsTheStatedPreimage() public view {
+        bytes32 blockHash = keccak256("a block hash");
+        assertEq(
+            harness.sealForTest(blockHash, HEAD),
+            keccak256(abi.encodePacked(bytes4(0x494d5048), blockHash, HEAD, harness.deploymentDigest())),
+            "seal = keccak(IMPH || block hash || head digest || deploymentDigest)"
+        );
+        assertEq(abi.encodePacked(bytes4(0x494d5048), blockHash, HEAD, harness.deploymentDigest()).length, 100);
+        // The pre-fix 68-byte seal is no longer what the chain holds.
+        assertTrue(
+            harness.sealForTest(blockHash, HEAD) != keccak256(abi.encodePacked(bytes4(0x494d5048), blockHash, HEAD)),
+            "the seal must name the deployment"
+        );
+    }
+
+    /// Hunt-2 T1-7, validity lane: two Rollups on one public chain seal the SAME block hash and
+    /// the SAME signed head to different chain values, so a batch whose validity proof sealed a
+    /// head of one deployment cannot finalize on the other. On the local devnet all Rollups share
+    /// one digest (the `DeploymentDigest` devnet rule), hence one seal.
+    function test_sealDiffersPerDeployment_offTheDevnet() public {
+        bytes32 blockHash = keccak256("a block hash");
+        // `harness` was deployed under chain id 1 (`_deployRollup`).
+        AuditFixHRollupHarness second = new AuditFixHRollupHarness(
+            makeAddr("treasury"), new MockPinnedMleVerifierV2(1), new MockPinnedMleVerifierV2(1)
+        );
+        assertTrue(address(second) != address(harness));
+        assertTrue(second.deploymentDigest() != harness.deploymentDigest(), "two Rollups, two digests");
+        assertTrue(
+            second.sealForTest(blockHash, HEAD) != harness.sealForTest(blockHash, HEAD),
+            "one head must not seal to the same chain value on two deployments"
+        );
+
+        // Same address pair of deployments on another chain id: again different.
+        vm.chainId(11155111);
+        AuditFixHRollupHarness third = new AuditFixHRollupHarness(
+            makeAddr("treasury"), new MockPinnedMleVerifierV2(11155111), new MockPinnedMleVerifierV2(11155111)
+        );
+        assertTrue(third.deploymentDigest() != harness.deploymentDigest());
+        assertTrue(third.deploymentDigest() != second.deploymentDigest());
+
+        vm.chainId(31337);
+        AuditFixHRollupHarness devA = new AuditFixHRollupHarness(
+            makeAddr("treasury"), new MockPinnedMleVerifierV2(31337), new MockPinnedMleVerifierV2(31337)
+        );
+        AuditFixHRollupHarness devB = new AuditFixHRollupHarness(
+            makeAddr("treasury"), new MockPinnedMleVerifierV2(31337), new MockPinnedMleVerifierV2(31337)
+        );
+        assertTrue(address(devA) != address(devB));
+        assertEq(devA.deploymentDigest(), devB.deploymentDigest(), "devnet: one shared digest");
+        assertEq(devA.sealForTest(blockHash, HEAD), devB.sealForTest(blockHash, HEAD));
+        vm.chainId(1);
     }
 
     /// A signed sub-block posted with its head: the chain is the plain block hash sealed with the
@@ -423,7 +515,7 @@ contract AuditFixHPostedHeadTest is AuditFixHRollupDriver {
 ///         producer posts S_{v+1}'s digest with the block and any member closes on the recorded
 ///         head once the block is finalized.
 /// @dev Real IntmaxRollup, ChannelSettlementManager, ChannelSettlementVerifier and
-///      CloseFundingMaterializer; only the MLE cryptography is mocked. A close "proof" is the 103
+///      CloseFundingMaterializer; only the MLE cryptography is mocked. A close "proof" is the 111
 ///      limbs the verifier's strict binder expects, so limbs 65..66 carry the posted-head block
 ///      number exactly as the close circuit exposes it in posted-head mode.
 contract AuditFixHWithheldSignatureTest is AuditFixHRollupDriver {
@@ -568,7 +660,7 @@ contract AuditFixHWithheldSignatureTest is AuditFixHRollupDriver {
         });
     }
 
-    /// The 103 limbs a close proof for `i` exposes (ChannelSettlementVerifier strict binding).
+    /// The 111 limbs a close proof for `i` exposes (ChannelSettlementVerifier strict binding).
     function closeProof(ChannelSettlementManager.CloseIntent calldata i) external view returns (bytes memory) {
         uint256[] memory limbs = verifier.expectedCloseLimbs(
             CloseProofFields({
@@ -591,7 +683,8 @@ contract AuditFixHWithheldSignatureTest is AuditFixHRollupDriver {
                 finalSettledTxAccumulatorRoot: i.finalSettledTxAccumulatorRoot,
                 memberSetCommitment: manager.registeredMemberSetCommitment(),
                 memberCount: manager.activeMemberCount(),
-                minDelegateCount: 0
+                minDelegateCount: 0,
+                deployment: manager.deploymentDigest()
             }),
             0
         );

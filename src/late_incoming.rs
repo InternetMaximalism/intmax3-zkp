@@ -81,6 +81,13 @@ pub struct PreparedLateIncoming {
     /// claim, where L1 requires `statement.final_balance_state_h1` to be the closed head's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signed_head_member_set: Option<Bytes32>,
+    /// Limbs 67..75 of the statement in signed-head mode (hunt-2 T1-7): the deployment word of
+    /// the signed head, which L1 requires to equal the materializer's immutable deployment
+    /// digest (`deployment_digest(chain id, Rollup)`). Absent for a closed-head claim. A caller
+    /// that knows its Rollup compares before it submits; a head signed on another deployment
+    /// yields a statement L1 refuses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed_head_deployment: Option<Bytes32>,
     /// Exact calldata proof for materializer.claimLateIncoming(manager, compactProof).
     pub compact_proof: Vec<u8>,
     pub mle_json: String,
@@ -340,6 +347,8 @@ impl LateIncomingCheckpoint {
         let limbs = late_proof.public_inputs.to_u64_vec();
         let statement = LateIncomingPublicInputs::from_u64_slice(&limbs)?;
         let signed_head_member_set = LateIncomingPublicInputs::signed_head_member_set(&limbs)?;
+        // hunt-2 T1-7: `Some` exactly in signed-head mode (a mixed statement is an error here).
+        let signed_head_deployment = LateIncomingPublicInputs::signed_head_deployment(&limbs)?;
         ensure!(
             statement.channel_id as u64 == self.channel_id.as_u64()
                 && statement.close_intent_digest == self.close_intent_digest
@@ -354,12 +363,23 @@ impl LateIncomingCheckpoint {
                 statement.final_balance_state_h1,
                 self.final_balance_state_h1
             ),
-            (Some(head), Some(member_set)) => ensure!(
-                member_set == head.registered_member_set,
-                "the signed head was signed by member set {member_set}, not by the channel's \
-                 registered member set {}",
-                head.registered_member_set
-            ),
+            (Some(head), Some(member_set)) => {
+                ensure!(
+                    member_set == head.registered_member_set,
+                    "the signed head was signed by member set {member_set}, not by the channel's \
+                     registered member set {}",
+                    head.registered_member_set
+                );
+                // hunt-2 T1-7: the statement names the deployment the head's own proof names.
+                let head_deployment = crate::circuits::channel::signed_head_circuit::
+                    SignedHeadPublicInputs::from_u64_slice(&head.proof.public_inputs.to_u64_vec())
+                    .map_err(|e| anyhow::anyhow!("{e}"))?
+                    .deployment;
+                ensure!(
+                    signed_head_deployment == Some(head_deployment),
+                    "the late statement does not name the signed head's deployment {head_deployment}"
+                );
+            }
             _ => bail!("the late statement's head mode differs from the requested one"),
         }
         // Immunefi #104912, #104915: the Balance state AFTER this step is deliberately neither
@@ -370,6 +390,7 @@ impl LateIncomingCheckpoint {
         Ok(PreparedLateIncoming {
             statement,
             signed_head_member_set,
+            signed_head_deployment,
             compact_proof: exported.compact_proof,
             mle_json: exported.mle_json,
             mle_config_json: exported.mle_config_json,
@@ -457,6 +478,7 @@ mod tests {
                 amount: u64::MAX,
             },
             signed_head_member_set: None,
+            signed_head_deployment: None,
             compact_proof: vec![1, 2, 3],
             mle_json: "wire fixture".into(),
             mle_config_json: "config fixture".into(),
@@ -509,6 +531,7 @@ mod tests {
     fn prepared_receipt_names_the_signed_head_member_set_only_in_signed_head_mode() {
         let signed = PreparedLateIncoming {
             signed_head_member_set: Some(word(9)),
+            signed_head_deployment: Some(word(10)),
             ..prepared()
         };
         let json = serde_json::to_value(&signed).unwrap();
@@ -516,13 +539,21 @@ mod tests {
             json["signedHeadMemberSet"],
             serde_json::to_value(word(9)).unwrap()
         );
+        // hunt-2 T1-7: and the deployment word L1 will compare with its own digest.
+        assert_eq!(
+            json["signedHeadDeployment"],
+            serde_json::to_value(word(10)).unwrap()
+        );
         let restored: PreparedLateIncoming = serde_json::from_value(json).unwrap();
         assert_eq!(restored.signed_head_member_set, Some(word(9)));
+        assert_eq!(restored.signed_head_deployment, Some(word(10)));
 
         let closed = serde_json::to_value(prepared()).unwrap();
         assert!(closed.get("signedHeadMemberSet").is_none());
+        assert!(closed.get("signedHeadDeployment").is_none());
         let restored: PreparedLateIncoming = serde_json::from_value(closed).unwrap();
         assert_eq!(restored.signed_head_member_set, None);
+        assert_eq!(restored.signed_head_deployment, None);
     }
 
     /// An artifact written before the cursor was removed still names a `nextCheckpoint`. It

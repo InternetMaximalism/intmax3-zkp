@@ -32,11 +32,14 @@ use crate::{
     block_producer_service::{
         BlockProducerAnchor, BlockProducerReceipt, BlockProducerService, BlockProducerServiceError,
     },
-    circuits::validity::block_hash_chain::{
-        block_chain_pis::BlockChainPublicInputs,
-        block_hash_chain_processor::BlockHashChainProcessor,
-        ext_public_state::ExtendedPublicState,
-        validity_circuit::{ValidityCircuit, ValidityPublicInputs},
+    circuits::{
+        validity::block_hash_chain::{
+            block_chain_pis::BlockChainPublicInputs,
+            block_hash_chain_processor::BlockHashChainProcessor,
+            ext_public_state::ExtendedPublicState,
+            validity_circuit::{ValidityCircuit, ValidityPublicInputs},
+        },
+        witness::block_witness_generator::BpSigEvent,
     },
     common::u63::BlockNumber,
     ethereum_types::{
@@ -396,8 +399,42 @@ struct ResidentCircuits {
     fingerprint: Bytes32,
 }
 
+/// Upper bound of producer blocks in one candidate under [`CandidateSpanPolicy::EndAtSignedBlock`].
+///
+/// SECURITY (hunt-2 E6-2): the posting driver sends one L1 transaction per producer block and
+/// waits for L1 finality after each, while `IntmaxRollup` lets anyone remove a submission that is
+/// not finalized 3,600 L1 blocks (about 12 h) after its first round. A candidate that is fixed
+/// once proved and longer than that many rounds can therefore never be finalized, and a run of
+/// keyless deposit blocks (one per deposit a channel imports) could build one. Sixteen rounds stay
+/// far inside the deadline; the root after any block is a valid span end, so cutting a candidate
+/// there costs one more finalization and nothing else.
+pub const MAX_CANDIDATE_BLOCKS: u64 = 16;
+
+/// Where a new validity candidate ends.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CandidateSpanPolicy {
+    /// End at the first block after the finalized cursor that applied a channel's N-of-N
+    /// signature, or at the journal head when no such block is pending, and in either case no
+    /// later than [`MAX_CANDIDATE_BLOCKS`] blocks after the cursor. Default.
+    ///
+    /// SECURITY (hunt-2 T1-6, S2 section X): L1 attests a signed-head backing only against a
+    /// root that ends a finalized batch (`isFinalizedStateRoot`), and a debit head's pre-sign
+    /// exit kit is anchored exactly after its own block. A candidate that runs past that block
+    /// finalizes only its end root; the debit raises `lastPostedBlock`, so every older head stops
+    /// being current while the debit head's kit can never be attested: the channel has no
+    /// closable head until whoever holds its private Balance state re-proves the kit. Ending the
+    /// candidate at every signed block makes the kit's own root the finalized one. The price is
+    /// one L1 finalization per signed block.
+    #[default]
+    EndAtSignedBlock,
+    /// The pre-hunt-2 behaviour: always prove through the journal head. Only for an operator
+    /// who re-anchors exit kits by other means; it reopens the case above.
+    JournalHead,
+}
+
 /// One process owns one snapshot lock and one resident circuit set.
 pub struct ValidityProverService {
+    span_policy: CandidateSpanPolicy,
     snapshot_path: PathBuf,
     _snapshot_lock: SnapshotLock,
     disk: ValidityProverSnapshot,
@@ -470,6 +507,7 @@ impl ValidityProverService {
             circuit_build_elapsed_ms,
             circuit_build_peak_rss_bytes,
             poisoned: false,
+            span_policy: CandidateSpanPolicy::default(),
         })
     }
 
@@ -514,7 +552,17 @@ impl ValidityProverService {
             circuit_build_elapsed_ms,
             circuit_build_peak_rss_bytes,
             poisoned: false,
+            span_policy: CandidateSpanPolicy::default(),
         })
+    }
+
+    /// Choose where new candidates end. Process-local: a pending candidate is never re-cut.
+    pub fn set_candidate_span_policy(&mut self, policy: CandidateSpanPolicy) {
+        self.span_policy = policy;
+    }
+
+    pub fn candidate_span_policy(&self) -> CandidateSpanPolicy {
+        self.span_policy
     }
 
     pub fn status(&self) -> Result<ValidityProverStatus, ValidityProverServiceError> {
@@ -654,9 +702,12 @@ impl ValidityProverService {
         Ok(())
     }
 
-    /// Prove every producer block after the L1-finalized cursor up to the current journal head.
-    /// Retrying the same request id returns the already durable candidate without rebuilding or
-    /// reproving anything.
+    /// Prove the producer blocks after the L1-finalized cursor up to the span end chosen by
+    /// [`CandidateSpanPolicy`]: by default the first block that applied a channel signature, else
+    /// the journal head. A journal that holds more than one such block is therefore proved by
+    /// several successive candidates; the caller repeats prove / publish / acknowledge until the
+    /// finalized cursor is the journal head. Retrying the same request id returns the already
+    /// durable candidate without rebuilding or reproving anything.
     pub fn prove_candidate(
         &mut self,
         request_id: String,
@@ -679,9 +730,17 @@ impl ValidityProverService {
         // A terminal close is first persisted as a non-authoritative producer candidate. Prove
         // that exact frozen candidate; never silently fall back to the older authoritative head.
         // Ordinary non-terminal validity batches continue to target the committed head.
-        let (target_anchor, target_producer) = producer_proof_target(producer)?;
+        let (target_anchor, target_producer, final_state) = match self.signed_span_end(producer)? {
+            // A committed signed block ends the span. It is part of the authoritative journal, so
+            // it precedes any staged (prepared) entry and is proved from the committed producer.
+            Some((anchor, state)) => (anchor, producer.producer()?, state),
+            None => {
+                let (anchor, target) = producer_proof_target(producer)?;
+                let state = target.current_extended_public_state();
+                (anchor, target, state)
+            }
+        };
         let initial_state = decode_extended_state(&self.disk.finalized.extended_state)?;
-        let final_state = target_producer.current_extended_public_state();
         if final_state.commitment() != target_anchor.extended_state_commitment
             || final_state.inner.block_number.as_u64() != target_anchor.block_number
             || final_state.bp_sig_chain != target_anchor.bp_sig_chain
@@ -763,8 +822,15 @@ impl ValidityProverService {
             &self.circuits.aggregate_list.verifier_data(),
             "finalized aggregate-list proof",
         )?;
+        // The span may end before the journal head: take exactly the signature events its final
+        // state commits to, never the whole producer history.
+        let event_end = signature_event_count_at(
+            events,
+            self.disk.finalized.signature_event_count,
+            final_state.bp_sig_chain,
+        )?;
         let mut running_chain = initial_state.bp_sig_chain;
-        for event in &events[self.disk.finalized.signature_event_count..] {
+        for event in &events[self.disk.finalized.signature_event_count..event_end] {
             let aggregate_proof = self
                 .circuits
                 .aggregate
@@ -841,8 +907,7 @@ impl ValidityProverService {
         let validity_proof_bytes = validity_proof.to_bytes();
         let metrics = ValidityProofMetrics {
             block_count: final_block - initial_block,
-            appended_signature_event_count: events.len()
-                - self.disk.finalized.signature_event_count,
+            appended_signature_event_count: event_end - self.disk.finalized.signature_event_count,
             block_chain_elapsed_ms,
             aggregate_list_elapsed_ms,
             validity_elapsed_ms,
@@ -866,7 +931,7 @@ impl ValidityProverService {
                 final_block_number: final_block,
                 initial_extended_state_commitment: initial_state.commitment(),
                 final_extended_state_commitment: final_state.commitment(),
-                signature_event_count: events.len(),
+                signature_event_count: event_end,
                 metrics,
             },
             initial_extended_state: initial_state.to_u64_vec(),
@@ -885,6 +950,47 @@ impl ValidityProverService {
         }
         self.disk = next_disk;
         Ok(candidate.receipt)
+    }
+
+    /// The committed block a new candidate must end at (the first signed block, or the length
+    /// cap), with the extended state the journal recorded there; `None` when the policy names
+    /// none or the journal head is nearer than both.
+    fn signed_span_end(
+        &self,
+        producer: &BlockProducerService,
+    ) -> Result<Option<(BlockProducerAnchor, ExtendedPublicState)>, ValidityProverServiceError>
+    {
+        if self.span_policy != CandidateSpanPolicy::EndAtSignedBlock {
+            return Ok(None);
+        }
+        let finalized = &self.disk.finalized.anchor;
+        let signed = producer.first_signed_block_anchor_after(finalized.generation)?;
+        // The length cap (hunt-2 E6-2): the first generation that reaches the last admissible
+        // block. `None` when the journal head is nearer than the cap.
+        let capped = match finalized.block_number.checked_add(MAX_CANDIDATE_BLOCKS) {
+            Some(block) => producer.first_anchor_at_block_after(finalized.generation, block)?,
+            None => None,
+        };
+        let anchor = match (signed, capped) {
+            (Some(signed), Some(capped)) => {
+                if signed.generation <= capped.generation {
+                    signed
+                } else {
+                    capped
+                }
+            }
+            (Some(anchor), None) | (None, Some(anchor)) => anchor,
+            (None, None) => return Ok(None),
+        };
+        let state = producer
+            .extended_public_state_at_generation(anchor.generation)?
+            .ok_or_else(|| {
+                ValidityProverServiceError::ProducerReconciliation(format!(
+                    "producer journal has no extended state at generation {}",
+                    anchor.generation
+                ))
+            })?;
+        Ok(Some((anchor, state)))
     }
 
     pub fn candidate_artifact(
@@ -2703,6 +2809,28 @@ fn verify_event_prefix_core(
         )));
     }
     Ok(())
+}
+
+/// The number of leading signature events whose aggregate-list commitment is `chain`, searched
+/// from `from` (the finalized cursor) on. Fails closed when no prefix commits to it.
+fn signature_event_count_at(
+    events: &[BpSigEvent],
+    from: usize,
+    chain: Bytes32,
+) -> Result<usize, ValidityProverServiceError> {
+    if from > events.len() {
+        return Err(ValidityProverServiceError::ProducerReconciliation(
+            "finalized signature cursor is ahead of producer history".into(),
+        ));
+    }
+    let entries: Vec<_> = events.iter().map(|event| event.entry()).collect();
+    (from..=events.len())
+        .find(|&count| agg_list_commitment(&entries[..count]) == chain)
+        .ok_or_else(|| {
+            ValidityProverServiceError::ProducerReconciliation(format!(
+                "no signature-event prefix from {from} commits to the span's final chain {chain}"
+            ))
+        })
 }
 
 fn verify_aggregate_list_checkpoint(

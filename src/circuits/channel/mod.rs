@@ -14,6 +14,10 @@ pub mod state_update_verifier;
 pub mod withdrawal_claim_circuit;
 pub mod withdrawal_claim_pis;
 
+#[cfg(test)]
+mod cross_deployment_signed_head_gap;
+#[cfg(test)]
+mod deployment_bound_circuit_sizes;
 pub mod late_deposit_circuit;
 pub mod late_incoming_circuit;
 #[cfg(all(test, feature = "authenticated-tail-receive"))]

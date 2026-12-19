@@ -500,9 +500,14 @@ pub fn verify_channel_backing(
                 WalletError(format!("backing balance proof deserialization failed: {e}"))
             })?;
 
-    // 1. The base-layer balance proof must really verify (it is validity-proof-backed: the balance
-    //    circuit only advances against a proven `PublicState`). A fabricated proof is rejected
-    //    here.
+    // 1. The base-layer balance proof must really verify. SECURITY (hunt-2 T1-4): this proves that
+    //    the Balance steps are consistent with SOME chain of `PublicState`s, not with the real one.
+    //    The Balance IVC takes each new public state as a free witness and only opens the previous
+    //    one inside it (`update_public_state.rs`); its base case is a constant. So a prover can run
+    //    the real circuits over a deposit/tx history no rollup ever held, and the result verifies
+    //    here. What ties the history to the chain is the kit's backing root: L1 checks it at close
+    //    (`isFinalizedStateRoot`), and a signer checks it BEFORE signing with
+    //    [`anchor_exit_kit_root`]. A caller that signs on this function alone has no anchor.
     balance_vd
         .verify(proof.clone())
         .map_err(|e| WalletError(format!("backing balance proof verification FAILED: {e}")))?;
@@ -548,6 +553,420 @@ pub fn verify_channel_backing(
         );
     }
 
+    Ok(())
+}
+
+// ─────────────────────────────────────────────────────────────────────────────────────────────
+// Exit-kit anchor (hunt-2 T1-4 / T1-5 / T1-6): what ties a kit's backing root to the real chain
+// at SIGNING time. Every check reads current state (the Rollup, the signer's own producer
+// journal); none waits for a block post or for finality, so a co-signature stays final the
+// moment the sig-cluster signs (owner rule 2026-11-25).
+// ─────────────────────────────────────────────────────────────────────────────────────────────
+
+/// How a signer tied an exit kit's backing root to the real chain when it accepted the kit.
+/// Stored in the signer's receipt in place of the retired `backingRootFinalized` flag.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum ExitKitAnchor {
+    /// No anchor was established: a receipt written before this rule, or a kit of foreign
+    /// provenance. Never sufficient for a signature that moves assets out of the channel.
+    #[default]
+    Unanchored,
+    /// The Rollup answered `isFinalizedStateRoot(backingRoot) == true` when the signer asked.
+    /// Finalized roots are permanent, so this never goes stale.
+    L1Finalized,
+    /// The root is a state of a producer journal the signer replayed itself (the journal of its
+    /// own balance service, or a replica it verified), and that journal extended the Rollup's
+    /// finalized and posted chain and named only deposits and registrations the Rollup recorded
+    /// when the signer asked.
+    #[serde(rename_all = "camelCase")]
+    ReplayedJournal {
+        journal_tail_hash: Bytes32,
+        generation: u64,
+        /// The root is the journal's staged entry (a pre-sign debit kit is anchored there).
+        staged: bool,
+        l1_finalized_generation: u64,
+        l1_posted_block_number: u64,
+    },
+}
+
+impl ExitKitAnchor {
+    pub fn is_anchored(&self) -> bool {
+        !matches!(self, Self::Unanchored)
+    }
+}
+
+/// The Rollup state a signer reads when it anchors a kit. All answers must come from ONE L1
+/// block so that they describe one state; the caller chooses that block ("now").
+///
+/// SECURITY: an `Err` is a failed read and makes the caller refuse; it is never "not found".
+pub trait ExitKitL1View {
+    /// `isFinalizedStateRoot(root)`.
+    fn is_finalized_state_root(&self, root: Bytes32) -> Result<bool, String>;
+    /// `(latestFinalizedBlockNumber, latestFinalizedStateRoot)`.
+    fn latest_finalized(&self) -> Result<(u64, Bytes32), String>;
+    /// `(blockNumber, blockHashChain)`: the last posted sub-block and the chain value there.
+    fn posted_head(&self) -> Result<(u64, Bytes32), String>;
+    /// Whether the Rollup recorded exactly this pair of cumulative pending chains
+    /// (`_pendingChainsCheckpoints`, written by every `deposit`, every `registerChannel` and the
+    /// constructor). A cumulative chain value fixes the whole sequence below it, so a recorded
+    /// pair means every deposit and registration folded into it exists on L1.
+    fn pending_chains_recorded(
+        &self,
+        deposit_hash_chain: Bytes32,
+        channel_reg_hash_chain: Bytes32,
+    ) -> Result<bool, String>;
+}
+
+/// Decide whether `backing_root` (a kit's `finalized_extended_state_commitment`) is a state the
+/// signer can itself tie to the real chain, and say how.
+///
+/// Accepted, in this order:
+/// 1. the Rollup reports the root finalized; or
+/// 2. the root is a state of `journal` (replayed by this signer), AND
+///    - (a) the journal contains the Rollup's latest finalized state (same block number, same
+///      commitment), so everything at or below it is the finalized history; for a root above that
+///      state, additionally
+///    - (b) the journal's state at the Rollup's posted block number has the Rollup's
+///      `blockHashChain`, so everything at or below it is what was posted; and
+///    - (c) the pair of cumulative deposit / registration chains at the root is a pair the Rollup
+///      recorded, so the part the Rollup has not seen yet names no deposit and no channel
+///      registration that does not exist on L1.
+///
+/// SECURITY (what this closes): a kit proved over a history that forks off the real chain and
+/// adds a deposit, a registration or a block the Rollup does not have is refused, whoever
+/// supplies the kit and whoever supplies the journal (executed: hunt-2 T1-4). Everything in an
+/// accepted history is either on L1 or a sub-block the journal replay saw N-of-N signed by a
+/// channel registered on L1, funded by L1 deposits.
+///
+/// SECURITY (what remains): the part of the journal above the Rollup's posted head is the block
+/// producer's promise. The Rollup cannot confirm it without a wait, which the owner rule forbids.
+/// A block producer that posts a different order, or a journal source that hides a second
+/// successor signed by a colluding sig-cluster, is not detected here. A signer must therefore
+/// take the journal from its own balance service or from the block producer, never from the
+/// party that proposes the transition.
+///
+/// Native only: the producer journal does not exist in the browser build, and no browser code
+/// co-signs an asset-moving head.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn anchor_exit_kit_root(
+    backing_root: Bytes32,
+    journal: Option<&crate::block_producer_service::ReplayedJournal>,
+    l1: &dyn ExitKitL1View,
+) -> WResult<ExitKitAnchor> {
+    let l1_read = |what: &str, error: String| {
+        WalletError(format!(
+            "EXIT KIT NOT ANCHORED: reading {what} from the Rollup failed ({error}); refusing \
+             rather than assuming"
+        ))
+    };
+    if backing_root == Bytes32::default() {
+        return bail("EXIT KIT NOT ANCHORED: the kit's backing root is zero");
+    }
+    if l1
+        .is_finalized_state_root(backing_root)
+        .map_err(|e| l1_read("isFinalizedStateRoot", e))?
+    {
+        return Ok(ExitKitAnchor::L1Finalized);
+    }
+    let journal = journal.ok_or_else(|| {
+        WalletError(format!(
+            "EXIT KIT NOT ANCHORED: backing root {backing_root} is not a finalized Rollup state \
+             and this signer has no producer journal of its own to find it in. A kit of foreign \
+             provenance over an unanchored root is refused"
+        ))
+    })?;
+    // The newest journal state with this commitment. Entries that post no block (head sync,
+    // delegate join) repeat the previous commitment; any of them names the same state.
+    let anchor = journal
+        .anchors
+        .iter()
+        .rev()
+        .find(|anchor| anchor.extended_state_commitment == backing_root)
+        .ok_or_else(|| {
+            WalletError(format!(
+                "EXIT KIT NOT ANCHORED: backing root {backing_root} is neither a finalized \
+                 Rollup state nor a state of the producer journal this signer replayed (tail \
+                 {}): the kit was proved over another history",
+                journal.tail_hash
+            ))
+        })?;
+    let committed = || journal.anchors.iter().rev().filter(|anchor| !anchor.staged);
+
+    // (a) the journal extends the finalized chain.
+    let (finalized_block, finalized_root) = l1
+        .latest_finalized()
+        .map_err(|e| l1_read("the latest finalized state", e))?;
+    let finalized_state = if finalized_block == 0 {
+        // No block is finalized yet, so there is no finalized history to compare (the genesis
+        // root of a Rollup is a deployment parameter, not a state this journal produced). The
+        // posted-head and pending-chain checks below still cover everything above genesis.
+        journal.anchors.first()
+    } else {
+        committed().find(|anchor| {
+            anchor.block_number == finalized_block
+                && anchor.extended_state_commitment == finalized_root
+        })
+    };
+    let finalized = finalized_state.ok_or_else(|| {
+        WalletError(format!(
+            "EXIT KIT NOT ANCHORED: the producer journal this signer replayed does not contain \
+             the Rollup's latest finalized state (block {finalized_block}, root \
+             {finalized_root}); it is stale or it is not this Rollup's history"
+        ))
+    })?;
+    let (posted_block, posted_chain) = l1
+        .posted_head()
+        .map_err(|e| l1_read("the posted block head", e))?;
+    let provenance = |anchor: &crate::block_producer_service::ReplayedJournalAnchor| {
+        ExitKitAnchor::ReplayedJournal {
+            journal_tail_hash: journal.tail_hash,
+            generation: anchor.generation,
+            staged: anchor.staged,
+            l1_finalized_generation: finalized.generation,
+            l1_posted_block_number: posted_block,
+        }
+    };
+    if !anchor.staged && anchor.generation <= finalized.generation {
+        return Ok(provenance(anchor));
+    }
+
+    // (b) the journal extends the posted chain.
+    if posted_block < finalized_block {
+        return bail(
+            "EXIT KIT NOT ANCHORED: the Rollup reports a posted block below its finalized block; \
+             the reads are not one state",
+        );
+    }
+    let posted = committed()
+        .find(|anchor| anchor.block_number == posted_block)
+        .ok_or_else(|| {
+            WalletError(format!(
+                "EXIT KIT NOT ANCHORED: the Rollup has posted block {posted_block} and the \
+                 producer journal this signer replayed has no such block; the journal is stale"
+            ))
+        })?;
+    if posted.block_hash_chain != posted_chain {
+        return bail(format!(
+            "EXIT KIT NOT ANCHORED: at posted block {posted_block} the producer journal this \
+             signer replayed has block hash chain {} and the Rollup has {posted_chain}; the \
+             journal is not what was posted",
+            posted.block_hash_chain
+        ));
+    }
+    if anchor.block_number < posted_block {
+        return Ok(provenance(anchor));
+    }
+
+    // (c) nothing above the posted head names a deposit or registration L1 does not have.
+    if l1
+        .pending_chains_recorded(anchor.deposit_hash_chain, anchor.channel_reg_hash_chain)
+        .map_err(|e| l1_read("the pending-chains checkpoint", e))?
+    {
+        Ok(provenance(anchor))
+    } else {
+        bail(format!(
+            "EXIT KIT NOT ANCHORED: the kit's history (journal generation {}, block {}) names a \
+             deposit chain {} / registration chain {} that the Rollup never recorded: it \
+             contains a deposit or a channel registration that does not exist on L1",
+            anchor.generation,
+            anchor.block_number,
+            anchor.deposit_hash_chain,
+            anchor.channel_reg_hash_chain
+        ))
+    }
+}
+
+/// The funding rule of a debit's pre-sign kit (hunt-2 T1-6, signer side).
+///
+/// A debit (an inter-channel send or a burn) lands in one block of the kit's history. This
+/// requires that the kit's Balance proof has processed that very send at the kit's anchor block:
+/// `processed_send_block_number == anchor_block_number`. Together with what the verified kit
+/// already proves, the debit is then funded where it lands:
+/// * the kit's statement key is the proposed successor's, so the Balance settle chain ends with
+///   this debit (`verify_channel_backing` check 3);
+/// * a Balance send step exists only with a spend proof, and a spend proof exists only if every
+///   transfer subtracts from the base asset tree without borrow (`spend_circuit`), so every unit
+///   the debit moves was received by the Balance in a block below the debit's block;
+/// * the backing circuit forces the asset tree to equal the successor's fund vector exactly.
+///
+/// So a kit that passes this check and [`anchor_exit_kit_root`] cannot belong to a debit whose
+/// funding is later than, or absent from, the history the signer anchored. `anchor` must be the
+/// result of [`anchor_exit_kit_root`] for this kit's root.
+pub fn verify_debit_exit_kit_funding(
+    successor: &ChannelState,
+    processed_send_block_number: u64,
+    anchor_block_number: u64,
+    anchor: &ExitKitAnchor,
+) -> WResult<()> {
+    if successor.h2_tag == Bytes32::default() {
+        return bail("DEBIT FUNDING: a debit successor must carry its block authorization (H2)");
+    }
+    if !anchor.is_anchored() {
+        return bail(
+            "DEBIT FUNDING: the debit's exit kit is not anchored to the real chain, so its \
+             Balance proof says nothing about the pool that will pay this debit",
+        );
+    }
+    if processed_send_block_number == 0 || processed_send_block_number != anchor_block_number {
+        return bail(format!(
+            "DEBIT FUNDING: the kit's Balance proof processed own sends up to block \
+             {processed_send_block_number} and is anchored at block {anchor_block_number}; a \
+             debit's kit must have processed the debit at its own anchor block, otherwise the \
+             debit is not proved funded where it lands"
+        ));
+    }
+    Ok(())
+}
+
+/// What a destination sig-cluster checks about the SOURCE of an inter-channel credit before it
+/// signs the credit (hunt-2 T1-5), besides the posted-block rule
+/// ([`verify_inter_channel_credit_source_posted`]). Everything here is presented or read at
+/// signing time.
+///
+/// 1. The source is a channel registered on L1 with exactly the sig-cluster of `a_trusted_record`:
+///    `l1_member_set_commitment` is what the destination's signer read from
+///    `IntmaxRollup.channelMemberSetCommitment(source)` now. An unregistered source (zero) or one
+///    registered with other keys is refused: its debit can never be in a posted block.
+/// 2. The source's debit head is backed by a pre-sign exit kit that the DESTINATION's signer
+///    anchored itself (`source_debit_anchor`, from [`anchor_exit_kit_root`] over the destination
+///    signer's own journal and L1 view) and that satisfies the debit funding rule. A real source
+///    always holds this kit when it signs (it could not sign the debit without it), so it can
+///    always present it. A debit that is staged nowhere, or that the source's base pool cannot pay,
+///    has no such kit.
+///
+/// SECURITY: this function alone does not say the source's block is on L1 (a kit may be anchored
+/// at a staged journal state). The credit gate therefore also requires
+/// [`verify_inter_channel_credit_source_posted`]; neither check replaces the other. The posted
+/// digest is block-producer calldata until its batch is finalized, so the N-of-N verification of
+/// the source head under the L1-registered sig-cluster (check 1 here plus
+/// [`verify_inter_channel_credit_transition`]) is what makes the head authentic.
+pub fn verify_inter_channel_credit_source_evidence(
+    a_signed_state: &ChannelState,
+    a_trusted_record: &ChannelRecord,
+    l1_member_set_commitment: Bytes32,
+    source_kit_statement_key: (ChannelId, Bytes32, Bytes32),
+    source_kit_processed_send_block_number: u64,
+    source_kit_anchor_block_number: u64,
+    source_debit_anchor: &ExitKitAnchor,
+) -> WResult<()> {
+    if a_signed_state.channel_id != a_trusted_record.channel_id {
+        return bail("CREDIT SOURCE: the source head is not a head of the trusted source record");
+    }
+    if l1_member_set_commitment == Bytes32::default() {
+        return bail(format!(
+            "CREDIT SOURCE: channel {} is not registered on the Rollup; a debit of an \
+             unregistered channel can never be posted, so its credit is refused",
+            a_trusted_record.channel_id.as_u64()
+        ));
+    }
+    let expected = registered_member_set_commitment(a_trusted_record)?;
+    if l1_member_set_commitment != expected {
+        return bail(format!(
+            "CREDIT SOURCE: the Rollup registered channel {} with sig-cluster commitment \
+             {l1_member_set_commitment}, the presented source record commits to {expected}",
+            a_trusted_record.channel_id.as_u64()
+        ));
+    }
+    let head_key = (
+        a_signed_state.channel_id,
+        a_signed_state.balance_state.settled_tx_chain,
+        crate::common::channel::token_funds_digest(
+            &a_signed_state.balance_state.token_registry,
+            a_signed_state.balance_state.token_count,
+            &a_signed_state.channel_fund.amounts,
+        ),
+    );
+    if source_kit_statement_key != head_key {
+        return bail(
+            "CREDIT SOURCE: the presented source exit kit does not back the source's debit head \
+             (channel, settled chain or funds digest differ)",
+        );
+    }
+    verify_debit_exit_kit_funding(
+        a_signed_state,
+        source_kit_processed_send_block_number,
+        source_kit_anchor_block_number,
+        source_debit_anchor,
+    )
+    .map_err(|error| WalletError(format!("CREDIT SOURCE: {}", error.0)))
+}
+
+/// The posted-block rule of an inter-channel credit (hunt-2 T1-5, owner decision 2026-12-18): a
+/// destination sig-cluster releases its import signatures (`InterChannelFundImport`,
+/// `InterChannelBundleApply`) for the source debit head `a_signed_state` only once its own signer
+/// reads, on L1, that the source's sub-block is POSTED.
+///
+/// * `source_block_number` is the block the source debit landed in, as the source's exit kit or the
+///   block producer's receipt names it. It is an untrusted hint: the L1 equality is the check.
+/// * `l1_block_number` is `IntmaxRollup.blockNumber()` and `l1_posted_head_digest` is
+///   `IntmaxRollup.postedHeadDigest(source_block_number)`, both read by the destination's signer at
+///   ONE L1 block at signing time. The caller refuses on any failed read; this function never sees
+///   "unknown".
+///
+/// This is the one sanctioned exception to "no signature waits for a block post": the gate does
+/// not wait either (it refuses now and the same credit is presented again later), but the
+/// destination's import does not exist before the source block is on L1. Every other signature,
+/// the source's debit included, stays immediate.
+///
+/// SECURITY (why the refusal costs nothing): a refused credit leaves no trace in the destination
+/// (no ledger entry, no signature, no state change), so the destination keeps signing its own
+/// traffic and the same credit applies later on whatever head the destination then has. The payee
+/// holds the source's N-of-N signed debit meanwhile; if the destination closes before importing,
+/// the late-incoming lane pays it.
+///
+/// SECURITY (what remains): "posted" is not "finalized". A posted block whose batch is never
+/// finalized is removed at the finalize deadline together with its `postedHeadDigest`; a credit
+/// imported in that window is then unbacked. Posting a block that cannot be finalized is a block
+/// producer fault (it forfeits the posting bond), not something a source sig-cluster can cause
+/// alone. `postedHeadDigest` is unauthenticated calldata until finalization, which is why this
+/// check is additional to, never instead of, the N-of-N verification of `a_signed_state`.
+pub fn verify_inter_channel_credit_source_posted(
+    a_signed_state: &ChannelState,
+    source_block_number: u64,
+    l1_block_number: u64,
+    l1_posted_head_digest: Bytes32,
+) -> WResult<()> {
+    if a_signed_state.h2_tag == Bytes32::default() {
+        return bail(
+            "CREDIT SOURCE NOT POSTED: the source head carries no block authorization (H2), so \
+             no posted sub-block can be its debit",
+        );
+    }
+    if a_signed_state.digest == Bytes32::default()
+        || a_signed_state.digest != a_signed_state.signing_digest()
+    {
+        return bail(
+            "CREDIT SOURCE NOT POSTED: the source head's digest is not the digest of its signed \
+             preimage",
+        );
+    }
+    if source_block_number == 0 {
+        return bail(
+            "CREDIT SOURCE NOT POSTED: no block number is named for the source debit (block 0 is \
+             the genesis block and carries no signed head)",
+        );
+    }
+    if source_block_number > l1_block_number {
+        return bail(format!(
+            "CREDIT SOURCE NOT POSTED: the source debit is named in block {source_block_number} \
+             and the Rollup has posted up to block {l1_block_number}; the import is signed only \
+             after the source block is posted"
+        ));
+    }
+    if l1_posted_head_digest == Bytes32::default() {
+        return bail(format!(
+            "CREDIT SOURCE NOT POSTED: the Rollup records no signed head for block \
+             {source_block_number}"
+        ));
+    }
+    if l1_posted_head_digest != a_signed_state.digest {
+        return bail(format!(
+            "CREDIT SOURCE NOT POSTED: the Rollup records head {l1_posted_head_digest} for block \
+             {source_block_number}, the presented source debit head is {}",
+            a_signed_state.digest
+        ));
+    }
     Ok(())
 }
 
@@ -1051,7 +1470,13 @@ pub fn assemble_genesis_state(
 ) -> WResult<ChannelState> {
     // Legacy/UNBACKED genesis: zero settle-chain + zero intmax_state_root. A channel assembled this
     // way has NO deposit backing, so `verify_channel_backing` REFUSES to co-sign it (fail-closed).
+    //
+    // hunt-2 T1-7: it also names the LOCAL DEVNET deployment (chain 31337), never a public one.
+    // This is the test/devnet convenience entry; every production genesis goes through
+    // `assemble_genesis_state_backed` with the deployment of its own Rollup, and a signer on a
+    // public chain refuses a devnet head at its signing choke point.
     assemble_genesis_state_backed(
+        crate::common::channel::devnet_deployment(),
         record,
         enc_balances_active,
         regev_pk_digests_active,
@@ -1067,7 +1492,14 @@ pub fn assemble_genesis_state(
 /// channel), and `intmax_state_root` anchors the `ChannelFund` to that intmax state. The resulting
 /// genesis reconciles with the channel's [`ChannelBalanceAttestation`], so co-signers accept it.
 /// `fund_amount` should equal the deposited native value (the close `withdrawCap`).
+///
+/// SECURITY (hunt-2 T1-7): `deployment` is `common::channel::deployment_digest(chain id, Rollup)`
+/// of the Rollup this channel is registered on. It becomes `ChannelState::deployment`, the tail
+/// of every IMCH digest of the channel: every successor builder copies it and every transition
+/// verifier refuses a change, so it is chosen exactly once, here. A zero word is refused: a
+/// state that names no deployment is never signable.
 pub fn assemble_genesis_state_backed(
+    deployment: Bytes32,
     record: &ChannelRecord,
     enc_balances_active: &[RegevCiphertext],
     regev_pk_digests_active: &[Bytes32],
@@ -1076,6 +1508,12 @@ pub fn assemble_genesis_state_backed(
     settled_tx_chain: Bytes32,
     intmax_state_root: Bytes32,
 ) -> WResult<ChannelState> {
+    if deployment == Bytes32::default() {
+        return bail(
+            "genesis needs the deployment digest of its Rollup (deployment_digest(chain id, \
+             rollup)); a channel state that names no deployment is never signed (hunt-2 T1-7)",
+        );
+    }
     let active = record.member_count as usize + record.delegate_count as usize;
     if enc_balances_active.len() != active {
         return bail("genesis ciphertext count must equal member_count + delegate_count");
@@ -1141,6 +1579,7 @@ pub fn assemble_genesis_state_backed(
         shared_native_nullifier_root: Bytes32::default(),
         unallocated_confirmed_incoming: U256::zero(),
         prev_digest: Bytes32::default(),
+        deployment,
         digest: Bytes32::default(),
         member_signatures: Vec::new(),
     }
@@ -1208,6 +1647,13 @@ pub fn verify_exit_kit_preserving_successor(
     }
     if next.channel_id != prev.channel_id {
         return bail("SIGNER-INDEPENDENT EXIT: successor changes the channel identity");
+    }
+    // SECURITY (hunt-2 T1-7): the durable head's deployment is the one this signer accepted;
+    // a successor that names another one (or none) is a head of another Rollup or chain.
+    if next.deployment != prev.deployment || next.deployment == Bytes32::default() {
+        return bail(
+            "SIGNER-INDEPENDENT EXIT: successor does not name the durable head's deployment",
+        );
     }
     if next.h2_tag != Bytes32::default() {
         return bail(
@@ -4718,6 +5164,22 @@ pub fn verify_inter_channel_credit_transition(
         return bail("invariant 4: inter_channel_tx destination channel id != trusted B id");
     }
 
+    // (0) SECURITY (hunt-2 T1-7): source and destination are channels of ONE deployment. A's
+    // N-of-N signatures below are over an IMCH digest that names A's deployment; B credits only
+    // a debit of the Rollup B itself lives on. Without this, a head the source cluster signed
+    // on another Rollup or chain (same keys, same channel id, so the same registered member
+    // set) would be accepted as the root of trust for a credit here, while its debit can only
+    // ever be posted there. B's own word was fixed at B's genesis and checked by B's signers.
+    if a_signed_state.deployment != b_prev.deployment
+        || a_signed_state.deployment == Bytes32::default()
+    {
+        return bail(format!(
+            "invariant 0: source head names deployment {}, destination head names {}; an \
+             inter-channel credit needs both channels on the same deployment",
+            a_signed_state.deployment, b_prev.deployment
+        ));
+    }
+
     // (1) A's signed state is N-of-N co-signed under the TRUSTED A record. This is the
     // cross-channel root of trust: B credits only because A's members all attested the debit
     // (and thus the E-2 + the post-debit H1' bound into the small block). This is ALSO what
@@ -6754,6 +7216,8 @@ impl SignedHeadProver {
             channel_id: record.channel_id,
             balance_state_h1: head.balance_state.h1(),
             member_set_commitment: registered_member_set_commitment(record)?,
+            // hunt-2 T1-7: the statement names the head's deployment; L1 compares it with its own.
+            deployment: head.deployment,
         };
         if statement != expected {
             return bail("signed-head proof does not state this head under this record");
@@ -7698,6 +8162,12 @@ pub struct ChannelWithdrawalParams {
     /// re-derives it, so any fixed nonzero `aux_data` faithfully drives the payout-side checks.
     /// `None` = a normal withdrawal (legacy behavior, unchanged).
     pub burn_aux_data: Option<Bytes32>,
+    /// hunt-2 T1-7: the deployment digest of the Rollup this lifecycle is posted to
+    /// (`common::channel::deployment_digest(chain id, rollup)`). The withdrawal block applies a
+    /// member signature, so the validity proof seals its chain with this word and
+    /// `IntmaxRollup` seals with its own: any other value yields a proof that Rollup never
+    /// finalizes. The fixture generators use the local devnet digest (the default).
+    pub deployment: Bytes32,
 }
 
 /// Parameters of the optional ERC-20 settlement lane (multitoken Phase 5b, §N-7).
@@ -7725,6 +8195,7 @@ impl Default for ChannelWithdrawalParams {
             deposit_salt: None,
             erc20_lane: None,
             burn_aux_data: None,
+            deployment: crate::common::channel::devnet_deployment(),
         }
     }
 }
@@ -7988,8 +8459,15 @@ pub fn build_channel_withdrawal(
     let balance_processor = BalanceProcessor::<F, C, D>::new(&spend_circuit.data.verifier_data());
     let balance_vd = balance_processor.balance_vd();
 
-    let block_witness_generator =
-        BlockWitnessGeneratorHandle::new(BlockWitnessGenerator::new(&supported_user_counts));
+    // hunt-2 T1-7: every signing block of this lifecycle is sealed for the Rollup it is posted
+    // to. A zero word is refused: it names no deployment.
+    anyhow::ensure!(
+        params.deployment != Bytes32::default(),
+        "channel withdrawal needs the deployment digest of its Rollup"
+    );
+    let mut generator = BlockWitnessGenerator::new(&supported_user_counts);
+    generator.unsigned_projection_deployment = params.deployment;
+    let block_witness_generator = BlockWitnessGeneratorHandle::new(generator);
 
     // FIXED rng seed for deterministic / reproducible output.
     let mut rng = StdRng::seed_from_u64(1);
@@ -9288,6 +9766,14 @@ mod delegate_send_tests {
         refused("fork", &|n| {
             n.prev_digest = Bytes32::from_bytes_be(&[9u8; 32]).unwrap()
         });
+        // hunt-2 T1-7: a successor of another deployment, or of none.
+        refused("another deployment", &|n| {
+            n.deployment = crate::common::channel::deployment_digest(
+                1,
+                Address::from_u32_slice(&[0x1111_1111; 5]).unwrap(),
+            )
+        });
+        refused("no deployment", &|n| n.deployment = Bytes32::default());
         refused("skip epoch", &|n| n.epoch += 1);
         refused("rollback version", &|n| n.balance_state.state_version -= 1);
         refused("base-moving h2", &|n| {
@@ -10617,6 +11103,7 @@ mod delegate_send_tests {
             shared_native_nullifier_root: Bytes32::default(),
             unallocated_confirmed_incoming: U256::zero(),
             prev_digest: Bytes32::default(),
+            deployment: crate::common::channel::devnet_deployment(),
             digest: Bytes32::default(),
             member_signatures: vec![],
         }
@@ -10767,6 +11254,7 @@ mod delegate_send_tests {
                 shared_native_nullifier_root: Bytes32::default(),
                 unallocated_confirmed_incoming: U256::zero(),
                 prev_digest: Bytes32::default(),
+                deployment: crate::common::channel::devnet_deployment(),
                 digest: Bytes32::default(),
                 member_signatures: vec![],
             }
@@ -10929,6 +11417,7 @@ mod delegate_send_tests {
             deposit_salt: None,
             erc20_lane: None,
             burn_aux_data: None,
+            deployment: crate::common::channel::devnet_deployment(),
         };
         let artifacts = build_channel_withdrawal(&params, Some(&cli_members))
             .expect("channel withdrawal pipeline self-verifies");
@@ -14737,6 +15226,7 @@ pub(crate) mod late_recipient_head_tests {
             shared_native_nullifier_root: Bytes32::default(),
             unallocated_confirmed_incoming: U256::default(),
             prev_digest: Bytes32::default(),
+            deployment: crate::common::channel::devnet_deployment(),
             digest: Bytes32::default(),
             member_signatures: Vec::new(),
         }

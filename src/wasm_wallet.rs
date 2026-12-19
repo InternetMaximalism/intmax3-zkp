@@ -56,6 +56,11 @@ struct Session {
     /// The channel id and co-signer identities seen at the first import. The sig-cluster cannot
     /// change after deployment, so every later view must name the same set.
     pinned: Option<(ChannelId, Vec<Bytes32>)>,
+    /// The deployment digest (`deployment_digest(chain id, Rollup)`) this session works on
+    /// (hunt-2 T1-7). Set by [`wallet_set_deployment`], which a genesis signature requires, or
+    /// pinned from the first verified head, like the co-signer set. Every head this session
+    /// imports, adopts or signs must name it.
+    deployment: Option<Bytes32>,
     /// The member's current balance + its encryption witness AT ONE token position:
     /// `(token_slot, amount, witness)`. `None` after a homomorphic receive.
     balance: Option<(u8, u64, AmountWitness)>,
@@ -199,6 +204,7 @@ fn keygen_with_rng(rng: &mut impl rand010::Rng) -> Result<String, JsValue> {
             view: None,
             cosigner_snapshot: None,
             pinned: None,
+            deployment: None,
             balance: None,
             pending: None,
             expected_recipient: None,
@@ -286,6 +292,57 @@ pub fn wallet_genesis_contribution(balance: u64, recipient: String) -> Result<St
     })
 }
 
+/// Tell this session which deployment it works on: the L1 chain id (decimal string) and the
+/// `IntmaxRollup` address. Returns the deployment digest (`0x`-hex) every head of this session
+/// must name.
+///
+/// SECURITY (hunt-2 T1-7): the wallet signs channel states only for this deployment. A genesis
+/// signature ([`wallet_sign_state`]) is refused until this was called, because a genesis has
+/// no earlier head to compare with; after an import the session is already pinned to the
+/// deployment of the first verified head and this call must agree with it. The host must pass
+/// the chain id and Rollup it verified with its own L1 provider, never values taken from the
+/// state it is about to have signed. One session, one deployment: a second, different value is
+/// refused.
+#[wasm_bindgen]
+pub fn wallet_set_deployment(chain_id: String, rollup: String) -> Result<String, JsValue> {
+    with_session(|session| {
+        let chain_id: u64 = chain_id
+            .trim()
+            .parse()
+            .map_err(|e| js_err(format!("chain id must be a decimal integer: {e}")))?;
+        if chain_id == 0 {
+            return Err(js_err("chain id must be nonzero"));
+        }
+        // Exactly 20 bytes: `Address::from_hex` left-pads a shorter string, which would silently
+        // name another deployment.
+        let rollup_hex = rollup.trim();
+        let rollup_digits = rollup_hex.strip_prefix("0x").unwrap_or(rollup_hex);
+        if rollup_digits.len() != 40 {
+            return Err(js_err(
+                "rollup must be a 20-byte hex address (40 hex digits)",
+            ));
+        }
+        let rollup = crate::ethereum_types::address::Address::from_hex(rollup_hex)
+            .map_err(|e| js_err(format!("rollup must be a 20-byte hex address: {e}")))?;
+        if rollup == crate::ethereum_types::address::Address::default()
+            && chain_id != crate::common::channel::LOCAL_DEVNET_CHAIN_ID
+        {
+            return Err(js_err("rollup must be a nonzero address on a public chain"));
+        }
+        let deployment = crate::common::channel::deployment_digest(chain_id, rollup);
+        match session.deployment {
+            Some(existing) if existing != deployment => Err(js_err(format!(
+                "SECURITY: this session works on deployment {existing}; refusing to switch to \
+                 {deployment} (chain {chain_id})"
+            ))),
+            _ => {
+                session.deployment = Some(deployment);
+                Ok(deployment.to_hex())
+            }
+        }
+    })
+}
+
 /// Sign a proposed (e.g. genesis) `ChannelState` after confirming our own balance slot decrypts.
 /// Returns this member's `MemberSignature`. Requires the slot to be known (via a prior import) or
 /// inferable; here the caller passes the slot explicitly.
@@ -297,6 +354,21 @@ pub fn wallet_sign_state(slot: u32, state_json: String) -> Result<String, JsValu
             return Err(js_err(
                 "state.digest does not match recomputed signing_digest()",
             ));
+        }
+        // SECURITY (hunt-2 T1-7): a genesis has no earlier head, so the deployment it names is
+        // compared with the one the host configured from its own L1 view. Unconfigured, or a
+        // genesis of another Rollup or chain (or of none), is refused before any other check.
+        let deployment = session.deployment.ok_or_else(|| {
+            js_err(
+                "call wallet_set_deployment(chainId, rollup) before signing a genesis: the \
+                 wallet signs only for a deployment it was told to work on",
+            )
+        })?;
+        if state.deployment != deployment {
+            return Err(js_err(format!(
+                "SECURITY: the genesis names deployment {}, this wallet signs only for {deployment}",
+                state.deployment
+            )));
         }
         // SECURITY: this entry signs WITHOUT head/linkage checks, so restrict it to genesis only
         // (epoch 1, version 0). All later states are signed via `wallet_cosign`, which verifies the
@@ -450,6 +522,24 @@ fn adopt_view(session: &mut Session, view: SlotView) -> Result<BalanceReport, Js
         }
         _ => {}
     }
+    // SECURITY (hunt-2 T1-7): one session, one deployment. The verified head's deployment word
+    // (part of the digest its co-signers signed) must be the one this session was configured
+    // for or pinned to; a head that names none is not a head of any Rollup.
+    let head_deployment = view.state.deployment;
+    if head_deployment == Bytes32::default() {
+        return Err(js_err(
+            "SECURITY: the signed head names no deployment; refusing it",
+        ));
+    }
+    if session
+        .deployment
+        .is_some_and(|deployment| deployment != head_deployment)
+    {
+        return Err(js_err(
+            "SECURITY: the view is a head of another deployment (chain / Rollup) than this \
+             wallet works on; refusing it",
+        ));
+    }
     assert_own_recipient_bound(session, &view)?;
     if session.slot.is_some_and(|slot| slot != view.slot) {
         return Err(js_err("the view is for another slot than this wallet's"));
@@ -493,6 +583,7 @@ fn adopt_view(session: &mut Session, view: SlotView) -> Result<BalanceReport, Js
     }
     let report = balance_report(session, &view)?;
     session.pinned = Some(identity);
+    session.deployment = Some(head_deployment);
     session.slot = Some(view.slot);
     session.view = Some(view);
     Ok(report)
@@ -985,6 +1076,15 @@ pub fn wallet_cosign(payload_json: String) -> Result<String, JsValue> {
         // release a signature over an H2=0 successor whose exact backing statement equals the
         // durable head's. This is the same refusal the CLI applies at its signing primitive.
         verify_exit_kit_preserving_successor(&snapshot.state, &next).map_err(js_err)?;
+        // SECURITY (hunt-2 T1-7): the successor names this session's deployment. The check
+        // above already ties it to the durable head's word; this one ties it to the word the
+        // session was configured for or pinned to at its first verified import, so a signature
+        // is never released for another Rollup or chain.
+        if session.deployment != Some(next.deployment) {
+            return Err(js_err(
+                "SECURITY: the proposed state names another deployment than this wallet works on",
+            ));
+        }
         let before_bounds = credit_bounds_for(session, &snapshot.state, slot)?;
         let after_bounds = before_bounds
             .advance_authenticated(

@@ -537,6 +537,16 @@ mod tests {
                 "IMFB DOMAIN_FALCON_BATCH (falcon_sig/mod.rs)",
                 crate::falcon_sig::DOMAIN_FALCON_BATCH,
             ),
+            // hunt-2 T1-7: the deployment digest every channel state names, and the
+            // posted-head seal that carries it on the validity lane (both keccak preimages).
+            (
+                "IMDP DEPLOYMENT_DOMAIN (channel.rs)",
+                crate::common::channel::DEPLOYMENT_DOMAIN,
+            ),
+            (
+                "IMPH POSTED_HEAD_SEAL_DOMAIN (posted_head.rs)",
+                crate::circuits::validity::block_hash_chain::posted_head::POSTED_HEAD_SEAL_DOMAIN,
+            ),
         ];
         for (i, (name_a, a)) in domains.iter().enumerate() {
             for (name_b, b) in domains.iter().skip(i + 1) {
