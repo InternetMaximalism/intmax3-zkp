@@ -296,7 +296,9 @@ function createCluster(opts) {
     const r = getRound(ch, nextDigest);
     const have = [];
     if (r) for (const s of missing || []) { const n = normSlot(s); if (r.sigs.has(n)) have.push(r.sigs.get(n)); }
-    if (have.length && from && from !== self.url) {
+    // H5-11: held signatures go to a CONFIGURED peer only, never to a caller-chosen URL.
+    const url = (u) => String(u).replace(/\/$/, '');
+    if (have.length && from && from !== self.url && peers.some((p) => url(p.url) === url(from))) {
       await post(from, '/api/cluster/signature', {
         channel: ch, nextDigest, prevDigest: r.prevDigest, from: self.url, signatures: have,
       });
@@ -305,11 +307,12 @@ function createCluster(opts) {
   }
 
   // Peer entry: a halt announced by another host. Idempotent; our own timer would fire too.
-  async function onHalt({ channel, nextDigest, since, missing }) {
+  async function onHalt({ channel, nextDigest, missing }) {
     const ch = Number(channel);
     const r = getRound(ch, nextDigest);
     if (r && r.completed) return { ok: true, ignored: 'round already completed here' };
-    if (!haltInfo(ch)) setHalt(ch, { nextDigest, since: Number(since) || clock.now(), missing: missing || [] });
+    // J1-03: the halt starts on THIS host's clock; a peer-supplied `since` chose the auto-close time.
+    if (!haltInfo(ch)) setHalt(ch, { nextDigest, since: clock.now(), missing: missing || [] });
     return { ok: true };
   }
 

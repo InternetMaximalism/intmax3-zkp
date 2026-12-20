@@ -1881,3 +1881,38 @@ fn a_pinned_producer_admits_only_heads_of_its_deployment() {
         .pin_deployment(here)
         .expect("the journal's own deployment");
 }
+
+/// Without a pin the producer core is the only deployment rule: a channel's heads all name the
+/// deployment of its committed head. An N-of-N signed off-chain successor that names another one
+/// is refused, so the journal never holds a head that a later `pin_deployment` (or the Rollup's
+/// own seal) would reject.
+#[test]
+fn an_unpinned_producer_refuses_an_offchain_successor_of_another_deployment() {
+    let (keys, snapshot) = signed_snapshot(41);
+    let other = intmax3_zkp::common::channel::deployment_digest(
+        1,
+        Address::from_hex("0x1111111111111111111111111111111111111111").expect("address"),
+    );
+    let directory = TestDirectory::new("deployment-unpinned-sync");
+    let mut service = BlockProducerService::open(directory.journal(), &[2]).expect("new service");
+    service
+        .register("register-41".to_string(), snapshot.clone())
+        .expect("register");
+    let generation = service.status().expect("status").generation;
+
+    let honest = next_offchain_state(&keys, &snapshot.state, 0);
+    let foreign = resigned_for_deployment(&keys, &honest, other);
+    assert!(matches!(
+        service.sync_offchain_heads("foreign-head".to_string(), vec![foreign]),
+        Err(BlockProducerServiceError::Producer(
+            ProductionBlockProducerError::WalletAuthorization(message)
+        )) if message.contains("names deployment")
+    ));
+    assert_eq!(service.status().expect("status").generation, generation);
+    service
+        .pin_deployment(snapshot.state.deployment)
+        .expect("the journal still holds only heads of its own deployment");
+    service
+        .sync_offchain_heads("honest-head".to_string(), vec![honest])
+        .expect("the same successor for the channel's deployment is accepted");
+}

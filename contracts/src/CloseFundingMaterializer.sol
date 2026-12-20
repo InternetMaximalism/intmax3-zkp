@@ -365,10 +365,15 @@ contract CloseFundingMaterializer {
         if (m.closeFundingMaterializer() != address(this)) revert ManagerMaterializerMismatch();
         address incumbent = managerOfChannel[channelId];
         if (incumbent != address(0) && incumbent != manager) revert ManagerAlreadyBound(channelId);
-        // A manager can be introduced only at a canonical global head: no block is pending, so
-        // nothing recorded at or below this head (including the floor written below) can be
-        // undone by a later rollback.
-        if (rollup.blockNumber() != rollup.latestFinalizedBlockNumber()) revert BindWithUnfinalizedHead();
+        // The FIRST manager can be introduced only at a canonical global head: no block is
+        // pending, so the floor fixed below is never above a head a later rollback returns to.
+        // Later bindings need no such head (requiring it let a block producer that always has
+        // one block pending keep every new channel without an exit lane): they only read that
+        // fixed floor, which is at or below the finalized height, and the journal already holds
+        // the channel's pending posts and rolls them back exactly.
+        if (!_journalStarted && rollup.blockNumber() != rollup.latestFinalizedBlockNumber()) {
+            revert BindWithUnfinalizedHead();
+        }
         if (incumbent == address(0)) {
             // SECURITY (Immunefi #104937): binding used to overwrite the channel's journal with
             // `lastPostedBlock = rollup.blockNumber()`, "a safe global floor" for posts made
@@ -472,8 +477,8 @@ contract CloseFundingMaterializer {
     ///
     ///      WHY THE WINDOW ENDS (and is not "until the channel exits"). Finalization waits for
     ///      every pending post of the channel (1). A producer that is authorized but faulty could
-    ///      keep one unfinalizable block pending, re-posting it at each 12 h timeout removal at no
-    ///      cost (a timeout forfeits nothing), and no close would ever finalize. With the deadline
+    ///      keep one unfinalizable block pending, re-posting it at each 12 h timeout removal for
+    ///      one forfeited bond each, and no close would ever finalize. With the deadline
     ///      a block posted at its last second is finalized or removed within one finalize
     ///      deadline, after which nothing can make the pending close stale again: one freeze costs
     ///      an exit at most that one deadline. The window also keeps the gap between Manager
@@ -505,6 +510,19 @@ contract CloseFundingMaterializer {
         lastPostedBlock[channelId] = _previousChannelBlock[blockNumber];
         delete _postedChannel[blockNumber];
         delete _previousChannelBlock[blockNumber];
+    }
+
+    /// @notice Whether `recordPost` would accept a signed sub-block of `channelId` in an L1 block
+    ///         with timestamp `timestamp`, given the channel's freeze and exit state as of this
+    ///         call. Read-only mirror of the refusals in `recordPost`; it changes none of them.
+    /// @dev For block-producer admission: one refused sub-block reverts the whole batch, so a
+    ///      producer asks with `timestamp` = the latest time at which it may still post the block.
+    ///      `false` is final for an exited channel and, for a frozen one, until its close is
+    ///      cancelled. `true` is not a promise: a later freeze shortens the window.
+    function postAdmissibleAt(uint32 channelId, uint64 timestamp) external view returns (bool) {
+        if (channelId == 0) return true;
+        if (materializedChannelExit[channelId] != bytes32(0)) return false;
+        return frozenGeneration[channelId] == 0 || timestamp <= frozenPostDeadline[channelId];
     }
 
     /// @notice Verify and durably register an exact signed-head backing statement before it is
@@ -550,23 +568,21 @@ contract CloseFundingMaterializer {
 
     /// @notice Manager-only admission check. Keeping the branch and error in this satellite saves
     ///         scarce ChannelSettlementManager runtime bytes while preserving the submit ABI.
-    /// @dev Once a close is requested the backing's processed-send block must be at or after the
-    ///      channel's last posted block: the base Balance proof has then processed every own send
-    ///      the channel posted, so its settled-tx chain and fund vector exclude every posted burn.
-    ///      A state that predates a posted burn block cannot be backed, whatever later finalized
-    ///      state its Balance proof is anchored at: no close can settle a fund vector that still
-    ///      contains an amount the Rollup pays out as a burn. (While `Active`, the only caller,
-    ///      `submitCloseIntent`, reverts `CloseNotRequested` after this check.)
-    ///      Hunt-2 T1-1: a post inside the freeze window can make an admitted close stale after
-    ///      this check, so the Manager asks again at finalization (`hasSignedHeadBacking` with
-    ///      `requireCurrent`); see `recordPost`.
+    /// @dev Admission needs an ATTESTED backing of the intent's composition, not a current one.
+    ///      Currency (the backing's processed-send block is at or after the channel's last posted
+    ///      block, so its fund vector excludes every posted burn) is a condition of FINALIZATION
+    ///      (`ChannelSettlementManager._finalizeClose` -> `hasSignedHeadBacking(.., true)`) and of
+    ///      materialization (`_materialize`), which both re-check it.
+    ///      SECURITY: requiring it here as well let one post that is never finalized, made inside
+    ///      the freeze window (`recordPost`), refuse every newer signed head while the deadline of
+    ///      the stale pending close kept running; the post's timeout removal then made that close
+    ///      current again and it finalized unanswered. A close admitted on a non-current backing
+    ///      is pending only: it cannot finalize and stays replaceable by a newer head at any time.
     function requireSignedHeadBacking(uint32 channelId, bytes32 settledTxChain, bytes32 tokenFundsDigest)
         external
         view
     {
-        bool requireCurrent = ChannelSettlementManager(payable(msg.sender)).channelStatus()
-            != ChannelSettlementManager.ChannelLifecycleStatus.Active;
-        if (!_hasSignedHeadBacking(msg.sender, channelId, settledTxChain, tokenFundsDigest, requireCurrent)) {
+        if (!_hasSignedHeadBacking(msg.sender, channelId, settledTxChain, tokenFundsDigest, false)) {
             revert BackingProofNotAttested();
         }
     }
@@ -627,15 +643,16 @@ contract CloseFundingMaterializer {
     /// never consumed the transfer, and `lateReceiveNullifierUsed` makes the L1 payout unique.
     /// The proof's `next` commitment (limbs 25..33) is not used. All writes and escrow credits
     /// are atomic.
-    /// @dev Statement layouts accepted from the pinned adapter:
-    ///      v1 (59 limbs): [0] channel | [1..9] close intent digest | [9..17] recipient-binding
+    /// @dev The one statement layout accepted from the pinned adapter, v3 (75 limbs):
+    ///      [0] channel | [1..9] close intent digest | [9..17] recipient-binding
     ///      H1 | [17..25] prev | [25..33] next | [33..41] ext state | [41] anchor |
-    ///      [42..50] nullifier | [50..55] recipient | [55] token | [56..58] amount | [58] v=1.
-    ///      v3 (75 limbs): limbs 0..57 as v1 | [58..66] member-set commitment of the signed head
+    ///      [42..50] nullifier | [50..55] recipient | [55] token | [56..58] amount |
+    ///      [58..66] member-set commitment of the signed head
     ///      the recipient binding opens (all zero = the closed head) | [66] v=3 | [67..75]
     ///      deployment digest that signed head names (all zero = the closed head). See
-    ///      `_requireLateRecipientHead`. The 67-limb v2 statement (the same without limbs
-    ///      67..75) is no longer accepted: its signed head named no deployment (hunt-2 T1-7).
+    ///      `_requireLateRecipientHead`. The 59-limb v1 statement (closed head only) and the
+    ///      67-limb v2 statement (a signed head that named no deployment, hunt-2 T1-7) have no
+    ///      circuit any more and are refused, so an adapter pinned to either can pay nothing.
     function claimLateIncoming(ChannelSettlementManager manager, bytes calldata proof) external {
         uint32 channelId = uint32(manager.channelId());
         if (managerOfChannel[channelId] != address(manager)) revert NotBoundManager();
@@ -644,7 +661,7 @@ contract CloseFundingMaterializer {
             revert ChannelExitManagerNotClosed();
         }
         uint256[] memory pi = lateIncomingMleVerifier.verifyCompactPublicInputs(proof);
-        if (!((pi.length == 59 && pi[58] == 1) || (pi.length == 75 && pi[66] == 3))) revert InvalidLateIncoming();
+        if (pi.length != 75 || pi[66] != 3) revert InvalidLateIncoming();
         for (uint256 i; i < pi.length; ++i) {
             if (i != 41 && pi[i] > type(uint32).max) revert InvalidLateIncoming();
         }
@@ -685,9 +702,8 @@ contract CloseFundingMaterializer {
     /// @dev Which signed head the proof's recipient binding (limbs 9..17, the H1 whose slot leaf
     ///      fixes the Regev key and the L1 exit address of the payee) may open.
     ///
-    ///      Closed head: the H1 must be the Manager's `finalizedBalanceStateH1`. This is the only
-    ///      form a v1 statement has, and the form of a v3 statement whose limbs 58..66 are zero
-    ///      (its limbs 67..75 must then be zero too).
+    ///      Closed head: the H1 must be the Manager's `finalizedBalanceStateH1`. This is the form
+    ///      of a statement whose limbs 58..66 are zero (its limbs 67..75 must then be zero too).
     ///
     ///      SECURITY (Immunefi #105082): the closed head alone is not enough. Co-signatures never
     ///      wait for L1, so a delegate can join on a signed head that is never backed (it sits
@@ -700,8 +716,7 @@ contract CloseFundingMaterializer {
     ///      the IMCM member-set commitment of the signers, which must be the channel's
     ///      registered set. The circuit behind a v3 statement must have verified those
     ///      signatures over the channel state that commits the H1 in limbs 9..17 (the statement
-    ///      of `cancel_close_circuit` without its version/era comparison). The v1 circuit has no
-    ///      such branch; until the v3 circuit is pinned only closed-head bindings are provable.
+    ///      of `cancel_close_circuit` without its version/era comparison).
     ///
     ///      SECURITY (hunt-2 T1-7): the member-set check alone does not say WHICH deployment the
     ///      head was signed for. A sig-cluster that registered one key set and one channel id on
@@ -720,9 +735,8 @@ contract CloseFundingMaterializer {
         private
         view
     {
-        bool v3 = pi.length == 75;
-        bytes32 signedHeadMemberSet = v3 ? _limbsToBytes32(pi, 58) : bytes32(0);
-        bytes32 signedHeadDeployment = v3 ? _limbsToBytes32(pi, 67) : bytes32(0);
+        bytes32 signedHeadMemberSet = _limbsToBytes32(pi, 58);
+        bytes32 signedHeadDeployment = _limbsToBytes32(pi, 67);
         if (signedHeadMemberSet == bytes32(0)) {
             if (signedHeadDeployment != bytes32(0) || _limbsToBytes32(pi, 9) != manager.finalizedBalanceStateH1()) {
                 revert InvalidLateIncoming();
@@ -882,9 +896,9 @@ contract CloseFundingMaterializer {
             balanceStateCommitment: _limbsToBytes32(pi, 27)
         });
         if (!rollup.isFinalizedStateRoot(statement.backingRoot)) revert BackingPublicInputsMismatch();
-        // A receipt may be attested at any finalized anchor. Close admission
-        // (`requireSignedHeadBacking`) and materialization independently require a current anchor,
-        // so accepting the receipt here cannot close from a stale economic state.
+        // A receipt may be attested at any finalized anchor. Close finalization
+        // (`hasSignedHeadBacking` with `requireCurrent`) and materialization independently require
+        // a current backing, so accepting the receipt here cannot close from a stale economic state.
         if (statement.anchorBlockNumber > rollup.latestFinalizedBlockNumber()) {
             revert ChannelExitHasUnfinalizedBlocks();
         }

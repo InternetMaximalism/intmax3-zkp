@@ -510,6 +510,12 @@ impl BlockProducerService {
         Ok(())
     }
 
+    /// The pinned deployment, for the co-resident services that bind channel heads without a
+    /// producer request (the live balance service).
+    pub fn pinned_deployment(&self) -> Option<Bytes32> {
+        self.expected_deployment
+    }
+
     /// Admission rule for every channel head a request carries (see [`Self::pin_deployment`]).
     /// A head that names no deployment is refused whether or not one is pinned.
     fn require_head_deployment(
@@ -1419,6 +1425,31 @@ impl BlockProducerService {
             .iter()
             .find(|entry| entry.result.block_number == block_number)
             .map(BlockProducerAnchor::from_entry))
+    }
+
+    /// The first committed generation after `generation` whose block left the producer in one of
+    /// the extended states `commitments`, or `None`. Entries that add no block (the state of
+    /// `generation` itself) never match. Used to end a validity candidate at a state an exit kit
+    /// is anchored at; the root after any block is a valid span end.
+    pub fn first_anchor_with_extended_state_after(
+        &self,
+        generation: u64,
+        commitments: &[Bytes32],
+    ) -> Result<Option<BlockProducerAnchor>, BlockProducerServiceError> {
+        let Some(base) = self.anchor_at_generation(generation)? else {
+            return Ok(None);
+        };
+        if commitments.is_empty() {
+            return Ok(None);
+        }
+        let start = usize::try_from(generation).map_err(|_| {
+            BlockProducerServiceError::Journal("journal generation does not fit usize".to_string())
+        })?;
+        Ok(self.disk.entries[start..]
+            .iter()
+            .filter(|entry| entry.result.block_number > base.block_number)
+            .map(BlockProducerAnchor::from_entry)
+            .find(|anchor| commitments.contains(&anchor.extended_state_commitment)))
     }
 
     /// The exact extended public state the journal recorded at a committed generation, for a

@@ -175,6 +175,7 @@ contract IntmaxRollup {
     error MemberPubkeyHashesNotDistinct();
     error ReleaseRuntimeUnavailable();
     error InvalidChannelExitManager();
+    error DepositsNotOpen();
     error ChannelExitManagerAlreadyRegistered();
     error NotChannelExitManager();
     error NotChannelExitMaterializer();
@@ -328,8 +329,10 @@ contract IntmaxRollup {
     }
 
     struct Submission {
-        // Domain-separated Proof-DA v2 commitment over both blob hashes, exact blob count,
-        // keccak256(abi.encode(mleProof)), exact byte length, state root and Eth block number.
+        // Domain-separated Proof-DA v2 commitment over both blob hashes, exact blob count, state
+        // root, Eth block number and submission id (`BlobKZGVerifier._commitment`). The proof
+        // bytes and their length are bound through the blobs (the length is in the first field
+        // element of the SimpleCoder stream), not hashed here.
         bytes32 commitment;
         address submitter; // packed with `finalized`, `submittedAtBlock` and `postIndex` into one slot
         bool finalized;
@@ -703,7 +706,9 @@ contract IntmaxRollup {
     ///         its submitter up to the finalized one; with no unfinalized post the whole bond is
     ///         withdrawable. A proven fraud forfeits the offender's `baseStake` and `postStake` per
     ///         truncated post (each capped at the remaining bond) to the reporter and the treasury;
-    ///         a timeout removal forfeits nothing. Both set at deployment (non-zero), immutable.
+    ///         a timeout removal forfeits `baseStake + postStake` of the removed submission's
+    ///         producer to the treasury when that submission was first in line, and nothing
+    ///         otherwise (`fraudProof`). Both set at deployment (non-zero), immutable.
     uint256 public immutable baseStake;
     uint256 public immutable postStake;
 
@@ -761,7 +766,7 @@ contract IntmaxRollup {
     ///      2^24 = 16,777,216 gas. The wire-v3 validity compact proof is ~130 KB, i.e. ~2.03M of
     ///      calldata intrinsic gas, leaving ~14.7M for execution. The previous floor of 25M was
     ///      therefore unreachable on a capped chain: every fraud proof carrying bytes reverted
-    ///      STARVED and only the proof-free timeout removal (which forfeits nothing) remained, so the
+    ///      STARVED and only the proof-free timeout removal (which then forfeited nothing) remained, so the
     ///      bond deterred nothing. Measured with the checked-in fixture
     ///      (`MleFinalizeE2E.t.sol`): a conviction of a mutated proof costs ~6.1M, the full VALID
     ///      verdict ~14.7M. The floor is set below the cap's execution budget and above the harness
@@ -1484,6 +1489,13 @@ contract IntmaxRollup {
         // 64-bit, so an accepted amount of 2^64 base units or more would stay in escrow forever.
         if (amount == 0) revert DepositAmountZero();
         if (amount > type(uint64).max) revert DepositAmountExceedsU64();
+        // SECURITY: the exit satellite is installed only while the Rollup holds no escrow
+        // (`registerSettlementManager`). If a deposit could precede the install, any stranger
+        // could escrow one wei to a recipient nobody can import and this Rollup would never get
+        // an exit lane. So off the local devnet nothing is escrowed before the install.
+        if (_channelExitMaterializer == address(0) && block.chainid != ROLLUP_LOCAL_DEVNET_CHAIN_ID) {
+            revert DepositsNotOpen();
+        }
 
         // --- Native-ETH escrow (Phase 1) ---
         // SECURITY: For ETH deposits the caller MUST forward exactly `amount` wei; we then grow
@@ -1800,7 +1812,9 @@ contract IntmaxRollup {
         // SECURITY (H-5/B-5: the stateRoot-only binding was insufficient). Pinning only the root
         // leaves two submissions interchangeable whenever they declare the SAME root, and nothing
         // in `_submit` constrains the declared root:
-        //   (a) on a heartbeat/idle posting round the honest root does not move, so anyone can
+        //   (a) two submissions can declare one root (an honest root always moves, because the
+        //       extended commitment contains the block number, but a declared root is free), so
+        //       anyone can
         //       finalize submission B with submission A's byte-identical arguments — B's bond is
         //       refunded although B's own proof was never verified, B becomes permanently
         //       un-slashable (`fraudProof` reverts SubmissionAlreadyFinalized) and that in turn
@@ -1912,9 +1926,9 @@ contract IntmaxRollup {
         }
 
         // Timeout removal: a submission not finalized within FINALIZE_DEADLINE_BLOCKS Eth blocks is
-        // removed without a proof (empty `proofBytes`) and forfeits nothing. It never evaluates the
-        // proof, so a submission nobody can evaluate is still removable. A fraud proof supplied
-        // after the deadline is still verified first, and a proven fraud forfeits the bond.
+        // removed without a proof (empty `proofBytes`). It never evaluates the proof, so a
+        // submission nobody can evaluate is still removable. A fraud proof supplied after the
+        // deadline is still verified first, and a proven fraud forfeits the bond.
         bool timedOut = block.number > uint256(sub.submittedAtBlock) + FINALIZE_DEADLINE_BLOCKS;
         bool confirmed;
         if (!timedOut || proofBytes.length != 0) {
@@ -1922,7 +1936,24 @@ contract IntmaxRollup {
         }
         if (!confirmed && !timedOut) return false;
 
+        // SECURITY: a timed-out submission that was FIRST in line waited for nothing below it,
+        // so its own producer left it unfinalized; it forfeits `baseStake + postStake` (capped at
+        // the bond) to the treasury. Without this a producer could halt finalization for the
+        // whole deadline with a post nobody can convict (a blob that is not a proof of the
+        // batch), again and again, at no cost. The remover gets no share, so removing one's own
+        // post recovers nothing. A timed-out submission behind another one, and every post
+        // truncated with the target, forfeit nothing: they may only have waited. Pull-payment.
+        address timedOutFirstInLine = (!confirmed && meta.startBlockNumber == latestFinalizedBlockNumber + 1)
+            ? sub.submitter
+            : address(0);
         _truncateSubmissions(submissionId, msg.sender, confirmed);
+        if (timedOutFirstInLine != address(0)) {
+            uint256 taken = _forfeitBond(bonds[timedOutFirstInLine], baseStake + postStake);
+            if (taken != 0) {
+                pendingWithdrawals[fraudTreasury] += taken;
+                emit WithdrawalCredited(fraudTreasury, taken);
+            }
+        }
         emit FraudConfirmed(submissionId, msg.sender);
         return true;
     }
@@ -2448,7 +2479,8 @@ contract IntmaxRollup {
     ///      capped at the bond left. The reporter is credited 90% of the OFFENDER's forfeiture;
     ///      the remaining 10% and everything forfeited by OTHER producers (whose posts were built on
     ///      the fraud and truncated with it) go to the treasury (pull-payment: a reverting recipient
-    ///      cannot block `fraudProof`). A timeout removal forfeits nothing.
+    ///      cannot block `fraudProof`). Without `forfeit` (a timeout removal) nothing is taken
+    ///      here; `fraudProof` charges the producer of a first-in-line timed-out target itself.
     ///
     ///      SECURITY (code review 2026-10-15, finding C3): `fraudProof` cannot tell an offender
     ///      from an honest reporter (a second address is free), so the reporter share must never

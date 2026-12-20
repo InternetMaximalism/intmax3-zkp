@@ -69,3 +69,20 @@ test('each package is presented once per back-off; exit 3 and refusals keep it',
   assert.deepEqual(again.map((r) => r.status), ['awaiting_post', 'refused']);
   assert.equal(calls.length, 5);
 });
+
+// FIX_R2 "for JS": exit 3 names its cause on stdout; an unreadable L1 is an error, not a quiet retry.
+test('an unreadable L1 is logged as an error; the other pending causes stay informational', async () => {
+  const { ch, dir, logs, log } = setup();
+  for (const c of ['a', 'b']) fs.writeFileSync(path.join(dir, `${stem(c)}.json`), '{}');
+  const cli = { run: async (_channel, _cwd, args) => {
+    const cause = args[1].includes(stem('a')) ? 'l1_unreadable' : 'source_not_final';
+    throw Object.assign(new Error('pending'), { code: 3, stdout: `{"applied":false,"pending":true,"cause":"${cause}","reason":"x"}\n` });
+  } };
+  const out = await importPendingInterCredits({ ch, cli, log, now: () => 5_000_000 });
+  assert.deepEqual(out, [
+    { txHash: `0x${stem('a')}`, status: 'awaiting_post', cause: 'l1_unreadable' },
+    { txHash: `0x${stem('b')}`, status: 'awaiting_post', cause: 'source_not_final' },
+  ]);
+  assert.deepEqual(logs, [['error', 'INTER_CREDIT_L1_UNREADABLE'], ['info', 'INTER_CREDIT_AWAITING_POST']]);
+  assert.ok(fs.existsSync(path.join(dir, `${stem('a')}.json`)), 'kept for the retry');
+});

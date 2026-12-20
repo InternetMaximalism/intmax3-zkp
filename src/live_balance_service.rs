@@ -1672,6 +1672,32 @@ impl LiveBalanceService {
         })
     }
 
+    /// The producer states (extended-state commitments) this channel's exit kits are anchored
+    /// at: the state the current Balance proof ends at, where every kit of the current or a
+    /// proposed head is proved, and the anchor of the stored kit. The validity prover ends a
+    /// candidate at each of them, because L1 attests a kit only against a root that ends a
+    /// finalized batch.
+    pub fn exit_kit_anchor_commitments(
+        &self,
+        producer: &BlockProducerService,
+    ) -> Result<Vec<Bytes32>, LiveBalanceServiceError> {
+        self.ensure_healthy()?;
+        let proof = decode_balance_proof(&self.disk, &self.circuits.balance)?;
+        let pis = balance_public_inputs(&proof, &self.circuits.balance)?;
+        let mut anchors = vec![
+            producer
+                .extended_public_state_matching(&pis.public_state)?
+                .commitment(),
+        ];
+        if let Some(kit) = &self.disk.signed_head_exit_kit {
+            anchors.push(
+                kit.backing_public_inputs
+                    .finalized_extended_state_commitment,
+            );
+        }
+        Ok(anchors)
+    }
+
     /// Prove the signer-independent exit kit of a PROPOSED asset/composition-moving successor
     /// before any member releases a signature over it. Nothing is committed: the returned artifact
     /// carries the unsigned proposed state as `signed_head` plus the kit whose statement key
@@ -1749,6 +1775,7 @@ impl LiveBalanceService {
                     ));
                 }
                 verify_proposed_successor_shape(import_state, self.disk.channel_id)?;
+                require_pinned_deployment(producer, import_state)?;
                 if import_state.h2_tag != Bytes32::default() {
                     return Err(LiveBalanceServiceError::InvalidRequest(
                         "a deposit import successor requires h2_tag == 0".into(),
@@ -2200,6 +2227,7 @@ impl LiveBalanceService {
                 "a generic signed-snapshot bind requires h2_tag == 0".to_string(),
             ));
         }
+        require_pinned_deployment(producer, &signed_snapshot.state)?;
         let proof = decode_balance_proof(&self.disk, &self.circuits.balance)?;
         let pis = balance_public_inputs(&proof, &self.circuits.balance)?;
         if pis.settled_tx_chain != signed_snapshot.state.balance_state.settled_tx_chain {
@@ -2764,7 +2792,7 @@ impl LiveBalanceService {
             debit_payload,
             descriptor,
         )?;
-        self.require_new_producer_generation(producer_receipt)?;
+        self.require_unapplied_producer_block(producer, producer_receipt)?;
         if source_artifact.producer_receipt != *producer_receipt
             || source_artifact
                 .source_backing
@@ -3801,13 +3829,62 @@ impl LiveBalanceService {
         &self,
         receipt: &BlockProducerReceipt,
     ) -> Result<(), LiveBalanceServiceError> {
-        if let Some(last) = self.disk.applied.last() {
-            if receipt.generation <= last.producer_receipt.generation {
+        // The newest applied block, which is not the last entry after a credit of an older block.
+        let newest = self
+            .disk
+            .applied
+            .iter()
+            .map(|entry| entry.producer_receipt.generation)
+            .max();
+        if let Some(newest) = newest {
+            if receipt.generation <= newest {
                 return Err(LiveBalanceServiceError::ProducerReconciliation(format!(
                     "producer receipt generation {} is a rollback/non-advance from settled {}",
-                    receipt.generation, last.producer_receipt.generation
+                    receipt.generation, newest
                 )));
             }
+        }
+        Ok(())
+    }
+
+    /// Order rule for a credit import. The source block is journaled before the destination
+    /// signs the credit, and the destination keeps applying its own base transitions (deposit
+    /// imports, debits, other credits) in between, so the source block may be OLDER than this
+    /// service's last applied block. The replay key is therefore the journal entry itself: its
+    /// request id (`idempotent_result`) and its generation, which names exactly one entry of the
+    /// hash-chained journal; inside the Balance proof the transfer nullifier refuses a second
+    /// import of the same transfer. A producer rollback stays refused: the newest entry this
+    /// service applied must still be the journal's entry at that generation, which fixes the
+    /// whole journal prefix the supplied (already journal-authenticated) receipt lives in.
+    fn require_unapplied_producer_block(
+        &self,
+        producer: &BlockProducerService,
+        receipt: &BlockProducerReceipt,
+    ) -> Result<(), LiveBalanceServiceError> {
+        if self
+            .disk
+            .applied
+            .iter()
+            .any(|entry| entry.producer_receipt.generation == receipt.generation)
+        {
+            return Err(LiveBalanceServiceError::ProducerReconciliation(format!(
+                "producer receipt generation {} was already applied by another request",
+                receipt.generation
+            )));
+        }
+        if let Some(newest) = self
+            .disk
+            .applied
+            .iter()
+            .max_by_key(|entry| entry.producer_receipt.generation)
+        {
+            let canonical = producer.receipt(&newest.request_id)?.ok_or_else(|| {
+                LiveBalanceServiceError::ProducerReconciliation(format!(
+                    "applied producer request {:?} is absent from the journal (rollback)",
+                    newest.request_id
+                ))
+            })?;
+            verify_exact_receipt(producer, &newest.producer_receipt, &canonical)?;
         }
         Ok(())
     }
@@ -3904,6 +3981,26 @@ fn verify_deposit_receipt(
             ))
         })?;
     verify_exact_receipt(producer, receipt, &canonical)
+}
+
+/// The first head bound to a live balance fixes the channel's deployment word for its lifetime
+/// (every later head must repeat it). A head of the same content signed for another deployment
+/// would therefore lock out every honest head, so a head enters only when it names the
+/// deployment the co-resident producer is pinned to.
+fn require_pinned_deployment(
+    producer: &BlockProducerService,
+    state: &ChannelState,
+) -> Result<(), LiveBalanceServiceError> {
+    match producer.pinned_deployment() {
+        Some(expected) if state.deployment != expected => {
+            Err(LiveBalanceServiceError::InvalidRequest(format!(
+                "channel {} head names deployment {}, this producer serves {expected}",
+                state.channel_id.as_u64(),
+                state.deployment
+            )))
+        }
+        _ => Ok(()),
+    }
 }
 
 fn verify_inter_channel_receipt(
@@ -4335,13 +4432,20 @@ fn verify_snapshot_semantics(
         ));
     }
 
-    let mut previous_producer_generation = 0u64;
+    let mut newest_producer_generation = 0u64;
     let mut previous_balance_generation = 0u64;
     let mut seen_ids = std::collections::HashSet::new();
+    let mut seen_generations = std::collections::HashSet::new();
     for entry in &disk.applied {
+        // Every entry names a distinct journal entry. An own send must be newer than every
+        // earlier entry; a receive may name an older block, because a credit is imported after
+        // this channel moved on (`require_unapplied_producer_block`).
+        let block_ordered = entry.send_material.is_some();
         if entry.request_id != entry.producer_receipt.request_id
             || !seen_ids.insert(entry.request_id.as_str())
-            || entry.producer_receipt.generation <= previous_producer_generation
+            || entry.producer_receipt.generation == 0
+            || !seen_generations.insert(entry.producer_receipt.generation)
+            || (block_ordered && entry.producer_receipt.generation <= newest_producer_generation)
             || entry.result.producer_generation != entry.producer_receipt.generation
             || entry.result.producer_entry_hash != entry.producer_receipt.entry_hash
             || entry.result.producer_extended_state_commitment
@@ -4407,7 +4511,8 @@ fn verify_snapshot_semantics(
                 ));
             }
         }
-        previous_producer_generation = entry.producer_receipt.generation;
+        newest_producer_generation =
+            newest_producer_generation.max(entry.producer_receipt.generation);
         previous_balance_generation = entry.result.balance_generation;
     }
     if let Some(terminal) = &disk.terminal_close_funding {

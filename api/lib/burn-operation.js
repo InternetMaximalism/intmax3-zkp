@@ -30,7 +30,11 @@ function createBurnOperations({cli=cliModule, bp=producer, kit=exitKit, checkpoi
       return done.head;
     }
     if(op && op.phase!=='complete' && op.id!==id) throw Object.assign(Error('A saved burn must finish before another burn'),{status:409});
-    const active=findActiveTicket(ch,'partial_withdrawal');
+    // H5-03: a settled payout that only awaits its recipient's pull (`claim_pending`) is already
+    // on the rollup's pull ledger and needs nothing from this host: it must not hold the channel's
+    // withdrawal lane (its recipient may never pull), nor stand in for this burn's own ticket.
+    const found=findActiveTicket(ch,'partial_withdrawal');
+    const active=found && found.status==='claim_pending' && found.params?.producerRequestId!==id ? null : found;
     if(active && active.params?.producerRequestId!==id) {
       throw Object.assign(Error('resolve the active partial withdrawal before burning again'),{status:409});
     }
@@ -96,7 +100,26 @@ function createBurnOperations({cli=cliModule, bp=producer, kit=exitKit, checkpoi
         cli.writeJson(cli.wc(ch,'burn_payload.json'),op.input.debitPayload);
         cli.writeJson(cli.wc(ch,'burn_descriptor.json'),op.input.transferDescriptor);
         const env=await bp.authoritativeBaseNonceEnv(ch);
-        await kit.cliWithPreparedExitKit(ch,['cosign-burn-send','burn_payload.json','burn_descriptor.json','burn_cosigned.json'],env,{requestId:id});
+        try {
+          await kit.cliWithPreparedExitKit(ch,['cosign-burn-send','burn_payload.json','burn_descriptor.json','burn_cosigned.json'],env,{requestId:id});
+        } catch(e) {
+          // H4-01: the signing run failed. If the burn did NOT commit (neither the signed result
+          // nor the CLI's fsynced commit journal exists), nothing is pending: release the staged
+          // producer block (it refuses every other producer mutation of EVERY channel until it is
+          // committed or abandoned) and this channel's pre-sign and burn owners, so a refusal
+          // that only the signing run makes cannot wedge the producer. A commit that did happen
+          // keeps everything for the roll-forward, as before.
+          const signed=read(ch,'burn_cosigned.json');
+          const committed=(signed && proposed && signed.digest===proposed.digest && signed.channelId===ch)
+            || fs.existsSync(cli.wc(ch,'.pending-burn-publication.json'));
+          if(!committed) {
+            try { await bp.liveAbandonPreparedExitKit(ch,kit.debitRequestId(id)); }
+            catch(abandonError) { console.error(`[burn] channel ${ch}: abandon staged exit kit ${id}: ${String(abandonError.message||abandonError).slice(0,200)}`); }
+            for(const name of [FILE,'exit_kit_operation.json','exit_kit_proposal.json','prepared_exit_kit.json']) fs.rmSync(cli.wc(ch,name),{force:true});
+            if(!savedTicket?.steps?.burn) upsertTicket(ch,{...ticket,status:'abandoned'});
+          }
+          throw e;
+        }
         op.head=read(ch,'burn_cosigned.json');
       }
       if(!op.head || op.head.digest!==proposed?.digest || op.head.channelId!==ch) throw Error('Saved signed burn differs from its original request');

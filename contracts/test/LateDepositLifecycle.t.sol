@@ -116,12 +116,12 @@ contract LateDepositLifecycleTest is CloseSettlementBase {
     function _incomingProof(bytes32 previous, bytes32 next, bytes32 nf, address recipient, uint32 asset, uint64 amount)
         internal view returns (bytes memory)
     {
-        uint256[] memory pi = new uint256[](59);
+        uint256[] memory pi = new uint256[](75);
         pi[0] = uint32(CHANNEL_ID); _word(pi, 1, manager.finalizedCloseIntentDigest());
         _word(pi, 9, manager.finalizedBalanceStateH1()); _word(pi, 17, previous);
         _word(pi, 25, next); _word(pi, 33, EXT); pi[41] = 10; _word(pi, 42, nf);
         for (uint256 i; i < 5; ++i) pi[50+i] = uint32(uint160(recipient) >> (128-32*i));
-        pi[55] = asset; pi[56] = amount >> 32; pi[57] = uint32(amount); pi[58] = 1;
+        pi[55] = asset; pi[56] = amount >> 32; pi[57] = uint32(amount); pi[66] = 3;
         return abi.encode(pi);
     }
     /// Every late claim starts from an attested Balance state of the closed head (here the one

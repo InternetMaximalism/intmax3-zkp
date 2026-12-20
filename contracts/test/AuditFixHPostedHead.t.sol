@@ -741,8 +741,13 @@ contract AuditFixHWithheldSignatureTest is AuditFixHRollupDriver {
         _attackUntilHonestExit();
         ChannelSettlementManager.CloseIntent memory sv = _intent(DIGEST_V, SETTLED_V, FUND, 9, 0);
         bytes memory proof = this.closeProof(sv);
-        vm.expectRevert(CloseFundingMaterializer.BackingProofNotAttested.selector);
+        // Hunt-3 C1: the head is admitted (its backing is attested) and can never finalize.
         manager.submitCloseIntent(sv, proof);
+        bytes32 digest = manager.getPendingClose().closeIntentDigest;
+        uint64 generation = manager.closeRequestGeneration();
+        vm.warp(manager.getPendingClose().challengeDeadline + 1);
+        vm.expectRevert(ChannelSettlementManager.CloseBackingNotCurrent.selector);
+        manager.finalizeCloseGuarded(digest, generation);
     }
 
     /// THE FIX: the honest members close on the recorded head S_{v+1} without Mallory's signature

@@ -13,6 +13,7 @@ const {
   BrowserClaimCoordinator,
   canonicalAddress,
 } = require('../../node/browser-claim');
+const { proveClaimDelegation } = require('../../node/claim-prover');
 
 const JOURNAL_FILE = 'browser_claim_journal.json';
 const JOURNAL_SCHEMA = 1;
@@ -236,6 +237,7 @@ function installBrowserClaimRoutes(app, {
   cli,
   rpc,
   coordinatorFactory = (authority) => new BrowserClaimCoordinator({ rpcUrl: rpc, authority }),
+  claimProver = proveClaimDelegation,
 } = {}) {
   if (!app || typeof app.get !== 'function' || typeof app.post !== 'function') {
     throw new Error('an Express-compatible app is required');
@@ -564,6 +566,51 @@ function installBrowserClaimRoutes(app, {
     writePrivateJsonAtomic(bound.file, bound.journal);
     res.json(publicRecord(bound.record));
   }, true));
+
+  // Delegated claim proving. A wallet cannot build the plonky2 claim circuit, so it sends the
+  // claim delegation it exported (its slot view of the closed state and the slot's Regev key
+  // pair) and polls for the public artifact, which it checks and submits itself through
+  // `prepare`. The delegation is held in memory only while its proof runs, one proof at a time.
+  const proofJobs = new Map();
+  let proofQueue = Promise.resolve();
+
+  app.post('/api/browser-claim/delegate-proof', handle(async (req, res) => {
+    const ch = reqChannel(req);
+    const { delegation } = strictBody(req.body, ['delegation']);
+    if (!delegation || typeof delegation !== 'object' || Array.isArray(delegation)) {
+      throw workflowError(400, 'delegation must be a JSON object');
+    }
+    const context = await coordinatorFactory(await trustedAuthority(ch)).readContext();
+    const named = delegation.finalized || {};
+    for (const key of ['closeIntentDigest', 'finalChannelStateDigest', 'finalBalanceStateH1']) {
+      if (String(named[key]).toLowerCase() !== String(context.finalized[key]).toLowerCase()) {
+        throw workflowError(409, `delegation ${key} is not this channel's finalized close`);
+      }
+    }
+    const jobId = `0x${crypto.createHash('sha256').update(canonicalJson(delegation)).digest('hex')}`;
+    if (!proofJobs.has(jobId)) {
+      for (const [id, job] of proofJobs) {
+        if (proofJobs.size < 32) break;
+        if (job.status !== 'proving') proofJobs.delete(id);
+      }
+      if (proofJobs.size >= 32) throw workflowError(503, 'the claim prover queue is full; retry later');
+      const job = { status: 'proving' };
+      proofJobs.set(jobId, job);
+      const run = () => Promise.resolve().then(() => claimProver(delegation)).then(
+        (artifact) => { job.status = 'done'; job.artifact = artifact; },
+        (error) => { job.status = 'failed'; job.error = String(error && error.message || error); },
+      );
+      proofQueue = proofQueue.then(run, run);
+    }
+    res.json({ jobId, ...proofJobs.get(jobId) });
+  }));
+
+  app.post('/api/browser-claim/delegate-proof-status', handle(async (req, res) => {
+    const { jobId } = strictBody(req.body, ['jobId']);
+    const job = proofJobs.get(String(jobId));
+    if (!job) throw workflowError(404, 'unknown claim proof job');
+    res.json({ jobId, ...job });
+  }));
 
   return { trustedAuthority };
 }

@@ -69,6 +69,18 @@ function journalRel() { return path.posix.join('producer', 'journal.json'); }
 function snapshotRel(ch) { return path.posix.join('producer', 'live', `channel-${ch}`, 'balance.snapshot'); }
 function sidecarRel(ch, name) { return path.posix.join(`ch${ch}`, name); }
 
+// H5-05: the ONLY relative paths a bundle of channel `ch` may carry, for `receive` and `promote`
+// alike: the journal, this channel's live snapshot, a known sidecar of this channel's directory,
+// or one of its pending inter-channel credits. Exactly what `collect` ships.
+function bundlePathAllowed(ch, rel) {
+  if (rel === journalRel() || rel === snapshotRel(ch)) return true;
+  const prefix = `ch${ch}/`;
+  if (typeof rel !== 'string' || !rel.startsWith(prefix)) return false;
+  const name = rel.slice(prefix.length);
+  if (SIDECARS.includes(name)) return true;
+  return name.startsWith(`${PENDING_CREDIT_DIR}/`) && PENDING_CREDIT_FILE.test(name.slice(PENDING_CREDIT_DIR.length + 1));
+}
+
 // The files of channel `ch` as they are on disk right now. Returns null when the channel has no
 // live snapshot yet (nothing private exists to replicate).
 function collect(ch) {
@@ -109,7 +121,8 @@ function digestOf(files) {
 }
 function sign(bundle) {
   return crypto.createHmac('sha256', SECRET)
-    .update(`${bundle.channel}|${bundle.sentAt}|${bundle.journalGeneration}|${digestOf(bundle.files)}`)
+    // `from` selects the directory the bundle is stored under on the peer: it is signed too (H5-05).
+    .update(`${bundle.channel}|${bundle.sentAt}|${bundle.journalGeneration}|${digestOf(bundle.files)}|${bundle.from}`)
     .digest('hex');
 }
 
@@ -206,7 +219,7 @@ function receive(bundle, signature) {
   if (Math.abs(Date.now() - Number(bundle.sentAt)) > MAX_SKEW_MS) throw status(403, 'replica timestamp outside the accepted window');
   const files = {};
   for (const [rel, entry] of Object.entries(bundle.files)) {
-    if (rel.includes('..') || path.posix.isAbsolute(rel)) throw status(400, `bad replica path ${rel}`);
+    if (rel.includes('..') || path.posix.isAbsolute(rel) || !bundlePathAllowed(ch, rel)) throw status(400, `bad replica path ${rel}`);
     const bytes = Buffer.from(String(entry.base64 || ''), 'base64');
     if (sha256(bytes) !== entry.sha256) throw status(400, `replica file ${rel} does not match its digest`);
     files[rel] = bytes;
@@ -258,6 +271,22 @@ function held() {
 function promote(ch, fromKey) {
   const dir = path.join(REPLICA_ROOT, fromKey);
   const manifest = JSON.parse(fs.readFileSync(path.join(dir, `manifest-ch${ch}.json`), 'utf8'));
+  // H5-05: only the names `receive` admits are installed (a replica stored by an older build may
+  // hold others), and never over a local backing that names another rollup or deposit recipient:
+  // wallets are served that recipient and the deposit sequencer maps deposits by it.
+  for (const rel of Object.keys(manifest.files)) {
+    if (!bundlePathAllowed(ch, rel)) throw new Error(`replica manifest of channel ${ch} names a file a bundle may not carry: ${rel}`);
+  }
+  const backingRel = sidecarRel(ch, 'channel_backing.json');
+  if (manifest.files[backingRel] && fs.existsSync(cli.wc(ch, 'channel_backing.json'))) {
+    const local = JSON.parse(fs.readFileSync(cli.wc(ch, 'channel_backing.json'), 'utf8'));
+    const incoming = JSON.parse(fs.readFileSync(path.join(dir, ...backingRel.split('/')), 'utf8'));
+    for (const key of ['rollup', 'deposit_recipient']) {
+      if (String(local[key]).toLowerCase() !== String(incoming[key]).toLowerCase()) {
+        throw new Error(`replica channel_backing.json names another ${key} (${incoming[key]}) than this host's (${local[key]}); refusing to overwrite it`);
+      }
+    }
+  }
   if (fs.existsSync(producer.liveSnapshotPath(ch))) throw new Error(`channel ${ch} already has a live snapshot on this host: ${producer.liveSnapshotPath(ch)}`);
   if (fs.existsSync(producer.JOURNAL)) throw new Error(`this host already has a producer journal: ${producer.JOURNAL}`);
   const verifier = path.join(cli.REPO, 'target', 'release', 'verify_live_replica');

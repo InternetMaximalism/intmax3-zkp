@@ -46,6 +46,8 @@ async function send(from,to,amount,tag){
 }
 (async()=>{
  fs.mkdirSync(directory,{recursive:true,mode:0o700});if(cast('chain-id')!=='31337')throw Error('Anvil chain required');await wallet.initialize();
+ // hunt-3 H1-C3: the wallet session is bound to the relay's deployment before it imports a head.
+ const deployment=await api(7,'/api/deployment');wallet.setDeployment({chainId:deployment.chainId,rollup:deployment.rollup});
  for(const ch of [7,8]){
   await once('seed-'+ch,async()=>crypto.randomBytes(32).toString('hex'));wallet.keygen(read('seed-'+ch));
   const contribution=await once('join-input-'+ch,async()=>wallet.genesisContribution('0',addresses[ch-7]));

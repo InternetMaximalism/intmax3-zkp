@@ -33,6 +33,7 @@ const path = require('path');
 const fs = require('fs');
 const { isDeepStrictEqual } = require('node:util');
 const { cli, wc, readJson, writeJson } = require('./cli');
+const cliHelper = require('./cli');
 const producer = require('./block-producer');
 const { cliWithPreparedExitKit, installHeadExitKit, acknowledgePreparedExitKit, debitRequestId, signerJournalEnv, OPERATION_FILE: EXIT_KIT_OPERATION_FILE } = require('./exit-kit');
 const { flushPublishedHead } = require('./producer-head');
@@ -95,6 +96,16 @@ function pendingCreditHandoffPath(destination, txHash) {
 // block is posted. Written only while the package is still there: a credit that is already
 // imported needs no handoff.
 function writePendingCreditHandoff(ch, destination, descriptor, producerRequestId, blockReceipt) {
+  // H5-01: the source debit is committed and admitted when this runs. A handoff that cannot be
+  // written is logged (the credit stays `awaiting_source`); it must never fail the caller, which
+  // would leave the source operation `prepared` and refuse every later send of the channel.
+  try { return writePendingCreditHandoffUnchecked(ch, destination, descriptor, producerRequestId, blockReceipt); }
+  catch (e) {
+    console.error(`[inter] channel ${destination}: handoff of credit ${descriptor && descriptor.txHash} from channel ${ch} not written: ${String((e && e.message) || e).slice(0, 300)}`);
+    return false;
+  }
+}
+function writePendingCreditHandoffUnchecked(ch, destination, descriptor, producerRequestId, blockReceipt) {
   const txHash = descriptor.txHash;
   if (!fs.existsSync(pendingCreditPackagePath(destination, txHash))) return false;
   const file = pendingCreditHandoffPath(destination, txHash);
@@ -106,6 +117,16 @@ function writePendingCreditHandoff(ch, destination, descriptor, producerRequestI
     blockReceipt, createdAt: Date.now(),
   });
   return true;
+}
+
+// H2-06: between the phases the package in the DESTINATION's directory is the only copy of the
+// signed debit the destination can import from (the source's `inter_transfer.json` is replaced by
+// its next send). The destination's standby gets it now, not at the destination's next own event.
+// Never awaited and never allowed to fail the send.
+function replicatePendingCredit(destination) {
+  try {
+    Promise.resolve(require('./live-replica').replicate(destination, 'pending inter-channel credit')).catch(() => {});
+  } catch (e) { /* logged by the replica module; the send is not affected */ }
 }
 
 // Every credit not yet fully imported into `destination`, oldest first. `packaged` = the CLI has
@@ -158,23 +179,75 @@ function recordCreditAttempt(destination, txHash, patch) {
 // Not awaited (the caller holds the destination's lock; a publication takes minutes): one
 // publication per channel is in flight at a time and a head that is already finalized is a no-op.
 // Only for a source served from this working tree; any other source is its own host's duty.
+function sourceValidityDirs() {
+  try { return require('./wallet-l1').sourceValidityDirs(); } catch (e) { return []; }
+}
 function ensureSourcePublication(source, destination) {
   if (!Number.isSafeInteger(source) || source === destination) return null;
   if (!fs.existsSync(wc(source, 'cli_state.json'))) return null;
   return require('./wallet-l1').publishLater(source, 'an inter-channel credit that waits for this block');
 }
 
-// Phase 2 for ONE pending credit. The caller holds the destination's lock.
-async function completePendingInterCredit(destination, entry) {
+// H5-06: a failed import is presented again after a per-credit delay kept in its handoff:
+// 30 s, doubling with every failed attempt, at most one hour. Honoured by the periodic sweep only.
+const CREDIT_RETRY_MIN_MS = 30 * 1000;
+const CREDIT_RETRY_MAX_MS = 3600 * 1000;
+function creditBackoff(handoff) {
+  const attempts = (Number.isSafeInteger(handoff.attempts) ? handoff.attempts : 0) + 1;
+  return { attempts, nextAttemptAt: Date.now() + Math.min(CREDIT_RETRY_MAX_MS, CREDIT_RETRY_MIN_MS * 2 ** Math.min(attempts - 1, 16)) };
+}
+// The Rollup's posted block count, read at most once per sweep of a destination (null: unreadable).
+function postedBlockReader(destination) {
+  let read = false, value = null;
+  return () => {
+    if (read) return value;
+    read = true;
+    try {
+      const helper = cliHelper;
+      const n = Number(helper.sh('cast', ['call', helper.rollupOf(destination), 'blockNumber()(uint64)', '--rpc-url', helper.RPC],
+        { stdio: 'pipe', timeout: 30000 }).trim().split(/\s+/)[0]);
+      value = Number.isSafeInteger(n) ? n : null;
+    } catch (e) { value = null; }
+    return value;
+  };
+}
+
+// Phase 2 for ONE pending credit. The caller holds the destination's lock. `sweep` (the periodic
+// retry only) = { postedBlock }: no CLI is started for a credit whose source block the Rollup
+// does not have yet, nor before the credit's own retry time.
+async function completePendingInterCredit(destination, entry, sweep) {
   const { txHash, handoff } = entry;
   if (!handoff) return { txHash, status: 'awaiting_source' };
+  if (entry.packaged && sweep) {
+    const sourceBlock = handoff.blockReceipt && handoff.blockReceipt.blockNumber;
+    if (Number.isSafeInteger(sourceBlock) && sourceBlock > 0) {
+      const posted = sweep.postedBlock();
+      if (posted === null || posted < sourceBlock) {
+        if (posted !== null) ensureSourcePublication(handoff.sourceChannelId, destination);
+        return { txHash, status: 'awaiting_post', reason: posted === null ? 'the Rollup could not be read' : `the Rollup is at block ${posted}, the source block is ${sourceBlock}` };
+      }
+    }
+    if (Number(handoff.nextAttemptAt) > Date.now()) {
+      return { txHash, status: handoff.lastStatus || 'awaiting_post', reason: `next attempt at ${new Date(Number(handoff.nextAttemptAt)).toISOString()}` };
+    }
+  }
   if (entry.packaged) {
     // The destination must stand on a head with an exit kit before it can sign a credit: finish
     // whatever of its own is pending first (a previous credit's receive, a deposit, ...).
     await flushPublishedHead(destination);
     const args = ['cosign-inter-credit', path.join(PENDING_CREDIT_DIR, `${pendingCreditStem(txHash)}.json`)];
-    const block = handoff.blockReceipt && handoff.blockReceipt.blockNumber;
-    if (Number.isSafeInteger(block) && block > 0) args.push(`--source-block=${block}`);
+    // No `--source-block`: the signer reads the anchor block of the source's debit kit itself and
+    // refuses (for good) a number that differs from it; the producer receipt's is only a hint.
+    // SUBJECTIVE FINALITY: the import needs the source block posted AND either finalized on L1 or
+    // the validity proof of every unfinalized candidate up to it verified by the destination's
+    // own signer. The proofs are this host's publication directories (public data); for a source
+    // published by another host none is here and the credit waits for L1 finalization.
+    for (const dir of sourceValidityDirs()) args.push(`--source-validity=${dir}`);
+    // H2-06: mark the attempt BEFORE the signer runs. The CLI removes the package only when it
+    // applied the credit, so "package gone + attempt marked + no failure recorded" means applied,
+    // even after a crash here and a LATER credit replaced the one-entry recovery sidecar below.
+    recordCreditAttempt(destination, txHash, { importStartedAt: Date.now() });
+    handoff.importStartedAt = Date.now();
     try {
       // The destination's signer anchors the source's exit kit from the producer journal it
       // replays itself, exactly as for its own kits.
@@ -183,16 +256,30 @@ async function completePendingInterCredit(destination, entry) {
       // Exit status 3: the destination's signer read L1 and the source block is not posted yet
       // (or the read failed). Nothing was signed or written; try again later.
       if (e && e.status === 3) {
-        const reason = String(e.stderr || e.stdout || e.message || '').split('\n').filter(Boolean).pop() || 'source block not posted';
-        recordCreditAttempt(destination, txHash, { lastAttemptAt: Date.now(), lastStatus: 'awaiting_post', lastReason: reason.slice(0, 400) });
+        // stdout: {"applied":false,"pending":true,"cause":C,"reason":...} with C = source_not_posted
+        // (retry), source_not_final (retry: with the publication directory, or after finalization)
+        // or l1_unreadable (RPC down / wrong chain id / cast missing: retrying alone never repairs it).
+        let pending = null;
+        for (const line of String(e.stdout || '').split('\n').reverse()) {
+          try { const parsed = JSON.parse(line); if (parsed && parsed.pending) { pending = parsed; break; } } catch (parseError) { /* not the JSON line */ }
+        }
+        const cause = pending && typeof pending.cause === 'string' ? pending.cause : null;
+        const reason = (pending && typeof pending.reason === 'string' && pending.reason)
+          || String(e.stderr || e.stdout || e.message || '').split('\n').filter(Boolean).pop() || 'source block not posted';
+        if (cause === 'l1_unreadable') {
+          console.error(`[inter] ERROR channel ${destination}: credit ${txHash} cannot be imported because the destination's signer cannot read L1 (operator action: RPC, chain id, cast): ${reason.slice(0, 300)}`);
+        }
+        recordCreditAttempt(destination, txHash, { lastAttemptAt: Date.now(), lastStatus: 'awaiting_post', lastCause: cause, lastReason: reason.slice(0, 400), importStartedAt: null, ...creditBackoff(handoff) });
+        // The source's publication posts the block and then finalizes it (one command): both
+        // pending causes are answered by making sure it runs.
         ensureSourcePublication(handoff.sourceChannelId, destination);
-        return { txHash, status: 'awaiting_post', reason };
+        return { txHash, status: 'awaiting_post', ...(cause ? { cause } : {}), reason };
       }
       // Any other refusal concerns THIS credit only (a forged or inconsistent package, a
       // recipient out of capacity, ...). It is kept and reported, and it must not hold the
       // credits behind it: each import is derived independently from the destination's head.
       const reason = String(e && (e.stderr || e.message) || e).slice(-400);
-      recordCreditAttempt(destination, txHash, { lastAttemptAt: Date.now(), lastStatus: 'refused', lastReason: reason });
+      recordCreditAttempt(destination, txHash, { lastAttemptAt: Date.now(), lastStatus: 'refused', lastReason: reason, importStartedAt: null, ...creditBackoff(handoff) });
       return { txHash, status: 'refused', reason };
     }
   }
@@ -204,7 +291,7 @@ async function completePendingInterCredit(destination, entry) {
   let appliedTx = null;
   try { appliedTx = readJson(wc(destination, 'incoming_inter_transfer_recovery.json')).descriptor.txHash; }
   catch (e) { /* no sidecar */ }
-  if (!entry.packaged && String(appliedTx).toLowerCase() !== txHash.toLowerCase()) {
+  if (!entry.packaged && String(appliedTx).toLowerCase() !== txHash.toLowerCase() && !handoff.importStartedAt) {
     recordCreditAttempt(destination, txHash, { lastAttemptAt: Date.now(), lastStatus: 'package_missing' });
     return { txHash, status: 'package_missing', reason: 'the pending-credit package is gone and the destination did not apply it; re-deliver the package' };
   }
@@ -219,10 +306,11 @@ async function completePendingInterCredit(destination, entry) {
 // `awaiting_post` and left for the next call; a credit the destination's signer refuses is
 // reported `refused`, kept, and does not hold the ones behind it. Throws only when the
 // destination itself cannot proceed (its own flush / live receive fails).
-async function completePendingInterCredits(destination) {
+async function completePendingInterCredits(destination, { sweep = false } = {}) {
   const results = [];
+  const sweepState = sweep ? { postedBlock: postedBlockReader(destination) } : null;
   for (const entry of pendingInterCredits(destination)) {
-    results.push(await completePendingInterCredit(destination, entry));
+    results.push(await completePendingInterCredit(destination, entry, sweepState));
   }
   return results;
 }
@@ -263,6 +351,7 @@ async function flushLastProducerBlock(ch, lockedDestination) {
     await installHeadExitKit(ch);
     require('./wallet-l1').publishLater(ch, 'inter-channel debit');
     writePendingCreditHandoff(ch, destination, descriptor, producerRequestId, blockReceipt);
+    replicatePendingCredit(destination);
     require('./live-replica').replicate(ch, 'inter-channel debit');
     return { blockReceipt, liveReceipt, destinationHeadReceipt: null, destinationLiveReceipt: null };
   }
@@ -331,6 +420,11 @@ async function interChannelSend(ch, { debitPayload, transferDescriptor, tokenInd
   if (!Number.isSafeInteger(destination) || destination < 0 || destination > 0xffffffff || destination === ch) {
     return { status: 400, body: { error: 'inter-channel destination must be a different valid channel' } };
   }
+  // H5-01: every later path (journal, package, handoff) is named by this hash in its canonical
+  // spelling; the CLI also accepts it without `0x`, so refuse any other spelling before signing.
+  if (typeof transferDescriptor.txHash !== 'string' || !TX_HASH.test(transferDescriptor.txHash)) {
+    return { status: 400, body: { error: 'transferDescriptor.txHash must be 0x + 64 hex chars' } };
+  }
   const descTok = transferDescriptor.interChannelTx && transferDescriptor.interChannelTx.tokenIndex;
   if (tokenIndex !== undefined && tokenIndex !== null && String(tokenIndex) !== String(descTok)) {
     return { status: 400, body: { error: `tokenIndex mismatch: body says ${tokenIndex}, signed descriptor says ${descTok}` } };
@@ -387,6 +481,10 @@ async function interChannelSend(ch, { debitPayload, transferDescriptor, tokenInd
   // first idempotently flushes that exact signed head. A structurally rejected pending block stops
   // the channel here instead of letting its state outrun the base chain.
   if (!operation || operation.status !== 'prepared') {
+    // H5-02: only a NEW debit is subject to admission (a retry or a resume of a signed one never
+    // is). The caller's hook answers { status, body } to refuse it before anything is proposed.
+    const refusal = hooks && typeof hooks.admitNewTransfer === 'function' ? await hooks.admitNewTransfer(ch) : null;
+    if (refusal) return refusal;
     await flushLastProducerBlock(ch, destination);
     await flushPublishedHead(ch);
     fs.rmSync(wc(ch, 'inter_transfer.json'), { force: true });
@@ -455,6 +553,7 @@ async function interChannelSend(ch, { debitPayload, transferDescriptor, tokenInd
   // Hand the destination what it needs to finish alone: from here on the source channel is done
   // and free to send again, and the credit is resumable from the destination's directory.
   writePendingCreditHandoff(ch, destination, transferDescriptor, producerRequestId, blockReceipt);
+  replicatePendingCredit(destination);
   const response = {
     sourceHead,
     // No destination state exists at send time any more (kept as an explicit null for clients

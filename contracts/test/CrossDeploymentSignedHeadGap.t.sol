@@ -396,8 +396,22 @@ contract CrossDeploymentSignedHeadGapTest is Test {
         });
         uint64 firstIntentH = _openFixtureClose(H);
         vm.warp(firstIntentH + H.mgr.MIN_CLOSE_RESPONSE_SECS());
+        // The cancel must also FIT a mainnet transaction: EIP-7825 refuses a gas limit above 2^24,
+        // so the call gets the cap minus its calldata's intrinsic gas and must succeed with it.
+        // A cancel that needs more could never be sent, and a stale close would then stand.
+        bytes memory callData = abi.encodeCall(ChannelSettlementManager.cancelClose, (req, cancelProof));
+        uint256 intrinsic = 21_000;
+        for (uint256 i = 0; i < callData.length; ++i) {
+            intrinsic += callData[i] == bytes1(0) ? 4 : 16;
+        }
+        vm.cool(address(H.mgr));
+        vm.cool(address(H.cancelAdapter));
+        vm.cool(address(H.cancelAdapter.core()));
         vm.prank(bob);
-        H.mgr.cancelClose(req, cancelProof);
+        uint256 gasBefore = gasleft();
+        (bool ok,) = address(H.mgr).call{gas: (1 << 24) - intrinsic}(callData);
+        emit log_named_uint("cancelClose execution + intrinsic", gasBefore - gasleft() + intrinsic);
+        assertTrue(ok, "cancelClose with the real proof does not fit the EIP-7825 gas cap");
         assertEq(uint8(H.mgr.channelStatus()), uint8(ChannelSettlementManager.ChannelLifecycleStatus.Active));
         assertEq(H.mgr.highestCancelledRevivedStateVersion(), fxRevivedVersion);
         assertEq(H.mgr.closeThawUntil(), vm.getBlockTimestamp() + H.mgr.CLOSE_THAW_SECS());

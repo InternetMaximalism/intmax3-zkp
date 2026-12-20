@@ -191,9 +191,15 @@ contract AuditFixCSMCancelRefreezePoCTest is CloseSettlementBase {
         vm.warp(vm.getBlockTimestamp() + GRACE);
         ChannelSettlementManager.CloseIntent memory h5 = _h5();
         bytes memory h5Proof = _closeProof(h5);
+        // Hunt-3 C1: H_5 is admitted (its backing is attested) but is not current, so it can
+        // never finalize and stays replaceable after its own deadline.
         vm.prank(alice);
-        vm.expectRevert(CloseFundingMaterializer.BackingProofNotAttested.selector);
         bMgr.submitCloseIntent(h5, h5Proof);
+        vm.warp(vm.getBlockTimestamp() + CHALLENGE_PERIOD + 1);
+        bytes32 h5Digest = bMgr.getPendingClose().closeIntentDigest;
+        uint64 h5Generation = bMgr.closeRequestGeneration();
+        vm.expectRevert(ChannelSettlementManager.CloseBackingNotCurrent.selector);
+        bMgr.finalizeCloseGuarded(h5Digest, h5Generation);
 
         ChannelSettlementManager.CloseIntent memory h7 = _h7();
         bytes memory h7Proof = _closeProof(h7);

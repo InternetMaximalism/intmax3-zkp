@@ -72,13 +72,351 @@ pub(super) fn source_debit_kit(
     }
 }
 
-/// The Rollup's answer once the source block (the kit's anchor block, 5) is posted with `a_head`.
+/// The Rollup's answer once the source block (the kit's anchor block, 5) is posted with `a_head`
+/// and finalized (the Rollup's finalized height, 6, covers it).
 fn posted_with(a_head: &ChannelState) -> CreditSourcePostedRead {
     CreditSourcePostedRead {
         source_block_number: 5,
         l1_block_number: 6,
         l1_posted_head_digest: a_head.digest,
+        finality: finalized_through(6),
     }
+}
+
+fn word(byte: u8) -> Bytes32 {
+    Bytes32::from_bytes_be(&[byte; 32]).unwrap()
+}
+
+/// The Rollup's finalized state at `block`, read at L1 block 1000, with nothing above it.
+fn finalized_through(block: u64) -> CreditSourceL1Finality {
+    CreditSourceL1Finality {
+        l1_block: 1000,
+        latest_finalized_block_number: block,
+        latest_finalized_state_root: word(0xa0),
+        latest_finalized_block_chain: word(0xb0),
+        unfinalized: Vec::new(),
+    }
+}
+
+/// `BlobKZGVerifierExt._commitment` for one blob, written out independently of the rule.
+fn proof_da_commitment(
+    blob_hash: Bytes32,
+    state_root: Bytes32,
+    submitted_at: u64,
+    submission_id: u64,
+) -> Bytes32 {
+    let number = |value: u64| {
+        let mut word = [0u8; 32];
+        word[24..].copy_from_slice(&value.to_be_bytes());
+        word.to_vec()
+    };
+    let image = [
+        keccak_hash::keccak(b"INTMAX3_PROOF_DA_V3").0.to_vec(),
+        blob_hash.to_bytes_be(),
+        vec![0u8; 32],
+        number(1),
+        state_root.to_bytes_be(),
+        number(submitted_at),
+        number(submission_id),
+    ]
+    .concat();
+    Bytes32::from_bytes_be(&keccak_hash::keccak(image).0).unwrap()
+}
+
+/// A posted, unfinalized submission `id` whose batch is `from + 1 ..= end`, with the validity
+/// proof an honest block producer posted for it: the proof's blob hash opens the recorded
+/// commitment, its public inputs lead from `(from, from_root, from_chain)` to the submission, and
+/// the pinned verifier returned their hash.
+fn proved_submission(
+    id: u64,
+    (from, from_root, from_chain): (u64, Bytes32, Bytes32),
+    end: u64,
+) -> CreditSourceUnfinalizedSubmission {
+    let state_root = word(0xc0 + id as u8);
+    let end_block_chain = word(0xd0 + id as u8);
+    let blob_hash = word(0xe0 + id as u8);
+    let public_inputs = CreditSourceValidityPublicInputs {
+        initial_block_number: from,
+        initial_block_chain: from_chain,
+        initial_ext_commitment: from_root,
+        final_block_number: end,
+        final_block_chain: end_block_chain,
+        final_ext_commitment: state_root,
+        prover: [0x11; 20],
+    };
+    let verifier_public_inputs = public_inputs
+        .hash()
+        .chunks_exact(4)
+        .map(|limb| u64::from(u32::from_be_bytes(limb.try_into().unwrap())))
+        .collect();
+    CreditSourceUnfinalizedSubmission {
+        submission_id: id,
+        commitment: proof_da_commitment(blob_hash, state_root, 900, id),
+        submitted_at_l1_block: 900,
+        state_root,
+        end_block_number: end,
+        end_block_chain,
+        proof: Some(CreditSourceValidityProof {
+            public_inputs,
+            blob_versioned_hashes: vec![blob_hash],
+            verifier_public_inputs,
+        }),
+    }
+}
+
+/// The import rule of an inter-channel credit is subjective finality (owner decision
+/// 2026-12-19): posted on L1 AND final for the destination's signer, i.e. finalized on L1 or
+/// covered by posted validity proofs that signer verified off-chain, for the submission that
+/// contains the source block and for every earlier unfinalized submission. Every L1 answer and
+/// every verification result is passed in as a value.
+#[test]
+fn credit_source_is_admitted_only_when_posted_and_subjectively_final() {
+    let a_head = scenario(0x35).a_head;
+    let rule = |finality: &CreditSourceL1Finality| {
+        intmax3_zkp::wallet_core::verify_inter_channel_credit_source_final(
+            &a_head,
+            5,
+            6,
+            a_head.digest,
+            finality,
+        )
+        .map_err(|error| error.0)
+    };
+    let refused = |what: &str, finality: &CreditSourceL1Finality, needle: &str| {
+        let refusal = rule(finality).expect_err(what);
+        assert!(
+            refusal.contains("CREDIT SOURCE NOT FINAL") && refusal.contains(needle),
+            "{what}: {refusal}"
+        );
+    };
+    // Finalized height 2; submission 7 is blocks 3..=4, submission 8 is blocks 5..=6 and holds
+    // the source block 5.
+    let base = finalized_through(2);
+    let genesis = (
+        2,
+        base.latest_finalized_state_root,
+        base.latest_finalized_block_chain,
+    );
+    let first = proved_submission(7, genesis, 4);
+    let second = proved_submission(8, (4, first.state_root, first.end_block_chain), 6);
+    let with = |unfinalized: Vec<CreditSourceUnfinalizedSubmission>| CreditSourceL1Finality {
+        unfinalized,
+        ..base.clone()
+    };
+
+    // Already finalized on L1: no proof is needed.
+    rule(&finalized_through(5)).expect("a finalized source block needs no proof");
+    // Posted and every unfinalized submission up to the source block verified: admitted.
+    rule(&with(vec![first.clone(), second.clone()]))
+        .expect("posted + verified validity proofs is subjective finality");
+
+    // Posted only (the rule before this one): refused.
+    refused("posted only", &base, "finalize up to block 2");
+    let unproved =
+        |submission: &CreditSourceUnfinalizedSubmission| CreditSourceUnfinalizedSubmission {
+            proof: None,
+            ..submission.clone()
+        };
+    refused(
+        "no proof for the source block's submission",
+        &with(vec![first.clone(), unproved(&second)]),
+        "no verified validity proof for the unfinalized submission 8",
+    );
+    // An earlier unfinalized submission without a verified proof takes the source block with it
+    // when it is removed, however good the source block's own proof is.
+    refused(
+        "an earlier unfinalized submission without a verified proof",
+        &with(vec![unproved(&first), second.clone()]),
+        "no verified validity proof for the unfinalized submission 7",
+    );
+    refused(
+        "the read does not reach the source block",
+        &with(vec![first.clone()]),
+        "finalize up to block 4",
+    );
+
+    // One proof for two consecutive submissions (a block producer posts one submission per
+    // sub-block, each carrying the proof of the whole range, and finalizes the last): the
+    // earlier submission is not finalized itself, it only has to be irremovable, i.e. its
+    // commitment opens to bytes the verifier accepts.
+    let spanning = {
+        let mut last = proved_submission(8, genesis, 6);
+        let proof = last.proof.clone().unwrap();
+        let mut earlier = last.clone();
+        earlier.submission_id = 7;
+        earlier.end_block_number = 4;
+        earlier.end_block_chain = first.end_block_chain;
+        for submission in [&mut earlier, &mut last] {
+            submission.commitment = proof_da_commitment(
+                proof.blob_versioned_hashes[0],
+                submission.state_root,
+                900,
+                submission.submission_id,
+            );
+        }
+        vec![earlier, last]
+    };
+    rule(&with(spanning.clone())).expect("one verified proof for two consecutive submissions");
+    // The same holds for a source block in the EARLIER of the two submissions (block 3 with
+    // that head): it is finalized by the later submission.
+    intmax3_zkp::wallet_core::verify_inter_channel_credit_source_final(
+        &a_head,
+        3,
+        6,
+        a_head.digest,
+        &with(spanning.clone()),
+    )
+    .expect("a block of the earlier submission is finalized by the later one");
+    let refusal = intmax3_zkp::wallet_core::verify_inter_channel_credit_source_final(
+        &a_head,
+        3,
+        6,
+        a_head.digest,
+        &with(vec![spanning[0].clone()]),
+    )
+    .unwrap_err()
+    .0;
+    assert!(refusal.contains("finalize up to block 2"), "{refusal}");
+    refused(
+        "a spanning proof whose earlier submission this signer cannot open",
+        &with(vec![unproved(&spanning[0]), spanning[1].clone()]),
+        "no verified validity proof for the unfinalized submission 7",
+    );
+    refused(
+        "an earlier submission that committed to other bytes",
+        &with(vec![
+            CreditSourceUnfinalizedSubmission {
+                commitment: word(0x0c),
+                ..spanning[0].clone()
+            },
+            spanning[1].clone(),
+        ]),
+        "Proof-DA commitment mismatch",
+    );
+
+    let tampered = |edit: &dyn Fn(&mut CreditSourceUnfinalizedSubmission)| {
+        let mut submission = second.clone();
+        edit(&mut submission);
+        with(vec![first.clone(), submission])
+    };
+    // Proof bytes that are not the bytes the post committed to (another blob hash; or the same
+    // bytes presented for a post with another id, L1 block or state root).
+    refused(
+        "wrong proof hash",
+        &tampered(&|s| s.proof.as_mut().unwrap().blob_versioned_hashes = vec![word(0x01)]),
+        "Proof-DA commitment mismatch",
+    );
+    refused(
+        "commitment of another post",
+        &tampered(&|s| s.submitted_at_l1_block += 1),
+        "Proof-DA commitment mismatch",
+    );
+    // A valid proof for OTHER public inputs: the verifier returned another hash.
+    refused(
+        "proof for other public inputs",
+        &tampered(&|s| s.proof.as_mut().unwrap().verifier_public_inputs[3] ^= 1),
+        "verifies for other public inputs",
+    );
+    refused(
+        "verifier returned no public inputs",
+        &tampered(&|s| s.proof.as_mut().unwrap().verifier_public_inputs.clear()),
+        "did not answer with the public inputs",
+    );
+    // Public inputs that `finalize` would reject for this submission: not starting at the
+    // previous state, or not ending at this submission's batch end / root / chain. (Each edit
+    // also re-derives the verifier answer, so only the chaining check can refuse.)
+    for (what, edit) in [
+        (
+            "starts at the finalized state, skipping the earlier submission",
+            (&|p: &mut CreditSourceValidityPublicInputs| {
+                p.initial_block_number = 2;
+                p.initial_ext_commitment = word(0xa0);
+                p.initial_block_chain = word(0xb0);
+            }) as &dyn Fn(&mut CreditSourceValidityPublicInputs),
+        ),
+        ("ends at another block", &|p| p.final_block_number = 5),
+        ("ends at another state root", &|p| {
+            p.final_ext_commitment = word(0x02)
+        }),
+        ("ends at another block hash chain", &|p| {
+            p.final_block_chain = word(0x03)
+        }),
+        ("starts at another block hash chain", &|p| {
+            p.initial_block_chain = word(0x04)
+        }),
+    ] {
+        refused(
+            what,
+            &tampered(&|s| {
+                let proof = s.proof.as_mut().unwrap();
+                edit(&mut proof.public_inputs);
+                proof.verifier_public_inputs = proof
+                    .public_inputs
+                    .hash()
+                    .chunks_exact(4)
+                    .map(|limb| u64::from(u32::from_be_bytes(limb.try_into().unwrap())))
+                    .collect();
+            }),
+            "do not lead from block 4",
+        );
+    }
+    // A verified submission at or near its finalize deadline is removable: not final.
+    refused(
+        "near the finalize deadline",
+        &CreditSourceL1Finality {
+            l1_block: 900 + 3600 - 299,
+            ..with(vec![first.clone(), second.clone()])
+        },
+        "at or near the finalize deadline",
+    );
+    rule(&CreditSourceL1Finality {
+        l1_block: 900 + 3600 - 300,
+        ..with(vec![first.clone(), second.clone()])
+    })
+    .expect("outside the margin the verified submissions are final");
+
+    // The posted rule still comes first: finality of a block that does not carry this head
+    // admits nothing.
+    let refusal = intmax3_zkp::wallet_core::verify_inter_channel_credit_source_final(
+        &a_head,
+        5,
+        6,
+        word(0x09),
+        &finalized_through(6),
+    )
+    .unwrap_err()
+    .0;
+    assert!(refusal.contains("CREDIT SOURCE NOT POSTED"), "{refusal}");
+}
+
+/// The public-input hash the rule compares with the verifier's answer is the one the validity
+/// circuit registers (`ValidityPublicInputs::hash`, mirrored by `_computeValidityPIHash`).
+#[test]
+fn credit_source_validity_public_input_hash_is_the_circuit_hash() {
+    use intmax3_zkp::circuits::validity::block_hash_chain::validity_circuit::ValidityPublicInputs;
+    let public_inputs = CreditSourceValidityPublicInputs {
+        initial_block_number: 0x0102_0304_0506,
+        initial_block_chain: word(0x21),
+        initial_ext_commitment: word(0x22),
+        final_block_number: 0x0a0b_0c0d_0e0f,
+        final_block_chain: word(0x23),
+        final_ext_commitment: word(0x24),
+        prover: [0x25; 20],
+    };
+    let circuit = ValidityPublicInputs {
+        initial_block_number: intmax3_zkp::common::u63::U63::new(
+            public_inputs.initial_block_number,
+        )
+        .unwrap(),
+        initial_block_chain: public_inputs.initial_block_chain,
+        initial_ext_commitment: public_inputs.initial_ext_commitment,
+        final_block_number: intmax3_zkp::common::u63::U63::new(public_inputs.final_block_number)
+            .unwrap(),
+        final_block_chain: public_inputs.final_block_chain,
+        final_ext_commitment: public_inputs.final_ext_commitment,
+        prover: Address::from_bytes_be(&public_inputs.prover).unwrap(),
+    };
+    assert_eq!(public_inputs.hash().to_vec(), circuit.hash().to_bytes_be());
 }
 
 fn staged_journal_anchor() -> ExitKitAnchor {
@@ -362,7 +700,7 @@ fn credit_needs_source_evidence_and_destination_keeps_its_pre_credit_exit() {
             "no head recorded",
             CreditSourcePostedRead {
                 l1_posted_head_digest: Bytes32::default(),
-                ..posted
+                ..posted.clone()
             },
             "records no signed head",
         ),
@@ -370,7 +708,7 @@ fn credit_needs_source_evidence_and_destination_keeps_its_pre_credit_exit() {
             "another head recorded",
             CreditSourcePostedRead {
                 l1_posted_head_digest: other_digest,
-                ..posted
+                ..posted.clone()
             },
             "the presented source debit head is",
         ),
@@ -378,7 +716,7 @@ fn credit_needs_source_evidence_and_destination_keeps_its_pre_credit_exit() {
             "block above the Rollup's block number",
             CreditSourcePostedRead {
                 l1_block_number: 4,
-                ..posted
+                ..posted.clone()
             },
             "has posted up to block 4",
         ),
@@ -386,9 +724,19 @@ fn credit_needs_source_evidence_and_destination_keeps_its_pre_credit_exit() {
             "no block number",
             CreditSourcePostedRead {
                 source_block_number: 0,
-                ..posted
+                ..posted.clone()
             },
             "no block number is named",
+        ),
+        (
+            // hunt-3 H2-05: the head recorded (and final) at a block that is not the block the
+            // verified kit proves the debit in.
+            "the head at another block than the kit's anchor",
+            CreditSourcePostedRead {
+                source_block_number: 4,
+                ..posted.clone()
+            },
+            "the verified source exit kit proves the debit at block 5",
         ),
     ] {
         let refusal = admit_credit_source(
@@ -798,28 +1146,28 @@ fn pending_credit_is_refused_until_the_source_block_is_posted_and_leaves_no_trac
             "postedHeadDigest(n) is zero",
             CreditSourcePostedRead {
                 l1_posted_head_digest: Bytes32::default(),
-                ..s.posted
+                ..s.posted.clone()
             },
         ),
         (
             "postedHeadDigest(n) is another head",
             CreditSourcePostedRead {
                 l1_posted_head_digest: s.b.snapshot.state.digest,
-                ..s.posted
+                ..s.posted.clone()
             },
         ),
         (
             "n is above the Rollup's block number",
             CreditSourcePostedRead {
                 l1_block_number: s.posted.source_block_number - 1,
-                ..s.posted
+                ..s.posted.clone()
             },
         ),
         (
             "no block number",
             CreditSourcePostedRead {
                 source_block_number: 0,
-                ..s.posted
+                ..s.posted.clone()
             },
         ),
     ] {
@@ -840,7 +1188,7 @@ fn pending_credit_is_refused_until_the_source_block_is_posted_and_leaves_no_trac
             .unwrap_err();
     assert!(refusal.contains("fail-closed"), "{refusal}");
     assert!(
-        inter_credit::require_source_posted(&s.a_head, Ok(s.posted)).is_ok(),
+        inter_credit::require_source_posted(&s.a_head, Ok(s.posted.clone())).is_ok(),
         "the same read, answered, passes"
     );
 
@@ -920,7 +1268,7 @@ fn destination_keeps_signing_between_the_phases_and_the_credit_applies_on_the_mo
     // Phase 1 happened; the source block is not posted yet. The import is refused ...
     let not_posted = CreditSourcePostedRead {
         l1_posted_head_digest: Bytes32::default(),
-        ..s.posted
+        ..s.posted.clone()
     };
     let refusal = refused(&mut b, &s.package, s.registered, &s.kit, &not_posted);
     assert!(refusal.contains("CREDIT SOURCE NOT POSTED"), "{refusal}");

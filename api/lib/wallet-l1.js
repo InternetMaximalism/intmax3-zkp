@@ -410,4 +410,23 @@ function publishLater(ch, why) {
 }
 function publishPending(ch) { return publishing.get(Number(ch)) || null; }
 
-module.exports = { deploymentConfig, configure, publish, publishLater, publishPending, frozenChannelsInCandidate, withheldCandidate };
+// The publication directories of this host's block producer whose validity proof a destination's
+// signer may be shown (`cosign-inter-credit --source-validity=<dir>`): `publish-wallet-validity`
+// writes `candidate.json`, `proof.bin` and `vpis.json` there BEFORE it posts. A credit is imported
+// once its source block is posted and the signer has verified, off-chain, the proof of every
+// posted-but-unfinalized candidate up to it; without the directory it waits for L1 finalization.
+// Publication is sequential (one candidate is posted and finalized before the next), so the
+// newest few directories cover every unfinalized one; the signer matches a proof to a submission
+// by its commitment and ignores the rest. Newest first, absolute paths.
+const SOURCE_VALIDITY_DIRS = Math.max(1, Number(process.env.WALLET_L1_SOURCE_VALIDITY_DIRS) || 4);
+function sourceValidityDirs() {
+  let names = [];
+  try { names = fs.readdirSync(proofDaDir()); } catch (e) { return []; }
+  return names.filter(name => /^wallet-validity-0x[0-9a-f]{64}$/i.test(name))
+    .map(name => path.join(proofDaDir(), name))
+    .filter(dir => fs.existsSync(path.join(dir, 'proof.bin')) && fs.existsSync(path.join(dir, 'vpis.json')))
+    .map(dir => ({ dir, at: fs.statSync(path.join(dir, 'proof.bin')).mtimeMs }))
+    .sort((a, b) => b.at - a.at).slice(0, SOURCE_VALIDITY_DIRS).map(entry => entry.dir);
+}
+
+module.exports = { deploymentConfig, configure, publish, publishLater, publishPending, frozenChannelsInCandidate, withheldCandidate, sourceValidityDirs };

@@ -50,7 +50,7 @@ function closeTimingRefusal(error) {
   if (!match) return null;
   let refusal;
   try { refusal = JSON.parse(match[1]); } catch (_) { return null; }
-  if (!refusal || !['CancelTooEarly', 'CloseAlreadyCancelledOnce', 'ChannelThawing'].includes(refusal.code)) return null;
+  if (!refusal || !['CancelTooEarly', 'CloseAlreadyCancelledOnce', 'CancelCloseReplay', 'ChannelThawing'].includes(refusal.code)) return null;
   const retryAt = Number.isSafeInteger(refusal.retryAt) && refusal.retryAt >= 0 ? refusal.retryAt : null;
   return { code: refusal.code, retryAt };
 }
@@ -192,7 +192,7 @@ async function attemptStaleCloseCancel(ctx, reconciled) {
     return { cancelled: true };
   } catch (error) {
     const refusal = closeTimingRefusal(error);
-    if (refusal && refusal.code === 'CloseAlreadyCancelledOnce') {
+    if (refusal && (refusal.code === 'CloseAlreadyCancelledOnce' || refusal.code === 'CancelCloseReplay')) {
       store.set(STALE_CLOSE_CANCEL_KEY, { ...base, status: 'spent', attempts: attempts + 1 });
       await alert.raise('attack', ch.id, 'STALE_CLOSE_CANCEL_SPENT',
         'the pending stale close was already cancelled once and can never be cancelled again; '

@@ -2931,6 +2931,39 @@ fn load_deployment_manifest(
     Ok((manifest, manifest_hash))
 }
 
+/// Currency of the prepared backing: its Balance proof processed every block the channel has
+/// posted (`processedSendBlockNumber >= lastPostedBlock`; the anchor is a later finalized state
+/// and says nothing about processed sends).
+///
+/// L1 requires this to FINALIZE a close (`_finalizeClose`, read as
+/// `ManagerObservation::pending_close_backing_current`) and to MATERIALIZE it (`_materialize`),
+/// not to attest the backing or to submit the intent (`requireSignedHeadBacking`). It must not
+/// gate attestation or submission here either: one post that is never finalized, made behind a
+/// stale pending close, would otherwise stop the honest newer head from being submitted while
+/// the stale close's deadline keeps running.
+fn require_backing_covers_last_post(
+    observed: &ObservedDeployment,
+    prepared: &PreparedClose,
+) -> Result<()> {
+    if observed.materializer_last_posted_block
+        > prepared
+            .backing_public_inputs
+            .processed_send_block_number
+            .as_u64()
+    {
+        return Err(PublicClosePublisherError::Conflict(format!(
+            "signed-head backing processed-send block {} (anchor {}) is older than the channel's reorg-aware last posted block {}",
+            prepared
+                .backing_public_inputs
+                .processed_send_block_number
+                .as_u64(),
+            prepared.backing_public_inputs.anchor_block_number.as_u64(),
+            observed.materializer_last_posted_block
+        )));
+    }
+    Ok(())
+}
+
 fn validate_deployment_observation(
     manifest: &DeploymentManifest,
     observed: &ObservedDeployment,
@@ -2967,25 +3000,6 @@ fn validate_deployment_observation(
             "manager/materializer/rollup/verifier linkage, channel, or materializer binding is invalid"
                 .into(),
         ));
-    }
-    // The materializer admits a close only when every own send the channel has posted is
-    // processed by the backing's Balance proof: `processedSendBlockNumber >= lastPostedBlock`.
-    // The anchor is a later finalized state and says nothing about processed sends.
-    if observed.materializer_last_posted_block
-        > prepared
-            .backing_public_inputs
-            .processed_send_block_number
-            .as_u64()
-    {
-        return Err(PublicClosePublisherError::Conflict(format!(
-            "signed-head backing processed-send block {} (anchor {}) is older than the channel's reorg-aware last posted block {}",
-            prepared
-                .backing_public_inputs
-                .processed_send_block_number
-                .as_u64(),
-            prepared.backing_public_inputs.anchor_block_number.as_u64(),
-            observed.materializer_last_posted_block
-        )));
     }
     if !observed.backing_root_finalized
         || !observed.channel_fund_root_finalized
@@ -3075,8 +3089,12 @@ fn validate_deployment_observation(
             observed.challenge_period
         )));
     }
+    // The sig-cluster is fixed at deployment: its count and commitment must be the proof's.
+    // Delegates join after deployment, so the Manager's `activeDelegateCount` is the FLOOR of
+    // the proof's delegate count (`ChannelSettlementVerifier`: `delegateCount <
+    // minDelegateCount` reverts), never an equality: a head signed after a join carries more.
     if observed.active_member_count != prepared.expected.member_count
-        || observed.active_delegate_count != prepared.expected.delegate_count
+        || observed.active_delegate_count > prepared.expected.delegate_count
         || !same_hex(
             &observed.registered_member_set_commitment,
             &prepared.expected.member_set_commitment,
@@ -3118,9 +3136,10 @@ fn backing_attestation_ready(
             observed.signed_head_backing_processed_send_plus_one, expected_processed_send_plus_one
         )));
     }
+    // Attested, not necessarily current: L1 attests and admits a backing whose processed-send
+    // block is behind the channel's last post (see `require_backing_covers_last_post`).
     Ok(observed.exact_backing_proof_attested
-        && observed.signed_head_backing_processed_send_plus_one >= expected_processed_send_plus_one
-        && observed.signed_head_backing_current)
+        && observed.signed_head_backing_processed_send_plus_one >= expected_processed_send_plus_one)
 }
 
 fn checkpoint_advances(
@@ -5322,6 +5341,7 @@ fn validate_materializer_ready(
     prepared: &PreparedClose,
     require_materialized: bool,
 ) -> Result<()> {
+    require_backing_covers_last_post(observed, prepared)?;
     if manager.status != 2
         || !manager
             .finalized
@@ -8609,6 +8629,9 @@ fn check_readiness_with_backend<B: ClosePublisherBackend>(
         &prepared,
         config.allow_unfinalized_devnet,
     )?;
+    // A NEW freeze is started only on a head whose backing is current: a close admitted on a
+    // non-current backing cannot finalize, and no pending close is running against the channel.
+    require_backing_covers_last_post(&observed, &prepared)?;
     if manager.status != 0
         || manager.pending.is_some()
         || manager.finalized.is_some()
@@ -12627,6 +12650,104 @@ mod tests {
         recorded.posted_head_finalized = true;
         validate_deployment_observation(&fixture.deployment, &recorded, &fixture.prepared)
             .expect("a finalized posted-head record admits the posted-head close");
+    }
+
+    /// L1 admits a close on an ATTESTED backing and requires a CURRENT one only to finalize and
+    /// to materialize. A stale intent is pending; behind it the channel has a post that the
+    /// honest newer head's backing did not process (it may never be finalized). The newer head
+    /// must still be submitted as the replacement, or the stale close's deadline runs unanswered.
+    #[test]
+    fn a_post_behind_a_stale_intent_does_not_stop_the_newer_head_from_being_submitted() {
+        let fixture = fixture("non-current-replacement");
+        let newer = &fixture.prepared.expected;
+        let mut older = newer.clone();
+        older.final_state_version -= 1;
+        older.close_intent_digest = repeated(0xd7);
+        older.final_channel_state_digest = repeated(0xd8);
+
+        let mut backend = FakeBackend::new(&fixture);
+        backend.managers.insert(10, pending(&older, 1_000, 1_100));
+        backend.deployment.materializer_last_posted_block = fixture
+            .prepared
+            .backing_public_inputs
+            .processed_send_block_number
+            .as_u64()
+            + 1;
+        backend.deployment.signed_head_backing_current = false;
+        assert!(backend.deployment.exact_backing_proof_attested);
+
+        // The attestation another watchtower already landed is adopted although it is not
+        // current, and the next step submits the intent.
+        let progress = advance_with_backend(&fixture.config, &mut backend)
+            .expect("an attested, non-current backing is adopted");
+        assert!(
+            matches!(progress, PublicCloseProgress::AttestAdopted { .. }),
+            "{progress:?}"
+        );
+        let progress = advance_with_backend(&fixture.config, &mut backend)
+            .expect("the attested, non-current newer head is submitted");
+        assert!(
+            matches!(progress, PublicCloseProgress::SubmitBroadcast { .. }),
+            "{progress:?}"
+        );
+        assert_eq!(backend.sign_count, 1);
+
+        // Finalization and materialization stay gated on currency, as on L1.
+        let mut own = pending(newer, 1_101, 1_100);
+        own.pending_close_backing_current = Some(false);
+        assert!(validate_manager_for_finalize(&own, newer, 1).is_err());
+        let error =
+            validate_materializer_ready(&own, &backend.deployment, &fixture.prepared, false)
+                .unwrap_err();
+        assert!(
+            matches!(&error, PublicClosePublisherError::Conflict(message)
+                if message.contains("last posted block")),
+            "{error}"
+        );
+    }
+
+    /// L1 binds the close proof's delegate count as a floor (delegates join after deployment)
+    /// and the sig-cluster exactly. The publisher refuses exactly what L1 refuses.
+    #[test]
+    fn deployment_delegate_count_is_a_floor_and_the_sig_cluster_is_exact() {
+        let fixture = fixture("delegate-floor");
+        let proved = fixture.prepared.expected.delegate_count;
+        assert!(proved >= 1);
+
+        // One delegate joined after deployment: the Manager still reports the deployment count.
+        let mut joined_later = observed_deployment(&fixture);
+        joined_later.active_delegate_count = proved - 1;
+        validate_deployment_observation(&fixture.deployment, &joined_later, &fixture.prepared)
+            .expect("a head with more delegates than the deployment floor is closable");
+
+        // A proof below the floor reverts on L1 (`CloseDelegateCountOutOfRange`).
+        let mut below_floor = observed_deployment(&fixture);
+        below_floor.active_delegate_count = proved + 1;
+        let error =
+            validate_deployment_observation(&fixture.deployment, &below_floor, &fixture.prepared)
+                .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("snapshot differs from the proof")
+        );
+
+        let mut other_cluster = observed_deployment(&fixture);
+        other_cluster.active_member_count += 1;
+        assert!(
+            validate_deployment_observation(&fixture.deployment, &other_cluster, &fixture.prepared)
+                .is_err()
+        );
+        let mut other_commitment = observed_deployment(&fixture);
+        other_commitment.registered_member_set_commitment = repeated(0xee);
+        assert!(
+            validate_deployment_observation(
+                &fixture.deployment,
+                &other_commitment,
+                &fixture.prepared
+            )
+            .is_err()
+        );
     }
 
     #[test]

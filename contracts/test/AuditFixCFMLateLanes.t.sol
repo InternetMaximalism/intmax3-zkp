@@ -550,12 +550,10 @@ contract AuditFixCFMExitJournalTest is Test {
         rollup.post(materializer, LATER_CHANNEL, 3);
         assertEq(materializer.lastPostedBlock(LATER_CHANNEL), 3, "journaled while unbound");
 
-        // Still pending: binding waits for a canonical head, as before.
+        // Still pending: a binding after the first does not wait for a canonical head (hunt-3 C6).
         ExitManagerHarness later = new ExitManagerHarness(bytes4(LATER_CHANNEL), address(rollup), address(materializer));
-        vm.expectRevert(CloseFundingMaterializer.BindWithUnfinalizedHead.selector);
         rollup.bind(materializer, address(later));
         rollup.setHead(6, 6);
-        rollup.bind(materializer, address(later));
         assertEq(materializer.lastPostedBlock(LATER_CHANNEL), 3, "binding keeps the exact last post, not the head 6");
 
         bytes32 preSend = keccak256("settled chain before the posted send");
@@ -563,9 +561,10 @@ contract AuditFixCFMExitJournalTest is Test {
         materializer.attestSignedHeadBacking(_m(later), _backing(LATER_CHANNEL, 6, 2, preSend, _tfd(9, 0), bytes32(0)));
         materializer.attestSignedHeadBacking(_m(later), _backing(LATER_CHANNEL, 6, 3, postSend, _tfd(4, 0), bytes32(0)));
         later.requestClose();
+        // Hunt-3 C1: admission needs an attested backing only; finalization asks for a current one.
         vm.prank(address(later));
-        vm.expectRevert(CloseFundingMaterializer.BackingProofNotAttested.selector);
         materializer.requireSignedHeadBacking(LATER_CHANNEL, preSend, _tfd(9, 0));
+        assertFalse(materializer.hasSignedHeadBacking(address(later), LATER_CHANNEL, preSend, _tfd(9, 0), true));
         vm.prank(address(later));
         materializer.requireSignedHeadBacking(LATER_CHANNEL, postSend, _tfd(4, 0));
     }

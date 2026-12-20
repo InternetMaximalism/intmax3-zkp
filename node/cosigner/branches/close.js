@@ -22,7 +22,9 @@ const CLOSE_TIMING_REFUSAL_RE = /close-timing-refusal: (\{[^\n]*\})/;
 // Manager admits at ANY time for a stale close (also past its challenge deadline, with a fresh
 // full challenge period). `channel_member settle` reports it as a refusal with retryAt null.
 // There is no local deadline check on a replacement in this file, and none must be added.
-const CLOSE_TIMING_CODES = new Set(['ChannelThawing', 'CancelTooEarly', 'CloseAlreadyCancelledOnce', 'CloseBackingNotCurrent']);
+// `CancelCloseReplay`: the CLI refuses, before proving, a cancel whose proof the Manager has
+// already consumed. Like `CloseAlreadyCancelledOnce` it is final for that close: replace instead.
+const CLOSE_TIMING_CODES = new Set(['ChannelThawing', 'CancelTooEarly', 'CloseAlreadyCancelledOnce', 'CancelCloseReplay', 'CloseBackingNotCurrent']);
 function closeTimingRefusal(e) {
   const text = [e && e.stderr, e && e.stdout, e && e.message].filter(Boolean).map(String).join('\n');
   const match = CLOSE_TIMING_REFUSAL_RE.exec(text);
@@ -144,7 +146,7 @@ async function drivePwFinalize(event, ctx) {
 // bounded scalar fields; the downstream CLI/circuit/on-chain verifier remain authoritative.
 //
 // This is a COOPERATIVE compatibility service. A real delegate instead uses its local
-// `wallet_withdrawal_claim` export and submits directly; its Regev secret is not present here and
+// claim-delegation export (`wallet_claim_delegation`) and submits directly; its Regev secret is not present here and
 // this route must never be treated as that delegate's censorship-resistant recovery path.
 async function proxyCloseClaim(event, ctx) {
   const { api, ch, log } = ctx;
@@ -321,7 +323,7 @@ async function respondToStaleClose(ctx, { actionId, response, pending, txHash })
       } catch (e) {
         const refusal = closeTimingRefusal(e);
         if (refusal && refusal.code === 'CancelTooEarly' && refusal.retryAt !== null) deferral = refusal;
-        else if (refusal && refusal.code === 'CloseAlreadyCancelledOnce') cancelSpent = true;
+        else if (refusal && (refusal.code === 'CloseAlreadyCancelledOnce' || refusal.code === 'CancelCloseReplay')) cancelSpent = true;
         else failures.push({ response: 'cancel', error: String(e.stderr || e.message || e) });
       }
     }

@@ -30,12 +30,23 @@ contract BondHarness is IntmaxRollup {
     }
 }
 
+/// @dev A treasury that refuses ETH and counts every call it receives.
+contract RevertingTreasury {
+    uint256 public calls;
+
+    receive() external payable {
+        calls++;
+        revert("no");
+    }
+}
+
 /// @title The posting bond: a prepaid `baseStake` plus `postStake` per unfinalized post.
 /// @notice A post is accepted only while the producer's bond covers the base and every one of its
 ///         unfinalized posts including the new one; the aggregate finalization releases all of the
 ///         submitter's posts up to the finalized one; with none unfinalized the whole bond is
 ///         withdrawable. A proven fraud forfeits the offender's base and `postStake` per truncated
-///         post (capped at the bond left); a timeout removal forfeits nothing.
+///         post (capped at the bond left); a timeout removal forfeits the base and one post stake
+///         of the removed submission's producer when it was first in line, nothing otherwise.
 contract PostingBondUnitTest is Test {
     uint256 internal constant BASE = 0.1 ether;
     uint256 internal constant PER_POST = 0.001 ether;
@@ -162,23 +173,103 @@ contract PostingBondUnitTest is Test {
         vm.stopPrank();
     }
 
-    /// A timeout removal forfeits nothing: the removed post is uncounted and, with no post left
-    /// unfinalized, the whole bond, base included, is withdrawable.
-    function test_bond_timeoutRemovalForfeitsNothing() public {
+    /// Hunt-3 C4. A timed-out submission that is first in line forfeits its producer's base and
+    /// its own post stake to the treasury, exactly once; the remover gets nothing. Before this a
+    /// timeout removal forfeited nothing and the whole bond was withdrawable again, so a post
+    /// nobody could convict halted finalization for the deadline at the price of gas.
+    function test_bond_timeoutRemoval_firstInLineForfeitsBaseAndPostStakeOnce() public {
+        _post(producer, 1 ether);
+        vm.roll(block.number + 3601);
+        IntmaxRollup.ValidityPublicInputs memory none;
+        uint256 heldBefore = address(rollup).balance;
+        vm.prank(reporter);
+        assertTrue(rollup.fraudProof(0, bytes32(0), none, ""), "timeout removal");
+        assertEq(rollup.pendingWithdrawals(reporter), 0, "no reward for the remover");
+        assertEq(rollup.pendingWithdrawals(treasury), BASE + PER_POST, "base + post stake to the treasury");
+        assertEq(address(rollup).balance, heldBefore, "pull payment: nothing leaves during the removal");
+        (uint256 balance, uint256 posted,) = _bond(producer);
+        assertEq(balance, 1 ether - BASE - PER_POST);
+        assertEq(posted, 0, "the removed post is uncounted");
+
+        // The submission is gone: a second removal does nothing and takes nothing.
+        vm.prank(reporter);
+        assertFalse(rollup.fraudProof(0, bytes32(0), none, ""));
+        assertEq(rollup.pendingWithdrawals(treasury), BASE + PER_POST, "forfeited once");
+        (balance,,) = _bond(producer);
+        assertEq(balance, 1 ether - BASE - PER_POST);
+
+        // The rest of the bond is the producer's; the forfeited part is the treasury's.
+        vm.prank(producer);
+        rollup.withdrawBond(1 ether - BASE - PER_POST);
+        vm.prank(treasury);
+        rollup.withdraw(BASE + PER_POST);
+        assertEq(treasury.balance, BASE + PER_POST);
+        assertEq(address(rollup).balance, 0);
+    }
+
+    /// The producer removing its own timed-out post loses the same amount: no self-service refund.
+    function test_bond_timeoutRemoval_selfRemovalRecoversNothing() public {
         _post(producer, BASE + PER_POST);
         vm.roll(block.number + 3601);
         IntmaxRollup.ValidityPublicInputs memory none;
-        vm.prank(reporter);
-        assertTrue(rollup.fraudProof(0, bytes32(0), none, ""), "timeout removal");
-        assertEq(rollup.pendingWithdrawals(reporter), 0, "no reward");
-        assertEq(rollup.pendingWithdrawals(treasury), 0, "no treasury share");
-        (uint256 balance, uint256 posted,) = _bond(producer);
-        assertEq(balance, BASE + PER_POST, "nothing forfeited");
-        assertEq(posted, 0, "the removed post is uncounted");
-        uint256 before = producer.balance;
         vm.prank(producer);
-        rollup.withdrawBond(BASE + PER_POST);
-        assertEq(producer.balance, before + BASE + PER_POST, "base withdrawable with nothing unfinalized");
+        assertTrue(rollup.fraudProof(0, bytes32(0), none, ""));
+        assertEq(rollup.pendingWithdrawals(producer), 0);
+        (uint256 balance,,) = _bond(producer);
+        assertEq(balance, 0);
+        // A new post needs the full bond again.
+        bytes32 pin = rollup.pendingChainsPin();
+        PostedHeads.Head memory head = PostedHeads.read(rollup);
+        IntmaxRollup.SubBlock[] memory batch = _batch();
+        bytes32[] memory heads = PostedHeads.mock(batch);
+        vm.prank(producer);
+        vm.expectRevert(IntmaxRollup.InsufficientBond.selector);
+        rollup.postBlockAndSubmitWithHeads{value: BASE}(batch, heads, bytes32(0), 0, bytes32(0), pin, head.number, head.chain);
+    }
+
+    /// Only the first-in-line target pays. A timed-out submission behind another one may only
+    /// have waited for it, and a post truncated together with the target forfeits nothing.
+    function test_bond_timeoutRemoval_onlyTheFirstInLineTargetForfeits() public {
+        _post(producer, BASE + PER_POST); // id 0, first in line, never finalized
+        _post(other, BASE + 2 * PER_POST); // id 1, built on it
+        _post(other, 0); // id 2
+        vm.roll(block.number + 3601);
+        IntmaxRollup.ValidityPublicInputs memory none;
+
+        // Removing the last one first: it is timed out but not first in line.
+        assertTrue(rollup.fraudProof(2, bytes32(0), none, ""));
+        assertEq(rollup.pendingWithdrawals(treasury), 0, "a waiting post forfeits nothing");
+        (uint256 balance, uint256 posted,) = _bond(other);
+        assertEq(balance, BASE + 2 * PER_POST);
+        assertEq(posted, 1);
+
+        // Removing the first in line truncates id 1 with it: only id 0's producer pays.
+        assertTrue(rollup.fraudProof(0, bytes32(0), none, ""));
+        assertEq(rollup.pendingWithdrawals(treasury), BASE + PER_POST);
+        (balance, posted,) = _bond(producer);
+        assertEq(balance, 0);
+        (balance, posted,) = _bond(other);
+        assertEq(balance, BASE + 2 * PER_POST, "the truncated follower keeps its whole bond");
+        assertEq(posted, 0);
+        vm.prank(other);
+        rollup.withdrawBond(BASE + 2 * PER_POST);
+    }
+
+    /// The forfeiture is a ledger credit, never a transfer: a treasury that cannot receive ETH
+    /// (or would re-enter) cannot block or disturb the removal.
+    function test_bond_timeoutRemoval_treasuryIsNeverCalled() public {
+        RevertingTreasury badTreasury = new RevertingTreasury();
+        BondHarness r = new BondHarness(address(badTreasury), BASE, PER_POST);
+        r.setKzgVerifier(BlobKZGVerifierExt(address(new TestProofDaVerifier())));
+        r.setBlockProducer(producer, true);
+        rollup = r;
+        _post(producer, BASE + PER_POST);
+        vm.roll(block.number + 3601);
+        IntmaxRollup.ValidityPublicInputs memory none;
+        assertTrue(r.fraudProof(0, bytes32(0), none, ""));
+        assertEq(r.pendingWithdrawals(address(badTreasury)), BASE + PER_POST);
+        assertEq(badTreasury.calls(), 0);
+        assertEq(address(r).balance, BASE + PER_POST);
     }
 
     /// Before its deadline an unproven claim removes nothing.

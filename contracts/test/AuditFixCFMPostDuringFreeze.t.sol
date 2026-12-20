@@ -130,11 +130,12 @@ contract AuditFixCFMPostDuringFreezeTest is AuditFixCSMCancelRefreezePoCTest {
         _submit(bob, _h7());
         assertEq(bMgr.getPendingClose().challengeDeadline, vm.getBlockTimestamp() + CHALLENGE_PERIOD);
 
-        // Alice cannot go back to H_5: it is not newer, and its backing is not current.
+        // Alice cannot go back to H_5: it is not newer (and its backing is not current, which
+        // only finalization checks since hunt-3 C1).
         ChannelSettlementManager.CloseIntent memory h5 = _h5();
         bytes memory h5Proof = _closeProof(h5);
         vm.prank(alice);
-        vm.expectRevert(CloseFundingMaterializer.BackingProofNotAttested.selector);
+        vm.expectRevert(ChannelSettlementManager.CloseNotNewer.selector);
         bMgr.submitCloseIntent(h5, h5Proof);
 
         _finaliseOnH7(2);

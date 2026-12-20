@@ -1254,6 +1254,12 @@ contract IntmaxRollupTest is Test {
         assertEq(pinned.deploymentChainId(), publicChain, "deployment chain pin");
 
         vm.deal(address(this), 2 ether);
+        // Off the local devnet nothing is escrowed before the exit satellite is installed
+        // (hunt-3 C2); the slot is written directly here, this test is about the chain pin.
+        vm.expectRevert(IntmaxRollup.DepositsNotOpen.selector);
+        pinned.deposit{value: 1}(bytes32(uint256(1)), 0, 1, bytes32(0));
+        vm.store(address(pinned), bytes32(uint256(2)), bytes32(uint256(uint160(address(0xE417)))));
+        assertEq(pinned.channelExitMaterializer(), address(0xE417));
         pinned.deposit{value: 1}(bytes32(uint256(1)), 0, 1, bytes32(0));
         assertEq(pinned.totalEscrowed(), 1, "deposit accepted on the deployment chain");
 

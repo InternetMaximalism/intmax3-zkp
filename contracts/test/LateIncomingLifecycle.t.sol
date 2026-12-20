@@ -84,12 +84,12 @@ contract LateIncomingLifecycleTest is CloseSettlementBase {
     function _proof(bytes32 previous, bytes32 next, bytes32 nf, address recipient, uint32 asset, uint64 amount)
         internal view returns (bytes memory)
     {
-        uint256[] memory pi = new uint256[](59);
+        uint256[] memory pi = new uint256[](75);
         pi[0] = uint32(CHANNEL_ID); _word(pi, 1, manager.finalizedCloseIntentDigest());
         _word(pi, 9, manager.finalizedBalanceStateH1()); _word(pi, 17, previous);
         _word(pi, 25, next); _word(pi, 33, EXT); pi[41] = 10; _word(pi, 42, nf);
         for (uint256 i; i < 5; ++i) pi[50+i] = uint32(uint160(recipient) >> (128-32*i));
-        pi[55] = asset; pi[56] = amount >> 32; pi[57] = uint32(amount); pi[58] = 1;
+        pi[55] = asset; pi[56] = amount >> 32; pi[57] = uint32(amount); pi[66] = 3;
         return abi.encode(pi);
     }
     function _key(bytes32 nf) internal view returns (bytes32) {
@@ -235,5 +235,20 @@ contract LateIncomingLifecycleTest is CloseSettlementBase {
         assertEq(alice.balance, a); assertEq(carol.balance, c); assertEq(token.balanceOf(bob), b);
         assertEq(manager.receivedChannelFunds(0) - manager.totalCreditedOut(0), 75);
         assertEq(manager.receivedChannelFunds(TOKEN) - manager.totalCreditedOut(TOKEN), 40);
+    }
+
+    /// A3-C4: the 59-limb version-1 statement has no circuit any more and is refused even when
+    /// every field of it is otherwise valid; the same claim in the 75-limb form is paid.
+    function test_version1StatementIsRefused() external {
+        bytes32 nf = keccak256("v1 statement");
+        uint256[] memory v3 = abi.decode(_proof(INITIAL, keccak256("next"), nf, carol, 0, 17), (uint256[]));
+        uint256[] memory v1 = new uint256[](59);
+        for (uint256 i; i < 58; ++i) v1[i] = v3[i];
+        v1[58] = 1;
+        vm.expectRevert(CloseFundingMaterializer.InvalidLateIncoming.selector);
+        materializer.claimLateIncoming(manager, abi.encode(v1));
+        _assertNoLateCredit(nf);
+        materializer.claimLateIncoming(manager, abi.encode(v3));
+        assertTrue(materializer.lateReceiveNullifierUsed(uint32(CHANNEL_ID), nf));
     }
 }

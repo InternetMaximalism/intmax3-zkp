@@ -243,3 +243,31 @@ test('a proposal the local gate refuses is dropped at once: error to the caller,
   const s = await f.clusters[1].cosign(7, payload('0xgood'));
   assert.deepStrictEqual(s.signed, [0, 1, 2]);
 });
+
+// ── hunt-3 J1-03 / H5-11 ───────────────────────────────────────────────────────────────────────
+test('J1-03: a halt announced by a peer starts on the local clock, whatever `since` it carries', async () => {
+  const clock = makeClock();
+  const f = makeFabric({ hosts: hostsN(2), memberCount: 2, clock });
+  await f.clusters[1].onHalt({ channel: 7, nextDigest: '0xdead', since: 1, missing: [0] });
+  assert.strictEqual(f.clusters[1].halted(7).since, clock.now());
+  // `since: 1` used to make the channel "halted for 24 h" at once: the next watchdog tick closed it.
+  await f.clusters[1].tick();
+  assert.deepStrictEqual(f.closes, []);
+});
+
+test('H5-11: a CLOSE WARNING is answered with held signatures only at a configured peer URL', async () => {
+  const clock = makeClock();
+  const sent = [];
+  const h1 = createCluster({
+    self: { url: 'http://h1', slots: [1] }, peers: [{ url: 'http://h0/', slots: [0] }, { url: 'http://h2', slots: [2] }], memberCount: () => 3,
+    signPartial: async () => ({ prevDigest: '0xprev', nextDigest: '0xd9', signatures: [{ memberSlot: 1, signature: 's1' }] }),
+    merge: async () => ({ complete: false, missing: [2] }), post: async (url, path, body) => { sent.push({ url, path, slots: body.signatures.map((s) => s.memberSlot) }); },
+    clock, log: { info() {}, warn() {}, error() {} },
+  });
+  await h1.onSignature({ channel: 7, nextDigest: '0xd9', prevDigest: '0xprev', signatures: [{ memberSlot: 1, signature: 's1' }] });
+  const stranger = await h1.onMissing({ channel: 7, nextDigest: '0xd9', missing: [1], from: 'http://attacker.example' });
+  assert.deepStrictEqual(sent, [], 'nothing is posted to a URL that is not a configured peer');
+  assert.deepStrictEqual(stranger.supplied, [1]);
+  await h1.onMissing({ channel: 7, nextDigest: '0xd9', missing: [1], from: 'http://h0' });
+  assert.deepStrictEqual(sent, [{ url: 'http://h0', path: '/api/cluster/signature', slots: [1] }]);
+});

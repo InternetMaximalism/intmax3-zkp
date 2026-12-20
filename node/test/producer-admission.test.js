@@ -22,6 +22,9 @@ const word = value => BigInt(value).toString(16).padStart(64, '0');
 // closeFreezeNonce, challengeDeadline, and the rest of the struct.
 const pendingCloseData = (active, deadline) => '0x' + [32, active ? 1 : 0, 3, 4, 5, 6, deadline, 0xabc, 0xdef].map(word).join('');
 
+// The tests of the hunt-2 rules run as the local devnet, where the queue rule (H4-06) is off.
+let chain = 31337;
+cli.chainId = () => chain;
 let l1, reads;
 function reset(channels) {
   l1 = channels; reads = [];
@@ -128,4 +131,109 @@ test('postInterChannel gate: a NEW block of an exited channel is refused; a repl
   // A frozen channel's new block is admitted, and so is a channel with no settlement stack.
   await producer.refuseBlockOfExitedChannel({ channelId: 9, digest: '0x' + '55'.repeat(32), balanceState: { stateVersion: 3 } }, { producerStatus });
   await producer.refuseBlockOfExitedChannel({ channelId: 8, digest: '0x' + '66'.repeat(32), balanceState: { stateVersion: 1 } }, { producerStatus });
+});
+
+// ── hunt-3 H4-06: a block is journaled only behind a queue that drains inside the post window ──
+function queueL1({ frozen = 0, finalized = 100, challengePeriod = 86400, deadline = 0, down = false }) {
+  const calls = [];
+  const original = cli.sh;
+  cli.sh = (bin, args) => {
+    const [address, sig, ...rest] = args.slice(1);
+    calls.push([sig.split('(')[0], ...rest.filter(a => !String(a).startsWith('--') && !/^http/.test(a))]);
+    if (down) throw Object.assign(new Error('cast call failed'), { stderr: 'connection refused' });
+    if (sig.startsWith('managerOfChannel')) return MANAGER + '\n';
+    if (sig.startsWith('frozenGeneration')) return frozen + '\n';
+    if (sig.startsWith('materializedChannelExit')) return ZERO_WORD + '\n';
+    if (sig.startsWith('latestFinalizedBlockNumber')) { assert.equal(address, ROLLUP); return finalized + '\n'; }
+    if (sig.startsWith('GRACE_BEFORE_PROCESS_SECS')) { assert.equal(address, MANAGER); return '600\n'; }
+    if (sig.startsWith('challengePeriod')) return challengePeriod + '\n';
+    if (sig.startsWith('postAdmissibleAt')) { assert.equal(address, MATERIALIZER); return (frozen === 0 || Number(rest[1]) <= deadline) + '\n'; }
+    throw new Error('unexpected view ' + sig);
+  };
+  return { calls, restore: () => { cli.sh = original; } };
+}
+function publicChannel() {
+  reset({});
+  chain = 11155111;
+  fs.writeFileSync(cli.wc(7, 'channel_backing.json'), JSON.stringify({ rollup: ROLLUP }));
+}
+const headAt = (blockNumber) => async () => ({ blockNumber });
+
+test('H4-06 stage: refused while the queue in front of the new block would not drain inside grace + challenge period', async (t) => {
+  publicChannel(); t.after(() => { chain = 31337; });
+  // window = 600 + 86400 = 87000 s; W = (backlog + 1) * 1200 + 600.
+  let l;
+  l = queueL1({ finalized: 100 });
+  assert.deepEqual(await admission.assertQueueDrains(7, 'stage', headAt(170)), { backlog: 71, drainSecs: 85800 });
+  await assert.rejects(admission.assertQueueDrains(7, 'stage', headAt(171)), (error) => {
+    assert.deepEqual([error.code, error.status, error.backlog, error.drainSecs, error.window], ['PRODUCER_ADMISSION_BACKLOG', 409, 72, 87000, 87000]);
+    assert.match(error.message, /Nothing was signed/);
+    return true;
+  });
+  l.restore();
+  // A short challenge period shortens the window.
+  l = queueL1({ finalized: 100, challengePeriod: 3600 });
+  await assert.rejects(admission.assertQueueDrains(7, 'stage', headAt(103)), { code: 'PRODUCER_ADMISSION_BACKLOG' });
+  assert.ok(await admission.assertQueueDrains(7, 'stage', headAt(101)));
+  l.restore();
+  // Unreadable: nothing is staged.
+  l = queueL1({ down: true });
+  await assert.rejects(admission.assertQueueDrains(7, 'stage', headAt(100)), { code: 'PRODUCER_ADMISSION_L1_UNREADABLE' });
+  l.restore();
+});
+
+test('H4-06 post: a signed block of a frozen channel is not journaled when L1 says the window ends first', async (t) => {
+  publicChannel(); t.after(() => { chain = 31337; });
+  const now = () => 1_000_000;
+  // Not frozen: L1 answers true for every time.
+  let l = queueL1({ frozen: 0, finalized: 100 });
+  assert.ok(await admission.assertQueueDrains(7, 'post', headAt(160), now));
+  l.restore();
+  // Frozen, deadline after now + W (W = 3 * 1200 + 600 = 4200): journaled.
+  l = queueL1({ frozen: 2, finalized: 100, deadline: 1_004_200 });
+  assert.deepEqual(await admission.assertQueueDrains(7, 'post', headAt(102), now), { backlog: 3, drainSecs: 4200 });
+  assert.deepEqual(l.calls.find(c => c[0] === 'postAdmissibleAt'), ['postAdmissibleAt', '7', '1004200']);
+  l.restore();
+  // One more block in front: the deadline is missed.
+  l = queueL1({ frozen: 2, finalized: 100, deadline: 1_004_200 });
+  await assert.rejects(admission.assertQueueDrains(7, 'post', headAt(103), now), (error) => {
+    assert.deepEqual([error.code, error.status], ['PRODUCER_ADMISSION_POST_WINDOW', 409]);
+    assert.match(error.message, /The signed head is kept; retry/);
+    return true;
+  });
+  l.restore();
+  // L1 unreadable right after the channel was seen frozen: a retry, not a journal write.
+  l = queueL1({ down: true });
+  await assert.rejects(admission.assertQueueDrains(7, 'post', headAt(103), now), { code: 'PRODUCER_ADMISSION_L1_UNREADABLE' });
+  l.restore();
+  // ...but for a channel last seen NOT frozen the signed block is journaled (fund safety).
+  l = queueL1({ frozen: 0, finalized: 100 });
+  await admission.assertQueueDrains(7, 'post', headAt(101), now);
+  l.restore();
+  l = queueL1({ down: true });
+  const quiet = console.error; console.error = () => {};
+  try { assert.equal(await admission.assertQueueDrains(7, 'post', headAt(101), now), null); } finally { console.error = quiet; }
+  l.restore();
+});
+
+test('H4-06: the producer client asks before journaling, and still answers a replay of a block it holds', async (t) => {
+  publicChannel(); t.after(() => { chain = 31337; });
+  const head = { channelId: 7, stateDigest: '0x' + '11'.repeat(32), stateVersion: 5 };
+  const producerStatus = async () => ({ blockNumber: 400, channelHeads: [head] });
+  const l = queueL1({ frozen: 2, finalized: 100, deadline: 5 });
+  t.after(l.restore);
+  // closeState (hunt-2 rule) uses the same views.
+  await assert.rejects(producer.refuseBlockOfExitedChannel({ channelId: 7, digest: '0x' + '33'.repeat(32), balanceState: { stateVersion: 6 } }, { producerStatus }),
+    { code: 'PRODUCER_ADMISSION_POST_WINDOW' });
+  await producer.refuseBlockOfExitedChannel({ channelId: 7, digest: head.stateDigest, balanceState: { stateVersion: 5 } }, { producerStatus });
+});
+
+test('H4-06: the devnet and a channel without a settlement stack are not gated', async () => {
+  reset({});
+  const l = queueL1({ down: true });
+  try {
+    assert.equal(await admission.assertQueueDrains(7, 'stage', headAt(9999)), null, 'devnet');
+    chain = 11155111;
+    assert.equal(await admission.assertQueueDrains(8, 'stage', headAt(9999)), null, 'no settlement.json');
+  } finally { chain = 31337; l.restore(); }
 });

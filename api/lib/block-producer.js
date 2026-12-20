@@ -43,6 +43,32 @@ function configureLocalValidity(config) {
   localValidity = config;
 }
 
+// H1-C1: the daemon checks every channel head against ONE deployment digest only when it is
+// started with --l1-chain-id and --l1-rollup; unpinned it admits any nonzero word, and one head of
+// another deployment then makes the journal unstartable for good. So the launcher ALWAYS names the
+// deployment: from the validity configuration, the L1_* environment, or this host's own chain id
+// and channel backing. Without one the daemon is not started at all.
+// DEPENDENCY: the daemon must accept the two flags without --validity-snapshot (the Rust-side
+// change that removes `requires = "validity_snapshot"` from them); an older binary exits at
+// argument parsing.
+function deploymentArgs() {
+  let chainId = localValidity ? String(localValidity.chainId || 31337) : L1_CHAIN_ID;
+  let rollup = localValidity ? localValidity.rollup : L1_ROLLUP;
+  if (!chainId || !rollup) {
+    const cli = require('./cli');
+    if (!chainId) chainId = String(cli.chainId());
+    for (const ch of cli.CHANNELS) {
+      if (rollup) break;
+      try { rollup = cli.rollupOf(ch); } catch (e) { /* this channel has no backing yet */ }
+    }
+  }
+  if (!/^[1-9][0-9]*$/.test(String(chainId)) || !/^0x[0-9a-fA-F]{40}$/.test(String(rollup))) {
+    throw new Error('the block producer is not started without its deployment (L1 chain id and IntmaxRollup address): '
+      + 'configure validity publication, set L1_CHAIN_ID and L1_ROLLUP, or provision a channel backing first');
+  }
+  return ['--l1-chain-id', String(chainId), '--l1-rollup', String(rollup)];
+}
+
 function daemonArgs() {
   if (localValidity && localValidityActive) {
     // Off the devnet the daemon reads L1 only at the RPC's finalized head; the confirmation depth
@@ -73,6 +99,8 @@ function daemonArgs() {
       '--l1-rollup-runtime-code-hash', L1_ROLLUP_RUNTIME_CODE_HASH,
     );
     if (L1_CONFIRMATIONS) args.push('--l1-confirmations', L1_CONFIRMATIONS);
+  } else {
+    args.push(...deploymentArgs());
   }
   return args;
 }
@@ -245,6 +273,12 @@ async function refuseBlockOfExitedChannel(signedState, { producerStatus = status
   catch (error) {
     if (!error || error.code !== 'PRODUCER_ADMISSION_CHANNEL_EXITED') throw error;
     refusal = error;
+  }
+  // H4-06: nor a block of a frozen channel that cannot reach L1 inside its post window. A block
+  // the producer already holds (a replay) is answered as before.
+  if (!refusal && typeof admission.assertQueueDrains === 'function') {
+    try { await admission.assertQueueDrains(channelId, 'post', producerStatus); }
+    catch (error) { refusal = error; }
   }
   if (!refusal) return;
   const head = ((await producerStatus()).channelHeads || []).find(h => Number(h.channelId) === channelId);

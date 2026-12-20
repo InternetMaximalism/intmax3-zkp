@@ -739,9 +739,29 @@ the destination, at any later time) reads that file as untrusted input, reads th
 anchors A's debit kit under B's own context (`verified_source_debit_kit_receipt`), rebuilds the
 credit on B's current head and signs `InterChannelFundImport` + `InterChannelBundleApply` only
 through `admit_credit_source` → `wallet_core::verify_inter_channel_credit_source_evidence` +
-`verify_inter_channel_credit_source_posted`; it commits B through its own single-leg journal
+`verify_inter_channel_credit_source_final`; it commits B through its own single-leg journal
 (`<tx>.credit.json`) and is a no-op when B's replay ledger already holds the transfer. It exits
-with status 3, having written nothing, while the block is not posted or the rollup cannot be read.
+with status 3, having written nothing, while the import condition below does not hold or the
+rollup cannot be read (the JSON line names the cause: `source_not_posted`, `source_not_final`,
+`l1_unreadable`).
+
+**Import condition: subjective finality.** The destination's sig-cluster imports a credit when
+the source block is final for its own signer: (1) the block is posted on L1 and the rollup records
+the source debit head for it (`postedHeadDigest`), and (2) the signer has verified off-chain the
+posted validity proof of the submission that contains the block and of every earlier submission
+that is not finalized yet; a block the rollup has already finalized needs no proof. The destination
+does not wait for the on-chain execution of `finalize`. "Verified" is what `finalize` will check,
+replayed in posting order from the finalized state: the proof bytes are the ones the post committed
+to (the Proof-DA commitment recomputed from their blob hashes), the rollup's pinned validity
+verifier accepts them (run as a read-only call, no transaction) and returns the hash of public
+inputs that chain from the previous state to the submission's recorded state root, batch end and
+block hash chain. Posted alone is not enough: a posted batch that is never finalized is removed at
+the finalize deadline together with every batch after it, at no cost to the block producer, so an
+earlier unfinalized submission without a verified proof also refuses the import. What a verified
+proof leaves open is liveness only: anyone holding the bytes can attest and finalize, and a
+submission within 300 L1 blocks of its deadline is treated as not final
+(`wallet_core::verify_inter_channel_credit_source_final`,
+`inter_credit::read_credit_source_finality`).
 A two-channel journal written by a build before 2026-12-18 is still rolled forward
 (`roll_forward_inter_transfer_commit`) → C18, C19. The sequence in `api/lib/inter-channel-send.js`
 is: A's journal commit → `producer.postInterChannel` → live settle A → `installHeadExitKit(A)` →
@@ -961,6 +981,13 @@ nullifier (`:1652-1660`) → G13, G14. `pullChannelTokenFunds(token)`: Closed an
 exactly `cap − received`, reverts on any balance-delta mismatch, token 0 native (`:1689-1727`) → G15.
 `claimWithdrawalCredit(bytes32)` pays one record to `msg.sender == payout.recipient`, capped by
 `receivedChannelFunds`, deleting the record before the transfer (`:1733-1771`) → G13.
+**Who builds the claim proof.** The claim circuit is a recursive circuit and is proved natively
+(peak above 30 GB); a participant whose keys live in a browser or WASM wallet hands the proof to
+any prover it chooses (`claim_delegation`). It gives the prover its slot's row and Merkle path in
+the closed state and the slot's lattice key pair; the prover returns the public proof and the
+participant checks it against the finalized close and submits it. The prover learns that slot's
+amounts wherever that lattice key is used. It cannot redirect the payout: the proof opens the
+signed leaf and pays its exit address (G13), and the signing key is not shared.
 `submitPostCloseClaim` (58 limbs, version 2): IMCK nullifier from (closeId, incomingTx, receiverPkG),
 proof against H1 and the accumulator root, same cap (`:503, 1618-1641`) → G14.
 `claimLateIncoming(manager, proof)` on the materializer (75 limbs, statement version 3 at limb 66;

@@ -414,8 +414,9 @@ pub const MAX_CANDIDATE_BLOCKS: u64 = 16;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CandidateSpanPolicy {
     /// End at the first block after the finalized cursor that applied a channel's N-of-N
-    /// signature, or at the journal head when no such block is pending, and in either case no
-    /// later than [`MAX_CANDIDATE_BLOCKS`] blocks after the cursor. Default.
+    /// signature or that a live channel's exit kit is anchored at, or at the journal head when
+    /// no such block is pending, and in either case no later than [`MAX_CANDIDATE_BLOCKS`]
+    /// blocks after the cursor. Default.
     ///
     /// SECURITY (hunt-2 T1-6, S2 section X): L1 attests a signed-head backing only against a
     /// root that ends a finalized batch (`isFinalizedStateRoot`), and a debit head's pre-sign
@@ -432,9 +433,44 @@ pub enum CandidateSpanPolicy {
     JournalHead,
 }
 
+/// The committed block a new candidate ends at under [`CandidateSpanPolicy::EndAtSignedBlock`]:
+/// the nearest of the first signed block, the first block an exit kit is anchored at
+/// (`exit_kit_anchors`, extended-state commitments) and the length cap; `None` when the journal
+/// head is nearer than all three.
+///
+/// SECURITY: L1 attests a signed-head backing only against a root that ENDS a finalized batch.
+/// A debit head's kit is anchored after its own signed block, but the kit of a head that only
+/// received (an L1 deposit import, an inter-channel credit) is anchored at the keyless or foreign
+/// block that was the producer head when the receive was proved. A candidate that runs past that
+/// block leaves the head, and every in-channel head that reuses its kit, with no closable
+/// backing, so an older head's close would win. Any depositor can create such a head, hence the
+/// cut is taken at every anchor the co-resident live balances report.
+pub fn candidate_span_end(
+    producer: &BlockProducerService,
+    finalized: &BlockProducerAnchor,
+    exit_kit_anchors: &[Bytes32],
+) -> Result<Option<BlockProducerAnchor>, ValidityProverServiceError> {
+    let signed = producer.first_signed_block_anchor_after(finalized.generation)?;
+    let anchored =
+        producer.first_anchor_with_extended_state_after(finalized.generation, exit_kit_anchors)?;
+    // The length cap (hunt-2 E6-2): the first generation that reaches the last admissible
+    // block. `None` when the journal head is nearer than the cap.
+    let capped = match finalized.block_number.checked_add(MAX_CANDIDATE_BLOCKS) {
+        Some(block) => producer.first_anchor_at_block_after(finalized.generation, block)?,
+        None => None,
+    };
+    Ok([signed, anchored, capped]
+        .into_iter()
+        .flatten()
+        .min_by_key(|anchor| anchor.generation))
+}
+
 /// One process owns one snapshot lock and one resident circuit set.
 pub struct ValidityProverService {
     span_policy: CandidateSpanPolicy,
+    /// Extended-state commitments the live channels' exit kits are anchored at
+    /// ([`candidate_span_end`]). Process-local, refreshed by the daemon before it proves.
+    exit_kit_anchors: Vec<Bytes32>,
     snapshot_path: PathBuf,
     _snapshot_lock: SnapshotLock,
     disk: ValidityProverSnapshot,
@@ -508,6 +544,7 @@ impl ValidityProverService {
             circuit_build_peak_rss_bytes,
             poisoned: false,
             span_policy: CandidateSpanPolicy::default(),
+            exit_kit_anchors: Vec::new(),
         })
     }
 
@@ -553,6 +590,7 @@ impl ValidityProverService {
             circuit_build_peak_rss_bytes,
             poisoned: false,
             span_policy: CandidateSpanPolicy::default(),
+            exit_kit_anchors: Vec::new(),
         })
     }
 
@@ -563,6 +601,13 @@ impl ValidityProverService {
 
     pub fn candidate_span_policy(&self) -> CandidateSpanPolicy {
         self.span_policy
+    }
+
+    /// Name the producer states the live channels' exit kits are anchored at; the next new
+    /// candidate ends at the first of them (see [`candidate_span_end`]). A pending candidate is
+    /// never re-cut.
+    pub fn set_exit_kit_anchors(&mut self, anchors: Vec<Bytes32>) {
+        self.exit_kit_anchors = anchors;
     }
 
     pub fn status(&self) -> Result<ValidityProverStatus, ValidityProverServiceError> {
@@ -602,6 +647,28 @@ impl ValidityProverService {
     /// old local snapshot must not become the fund-state authority when L1 finalized a different
     /// state, and a stored receipt must not survive an RPC-side canonical replacement.
     pub fn bind_or_revalidate_l1_authority(
+        &mut self,
+        l1: &L1FinalizationRpcConfig,
+    ) -> Result<(), ValidityProverServiceError> {
+        // The binding reads several values at one finalized L1 block and is refused as transient
+        // when that block advances between the first and the last read. Nothing is persisted
+        // before the reads agree, so a clean re-read is the whole retry.
+        const STABLE_HEAD_ATTEMPTS: usize = 5;
+        let mut attempt = 1;
+        loop {
+            match self.bind_or_revalidate_l1_authority_once(l1) {
+                Err(error)
+                    if attempt < STABLE_HEAD_ATTEMPTS
+                        && error.to_string().contains(STABLE_HEAD_RETRY) =>
+                {
+                    attempt += 1;
+                }
+                result => return result,
+            }
+        }
+    }
+
+    fn bind_or_revalidate_l1_authority_once(
         &mut self,
         l1: &L1FinalizationRpcConfig,
     ) -> Result<(), ValidityProverServiceError> {
@@ -952,9 +1019,9 @@ impl ValidityProverService {
         Ok(candidate.receipt)
     }
 
-    /// The committed block a new candidate must end at (the first signed block, or the length
-    /// cap), with the extended state the journal recorded there; `None` when the policy names
-    /// none or the journal head is nearer than both.
+    /// The committed block a new candidate must end at ([`candidate_span_end`]), with the
+    /// extended state the journal recorded there; `None` when the policy names none or the
+    /// journal head is nearer.
     fn signed_span_end(
         &self,
         producer: &BlockProducerService,
@@ -963,24 +1030,13 @@ impl ValidityProverService {
         if self.span_policy != CandidateSpanPolicy::EndAtSignedBlock {
             return Ok(None);
         }
-        let finalized = &self.disk.finalized.anchor;
-        let signed = producer.first_signed_block_anchor_after(finalized.generation)?;
-        // The length cap (hunt-2 E6-2): the first generation that reaches the last admissible
-        // block. `None` when the journal head is nearer than the cap.
-        let capped = match finalized.block_number.checked_add(MAX_CANDIDATE_BLOCKS) {
-            Some(block) => producer.first_anchor_at_block_after(finalized.generation, block)?,
-            None => None,
-        };
-        let anchor = match (signed, capped) {
-            (Some(signed), Some(capped)) => {
-                if signed.generation <= capped.generation {
-                    signed
-                } else {
-                    capped
-                }
-            }
-            (Some(anchor), None) | (None, Some(anchor)) => anchor,
-            (None, None) => return Ok(None),
+        let Some(anchor) = candidate_span_end(
+            producer,
+            &self.disk.finalized.anchor,
+            &self.exit_kit_anchors,
+        )?
+        else {
+            return Ok(None);
         };
         let state = producer
             .extended_public_state_at_generation(anchor.generation)?

@@ -674,6 +674,48 @@ async function readDepositFee(provider, rollup) {
   } catch (_) { return 0n; }
 }
 
+/**
+ * hunt-3 H5-09: the most this page pays as a deposit fee without a new page release (0.01 ETH).
+ * The fee is set by the rollup's deployer key, takes effect at once and may be up to 1 ETH; a
+ * correct read of a high fee used to be paid without a bound. Above the bound the deposit is
+ * refused, with the fee shown, before anything (an approve included) is sent.
+ */
+const MAX_ACCEPTED_DEPOSIT_FEE_WEI = 10n ** 16n;
+function assertAcceptedDepositFee(feeWei) {
+  if (typeof feeWei !== 'bigint' || feeWei < 0n) throw new Error('deposit fee was not read as an amount');
+  if (feeWei > MAX_ACCEPTED_DEPOSIT_FEE_WEI) {
+    throw new Error('the rollup now charges a non-refundable deposit fee of ' + fmtUnits(feeWei.toString(), 18)
+      + ' ETH, above the ' + fmtUnits(MAX_ACCEPTED_DEPOSIT_FEE_WEI.toString(), 18)
+      + ' ETH this wallet accepts. Nothing was sent.');
+  }
+  return feeWei;
+}
+
+/**
+ * J1-05: the text the connected account signs (personal_sign) to prove it controls the L1 exit
+ * address a join names. Byte-identical to `joinProofMessage` in node/common/wallet-join-identity.js,
+ * which the relay verifies against; it names the deployment, the channel and this wallet's channel
+ * key, so the signature is good for this one join only.
+ */
+function joinProofMessage({ chainId, rollup, channel, pkG }) {
+  if (!Number.isSafeInteger(chainId) || chainId <= 0) throw new Error('join proof: chain id');
+  if (!HEX20_RE.test(String(rollup))) throw new Error('join proof: rollup address');
+  if (!Number.isSafeInteger(channel) || channel <= 0) throw new Error('join proof: channel');
+  if (!HEX32_RE.test(String(pkG))) throw new Error('join proof: channel key');
+  return [
+    'INTMAX3 channel join',
+    'I control this address and join the channel below with it as my exit address.',
+    'chain id: ' + chainId,
+    'rollup: ' + String(rollup).toLowerCase(),
+    'channel: ' + channel,
+    'channel key: ' + String(pkG).toLowerCase(),
+  ].join('\n');
+}
+/** The UTF-8 bytes of `text` as 0x-hex: the form `personal_sign` takes. */
+function utf8Hex(text) {
+  return '0x' + Array.from(new TextEncoder().encode(text), (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
 /** ERC-20 `approve(spender, amount)`. `spender` is ALWAYS the rollup — never a token-list value. */
 function encodeApproveCall(spender, amount) {
   if (!HEX20_RE.test(String(spender))) throw new Error('approve spender is not a 20-byte address');
@@ -1757,6 +1799,8 @@ async function ensureChain(info) {
     await walletProvider.request({ method: 'wallet_switchEthereumChain', params: [{ chainId: targetChainId }] });
   } catch (switchErr) {
     if (switchErr.code === 4902) {
+      // A public-chain relay may name no RPC (it never publishes its own).
+      if (!info.rpc) throw new Error('Your wallet does not know chain ' + info.chainId + '. Add that network in the wallet, then retry.');
       await walletProvider.request({
         method: 'wallet_addEthereumChain',
         params: [{ chainId: targetChainId, chainName: 'Anvil Local', rpcUrls: [info.rpc], nativeCurrency: { name: 'ETH', symbol: 'ETH', decimals: 18 } }],
@@ -1821,6 +1865,8 @@ async function sendDepositViaWallet(amountBase, token, infoPromise = fetchDeposi
   }
 
   const shown = fmtUnits(amountBase, token.decimals) + ' ' + token.label;
+  // H5-09: refuse an over-bound fee before an approve is spent on a deposit that will not be sent.
+  assertAcceptedDepositFee(await readDepositFee(walletProvider, info.rollup));
 
   if (token.tokenIndex !== NATIVE_TOKEN_INDEX) {
     // SECURITY: refuse anything that did not come through the verified-token gate. `address` is
@@ -1870,7 +1916,7 @@ async function sendDepositViaWallet(amountBase, token, infoPromise = fetchDeposi
   // msg.value is EXACTLY the rollup's non-refundable deposit fee, plus the amount on the native
   // lane only. NON-NATIVE ⇒ nothing but the fee; the contract's `NonEthDepositMustNotCarryEth` /
   // `EthDepositValueMismatch` are the second line of defence, not the first.
-  const depositFee = await readDepositFee(walletProvider, info.rollup);
+  const depositFee = assertAcceptedDepositFee(await readDepositFee(walletProvider, info.rollup));
   _depositFee = depositFee;
   const value = '0x' + (depositFee
     + (token.tokenIndex === NATIVE_TOKEN_INDEX ? BigInt(amountBase) : 0n)).toString(16);
@@ -1959,7 +2005,7 @@ let _lastReport = null; // last BalanceReport rendered, so late-arriving token m
 
 // Every snapshot stored here has first passed wallet_import_channel's signature/root validation.
 // IndexedDB is only an availability cache (never an authority): loading one hands it back to WASM,
-// and wallet_withdrawal_claim additionally requires the exact Manager-finalized digest and H1.
+// and wallet_claim_delegation additionally requires the exact Manager-finalized digest and H1.
 // `add`, not `put`, means a later relay response can never overwrite an older value under the same
 // digest. This is what keeps a stale-but-valid finalized close claimable after a browser restart.
 const CLAIM_SNAPSHOT_DB = 'intmax3-claim-snapshots-v1';
@@ -2084,7 +2130,20 @@ async function noteVerifiedHead(action, payload, ok, result) {
   try { myViewDigest = String(JSON.parse(payload.viewJson).state.digest).toLowerCase(); } catch (_) { myViewDigest = null; }
 }
 
+// hunt-3 H1-C3: the wasm session pins the deployment of the FIRST head it is shown unless it was
+// told its deployment before. Every import of a view therefore first binds the session to the
+// deployment this relay reports for the channel (`/api/deployment`: chain id + rollup); the wasm
+// then refuses a view of any other deployment instead of adopting it. A new key (keygenSeeded)
+// starts a new session, so this runs before every import, and is a no-op for the same deployment.
+async function bindSessionDeployment() {
+  const info = await fetchDeploymentInfo();
+  await call('setDeployment', { chainId: info.chainId, rollup: info.rollup });
+}
 function call(action, payload={}) {
+  if (action === 'importView') return bindSessionDeployment().then(() => callWorker(action, payload));
+  return callWorker(action, payload);
+}
+function callWorker(action, payload={}) {
   const id = ++_callId;
   return new Promise((resolve, reject) => { handlers[id] = { resolve, reject }; worker.postMessage({ action, _callId: id, ...payload }); })
     .then(async (result) => { await noteVerifiedHead(action, payload, true, result); return result; },
@@ -2351,6 +2410,15 @@ function showJoined() {
   }
   fillRecipientFields();
   startBalancePolling(); // auto-refresh balance while the channel is open
+  showClaimIfClosed();
+}
+
+// A channel closed on L1, by anyone and through any tool, is claimable by every balance holder:
+// offer the claim whenever the manager is Closed, whoever is allowed to close from this page.
+async function showClaimIfClosed() {
+  try { await api('/api/browser-claim/context', null, 'GET'); } catch (_) { return; }
+  $('panelFullWithdraw').classList.remove('hidden');
+  $('btnFwClaim').disabled = false;
 }
 
 $('myAddress').onclick = async () => {
@@ -2502,7 +2570,15 @@ function isTerminalTicket(ticket) {
   return (({partial_withdrawal:['settle_done','abandoned'],deposit:['import_done'],full_withdrawal:['claim_done']})[ticket.type] || []).includes(ticket.status);
 }
 function ticketOfType(type) {
-  return activeTickets.find(t => t.type === type && !isTerminalTicket(t));
+  const open = activeTickets.filter(t => t.type === type && !isTerminalTicket(t));
+  const account = typeof walletAccount === 'string' ? walletAccount.toLowerCase() : '';
+  const names = (t, field) => !!account && String((t.params && t.params[field]) || '').toLowerCase() === account;
+  // H5-04: a deposit ticket is the recovery note of ITS depositor; never resume a stranger's.
+  if (type === 'deposit') return open.find(t => names(t, 'depositor'));
+  // H5-03: several payouts may await their recipients. Show the connected account's; a payout
+  // that only awaits someone else's pull does not hold this user's withdrawal.
+  if (type === 'partial_withdrawal') return open.find(t => names(t, 'recipient')) || open.find(t => t.status !== 'claim_pending');
+  return open[0];
 }
 
 function guard(key, fn) {
@@ -2803,7 +2879,16 @@ $('btnOpen').onclick = guard('account', async () => {
     await ensureWallet();
     myPkG = JSON.parse(await step('generate keys', () => call('keygenSeeded', { seed: channelSeed() }))).pkG;
     const contribution = await step('genesis contribution (balance 0)', () => call('genesisContribution', { balance: toBase('0'), recipient: walletAccount }));
-    const snapshot = await step('CLI co-signs genesis', () => api('/api/init', contribution));
+    // J1-05: off the devnet the relay admits a join only with the exit address's own signature.
+    const deployment = await fetchDeploymentInfo();
+    let joinBody = contribution;
+    if (deployment.chainId !== 31337) {
+      log('Confirm in your wallet that this address joins channel ' + activeCh + ' (a signature, not a transaction).');
+      const joinProof = await step('prove control of the exit address', () => walletProvider.request({ method: 'personal_sign',
+        params: [utf8Hex(joinProofMessage({ chainId: deployment.chainId, rollup: deployment.rollup, channel: activeCh, pkG: myPkG })), walletAccount] }));
+      joinBody = JSON.stringify({ ...JSON.parse(contribution), joinProof });
+    }
+    const snapshot = await step('CLI co-signs genesis', () => api('/api/init', joinBody));
     setChannelFrom(snapshot);
     const r = JSON.parse(await step('import own slot view', () => call('importView', { viewJson: snapshot })));
     await loadTokenMeta(true); // per-channel token map for the per-token balance rows
@@ -3191,6 +3276,7 @@ $('btnDeposit').onclick = guard('deposit', async () => {
     await fetchTickets();
     if (ticketLoadFailed) throw new Error('Cannot verify pending deposits. Retry Deposit when the relay is available; no new funds were sent.');
     const localDeposit = walletTransactions.read((await depositJournalKey()));
+    await ensureWallet(); // H5-04: only the connected depositor's own pending ticket is resumed
     const pendingDeposit = ticketOfType('deposit');
     if (pendingDeposit && (pendingDeposit.status !== 'l1_done' || !HEX32_RE.test(String(pendingDeposit.params.txHash)))) {
       throw new Error('The pending deposit cannot yet be resumed. Its record was kept; no new funds were sent.');
@@ -3377,7 +3463,11 @@ $('btnPwSettle').onclick = guard('settle', async () => {
       else { log('enter a valid L1 recipient address', 'err'); throw new Error('invalid recipient'); }
     }
     log('settling partial withdrawal on L1...');
-    const fin = JSON.parse(await api('/api/pw-finalize', '{}'));
+    // H5-03: this account's settled payout is received from its own ticket; the relay's answer
+    // describes the channel's withdrawal in progress, which may be someone else's.
+    const mine = ticketOfType('partial_withdrawal');
+    const fin = mine && mine.status === 'claim_pending' && mine.params && mine.params.claim
+      ? { claim: mine.params.claim } : JSON.parse(await api('/api/pw-finalize', '{}'));
     if (fin.settling) {
       // Public chain: the relay is settling it on L1; this button is for receiving the payout.
       log(settlementProgress(fin.ticket));
@@ -3627,6 +3717,34 @@ async function reconcileBrowserClaim(pathname, body, doneStatuses, label, valida
   throw new Error(label + ' is still not finalized; the durable operation can be resumed safely');
 }
 
+// The claim circuit does not fit browser WASM: the wallet exports a claim delegation and the
+// prover returns the public artifact, which `validateBrowserClaimPrepared` then checks against
+// this wallet's own statement. The delegation carries this slot's Regev secret key, so the
+// prover can read this slot's amounts; the payout stays bound to the signed exit address.
+async function proveDelegatedClaim(finalizedContext, tokenSlot) {
+  const delegation = JSON.parse(await call('claimDelegation', {
+    finalizedContextJson: JSON.stringify(finalizedContext),
+    tokenSlot,
+  }));
+  log('  token slot ' + tokenSlot + ': sending this slot\'s decryption key to the claim prover (it can read this slot\'s amounts, not move funds)...', 'zk');
+  let job = await claimApi('/api/browser-claim/delegate-proof', { delegation });
+  for (let i = 0; job.status === 'proving'; i++) {
+    if (i >= 720) throw new Error('claim proof is still running; retry the claim to resume');
+    if (i % 12 === 0) log('  claim proof is running on the prover...');
+    await new Promise((resolve) => setTimeout(resolve, 5000));
+    try {
+      job = await claimApi('/api/browser-claim/delegate-proof-status', { jobId: job.jobId });
+    } catch (error) {
+      if (error.status !== 404) throw error;
+      job = await claimApi('/api/browser-claim/delegate-proof', { delegation });
+    }
+  }
+  if (job.status !== 'done' || !isPlainObject(job.artifact)) {
+    throw new Error('claim prover failed: ' + (job.error || 'no artifact'));
+  }
+  return job.artifact;
+}
+
 async function claimOneBrowserBalance(context, network, balance) {
   const closeDigest = context.finalized.closeIntentDigest;
   let local = readLocalClaim(closeDigest, balance.tokenSlot);
@@ -3665,11 +3783,7 @@ async function claimOneBrowserBalance(context, network, balance) {
       finalChannelStateDigest: context.finalized.finalChannelStateDigest,
       finalBalanceStateH1: context.finalized.finalBalanceStateH1,
     };
-    log('  proving token slot ' + balance.tokenSlot + ' inside browser WASM...', 'zk');
-    const artifact = JSON.parse(await call('withdrawalClaim', {
-      finalizedContextJson: JSON.stringify(finalizedContext),
-      tokenSlot: balance.tokenSlot,
-    }));
+    const artifact = await proveDelegatedClaim(finalizedContext, balance.tokenSlot);
     state = await claimApi('/api/browser-claim/prepare', { artifact, tokenSlot: balance.tokenSlot });
     validateBrowserClaimPrepared(state, context, artifact, balance.tokenSlot, walletAccount);
     local = {

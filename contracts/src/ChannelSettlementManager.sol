@@ -962,6 +962,9 @@ contract ChannelSettlementManager {
         // SECURITY: a zero challenge period would let any pending close finalize in the same
         // block, voiding the whole challenge game.
         if (challengePeriod_ == 0) revert InvalidChallengePeriod();
+        // An unbounded period overflows the uint64 post deadline the exit satellite computes at
+        // every freeze, so `requestClose` would revert for good and the channel could never close.
+        if (challengePeriod_ > 365 days) revert InvalidChallengePeriod();
         // SECURITY (fund mis-allocation, not liveness): a nonzero-but-tiny window voids the
         // challenge game just as completely as zero does — see CHALLENGE_PERIOD_SECS. Every deploy
         // script in this repo used to hardcode 1 second because the anvil E2Es cannot wait a day;
@@ -1222,8 +1225,9 @@ contract ChannelSettlementManager {
             // SECURITY (hunt-2 T1-1): a pending close whose backing is no longer current can never
             // finalize (`_finalizeClose`), so its deadline must not close the replacement lane:
             // the channel would stay frozen with a close that can be neither finalized nor
-            // replaced. Such a close stays replaceable by a strictly newer, currently backed head
-            // at any time. A close that is current keeps the deadline as its only admission bound.
+            // replaced. Such a close stays replaceable by a strictly newer backed head at any
+            // time (the replacement's backing must be attested; it must be current only to
+            // finalize). A close that is current keeps the deadline as its only admission bound.
             (, bool pendingBackingCurrent) = _pendingCloseBacking();
             if (pendingBackingCurrent && block.timestamp > pendingClose.challengeDeadline) {
                 revert ChallengeWindowClosed();
@@ -1347,12 +1351,13 @@ contract ChannelSettlementManager {
     /// rung then gets a full `challengePeriod`, not the horizon clamp: the head of the newly
     /// posted block became backable only when that block finalized, so whoever replaces first
     /// must not be able to leave the holders of a newer head on that block only the tail of an
-    /// era that started before the block existed on L1. This does not reopen the H-3 ladder. A
-    /// replacement is admitted only with a backing that is current, so the replaced close can
-    /// be stale only through a post made after it was admitted, and such a post (a) is N-of-N
-    /// signed and finalized, or no current backing above it exists, and (b) landed inside the
-    /// freeze window. One full window per own block the sig-cluster signed and the block
-    /// producer posted inside one freeze window; the horizon itself is not moved.
+    /// era that started before the block existed on L1. Admission does not require a current
+    /// backing (a pending post that is never finalized must not shut this lane), so a stale
+    /// rung may replace a stale rung, each with a full window. That is not the H-3 ladder: a
+    /// stale close cannot finalize, so such rungs delay nothing that could settle, each must be
+    /// a strictly newer N-of-N signed head with an attested backing, and one current close on
+    /// the newest head ends them (only a strictly newer head inside its deadline replaces it).
+    /// The horizon itself is not moved.
     function _storePendingClose(CloseIntent calldata intent, bytes32 closeIntentDigest, bool freshWindow) internal {
         uint256 naturalDeadline = block.timestamp + challengePeriod;
         uint256 horizon = closeChallengeHorizon;
@@ -1709,10 +1714,10 @@ contract ChannelSettlementManager {
         if (block.timestamp <= pendingClose.challengeDeadline) {
             revert ChallengeWindowOpen();
         }
-        // SECURITY (hunt-2 T1-1, close-vs-burn ordering): the backing was current when this close
-        // was admitted, but a block the sig-cluster signed before the freeze may have been posted
-        // since (`CloseFundingMaterializer.recordPost` journals posts for a frozen channel until
-        // `frozenPostDeadline`). Finalizing on a backing that has not processed that block would
+        // SECURITY (hunt-2 T1-1, close-vs-burn ordering): admission only requires an attested
+        // backing, and a block the sig-cluster signed before the freeze may have been posted
+        // before or after it (`CloseFundingMaterializer.recordPost` journals posts for a frozen
+        // channel until `frozenPostDeadline`). Finalizing on a backing that has not processed that block would
         // settle a head older than a posted own send: a burn in the block would be paid by the
         // Rollup and returned by this close, and every payment signed on top of the block would
         // roll back. So the close must be current NOW. No post can follow this check: it runs
@@ -2060,20 +2065,21 @@ contract ChannelSettlementManager {
         // deployment digest, limbs 103..111, which `_runCloseVerify` injects from this Manager's
         // immutable so a head signed for another deployment cannot close this channel).
         //
-        // The member/delegate boundary is frozen at settlement activation and checked exactly:
+        // The member side is frozen at settlement activation; the delegate side only grows:
         //   * MEMBER side (limb 93 + memberSetCommitment limbs 85..92): L1-rooted. The commitment
         //     hashes `activeMemberCount` and is cross-checked against the rollup registry in the
         //     constructor (Finding E), so raising/lowering `member_count` cannot shrink the signer
         //     set. STRICT equality, unchanged.
-        //   * DELEGATE side (limb 94): the constructor records the authenticated live-snapshot
-        //     count after joins are frozen. The verifier requires strict equality with that
-        //     immutable count and separately mirrors the in-circuit
-        //     `member_count + delegate_count <= 1024` capacity bound. `delegate_count` never
+        //   * DELEGATE side (limb 94): the constructor records the delegate count at settlement
+        //     activation as a FLOOR (`minDelegateCount`). Delegates join after deployment and are
+        //     never removed, so the verifier requires `limb94 >= floor`, NOT equality
+        //     (`ChannelSettlementVerifier.bindCloseIntentPublicInputs`); requiring equality would
+        //     make every channel that gained a delegate unclosable. `delegate_count` never
         //     reaches a payout, a slot owner or a recipient — those are per-slot authenticated by
         //     the leaf-bound recipient / pk_digest / amount bindings in the claim circuits — and
         //     payouts stay hard-capped by `finalizedChannelFundAmount` / `receivedChannelFunds`.
-        // A later join/membership change must therefore create a new explicitly activated
-        // settlement snapshot; it cannot ride this manager's verifier binding.
+        // A change of the MEMBER set must create a new explicitly activated settlement snapshot;
+        // it cannot ride this manager's verifier binding.
         (bool verified, uint256[] memory publicInputs) = _runCloseVerify(intent, compactProof);
         if (!verified) revert InvalidCloseProof();
         // `bindCloseIntentPublicInputs` has just strict-bound PI limbs 95..102 to the verifier's
@@ -2150,8 +2156,8 @@ contract ChannelSettlementManager {
             finalSettledTxAccumulatorRoot: intent.finalSettledTxAccumulatorRoot,
             memberSetCommitment: registeredMemberSetCommitment(),
             memberCount: activeMemberCount,
-            // Legacy field name, exact semantics: settlement activation froze this count and the
-            // verifier requires PI limb 94 to equal it (not merely to meet a floor).
+            // The delegate count at settlement activation, a FLOOR: the verifier requires PI limb
+            // 94 to be at least this value (delegates join later and are never removed).
             minDelegateCount: uint32(activeDelegateCount),
             // SECURITY (hunt-2 T1-7): Manager-injected like `memberSetCommitment` above, never an
             // intent field. Strict-bound to PI limbs 103..111 (the deployment words of the closing

@@ -41,8 +41,12 @@ async function importPendingInterCredits({ ch, cli, log, now = Date.now }) {
     } catch (e) {
       const error = String((e && (e.stderr || e.message)) || e).slice(-600);
       if (e && e.code === CREDIT_NOT_POSTED_EXIT) {
-        log.info({ event: 'INTER_CREDIT_AWAITING_POST', channel: ch.id, txHash, error });
-        out.push({ txHash, status: 'awaiting_post' });
+        // The CLI names why it waits (stdout JSON `cause`): source_not_posted / source_not_final
+        // are retried; l1_unreadable (RPC down, wrong chain id, cast missing) needs an operator.
+        const cause = (/"cause"\s*:\s*"([a-z0-9_]+)"/.exec(String((e && e.stdout) || '')) || [])[1] || null;
+        if (cause === 'l1_unreadable') log.error({ event: 'INTER_CREDIT_L1_UNREADABLE', channel: ch.id, txHash, error });
+        else log.info({ event: 'INTER_CREDIT_AWAITING_POST', channel: ch.id, txHash, cause, error });
+        out.push({ txHash, status: 'awaiting_post', ...(cause ? { cause } : {}) });
       } else {
         log.error({ event: 'INTER_CREDIT_REFUSED', channel: ch.id, txHash, error });
         out.push({ txHash, status: 'refused' });

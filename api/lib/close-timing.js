@@ -11,7 +11,7 @@
 // generic failure. A cancel that stopped at `CancelTooEarly` has already saved its proof; the
 // retry submits it without proving again. No dependency: the wallet relay loads it too.
 const CLOSE_TIMING_REFUSAL_RE = /close-timing-refusal: (\{[^\n]*\})/;
-const CLOSE_TIMING_CODES = new Set(['ChannelThawing', 'CancelTooEarly', 'CloseAlreadyCancelledOnce']);
+const CLOSE_TIMING_CODES = new Set(['ChannelThawing', 'CancelTooEarly', 'CloseAlreadyCancelledOnce', 'CancelCloseReplay']);
 
 // `{ code, retryAt, observedAt, waitSecs, error }`, or null when `e` is not a timing refusal.
 function closeTimingRefusal(e) {

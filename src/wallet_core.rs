@@ -915,12 +915,13 @@ pub fn verify_inter_channel_credit_source_evidence(
 /// holds the source's N-of-N signed debit meanwhile; if the destination closes before importing,
 /// the late-incoming lane pays it.
 ///
-/// SECURITY (what remains): "posted" is not "finalized". A posted block whose batch is never
-/// finalized is removed at the finalize deadline together with its `postedHeadDigest`; a credit
-/// imported in that window is then unbacked. Posting a block that cannot be finalized is a block
-/// producer fault (it forfeits the posting bond), not something a source sig-cluster can cause
-/// alone. `postedHeadDigest` is unauthenticated calldata until finalization, which is why this
-/// check is additional to, never instead of, the N-of-N verification of `a_signed_state`.
+/// SECURITY (what this does NOT show): "posted" is not "final". `postedHeadDigest` is block
+/// producer calldata until a validity proof covers its block, and a posted batch that is not
+/// finalized before the Rollup's finalize deadline is removed together with its digest (and with
+/// every batch posted after it). This check does not rely on any cost to the block producer for
+/// such a post: the timeout removal takes nothing from the posting bond. Posted alone therefore
+/// never admits a credit; [`verify_inter_channel_credit_source_final`] is the import rule and
+/// calls this function as its first step.
 pub fn verify_inter_channel_credit_source_posted(
     a_signed_state: &ChannelState,
     source_block_number: u64,
@@ -968,6 +969,295 @@ pub fn verify_inter_channel_credit_source_posted(
         ));
     }
     Ok(())
+}
+
+/// `IntmaxRollup.FINALIZE_DEADLINE_BLOCKS`: a submission that is not finalized this many L1 blocks
+/// after its post can be removed by anyone, valid proof or not.
+pub const ROLLUP_FINALIZE_DEADLINE_L1_BLOCKS: u64 = 3600;
+
+/// L1 blocks that must remain before a submission's finalize deadline for a destination to rely
+/// on "anyone can still finalize it" (about one hour). SECURITY: a verified proof says the
+/// submission CAN be finalized, not that somebody does it in time; a submission at or near its
+/// deadline is removable, so it is treated as not final.
+pub const CREDIT_SOURCE_FINALIZE_MARGIN_L1_BLOCKS: u64 = 300;
+
+/// `keccak256("INTMAX3_PROOF_DA_V3")`, `BlobKZGVerifierExt.PROOF_DA_DOMAIN`.
+const PROOF_DA_DOMAIN: [u8; 32] = [
+    0x44, 0x5c, 0x75, 0xe5, 0xfd, 0x2d, 0x41, 0x9a, 0x52, 0xdb, 0x91, 0x3a, 0xd0, 0x9b, 0xd1, 0x0c,
+    0xef, 0x1c, 0x82, 0x26, 0x4a, 0x6c, 0x47, 0x0b, 0x09, 0x2f, 0xe5, 0x07, 0x86, 0xc3, 0xfd, 0x76,
+];
+
+/// The public inputs of a validity proof, as `IntmaxRollup.finalize` receives them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CreditSourceValidityPublicInputs {
+    pub initial_block_number: u64,
+    pub initial_block_chain: Bytes32,
+    pub initial_ext_commitment: Bytes32,
+    pub final_block_number: u64,
+    pub final_block_chain: Bytes32,
+    pub final_ext_commitment: Bytes32,
+    pub prover: [u8; 20],
+}
+
+impl CreditSourceValidityPublicInputs {
+    /// `IntmaxRollup._computeValidityPIHash`: keccak256 of the packed 164-byte image.
+    pub fn hash(&self) -> [u8; 32] {
+        let mut image = Vec::with_capacity(164);
+        image.extend_from_slice(&self.initial_block_number.to_be_bytes());
+        image.extend_from_slice(&self.initial_block_chain.to_bytes_be());
+        image.extend_from_slice(&self.initial_ext_commitment.to_bytes_be());
+        image.extend_from_slice(&self.final_block_number.to_be_bytes());
+        image.extend_from_slice(&self.final_block_chain.to_bytes_be());
+        image.extend_from_slice(&self.final_ext_commitment.to_bytes_be());
+        image.extend_from_slice(&self.prover);
+        keccak_hash::keccak(image).0
+    }
+}
+
+/// What a destination's signer holds about the validity proof of one posted submission. The proof
+/// bytes and the public inputs are presented by anyone and are not believed; the other two
+/// fields are what THIS signer derived from those exact bytes.
+#[derive(Clone, Debug)]
+pub struct CreditSourceValidityProof {
+    /// The presented `ValidityPublicInputs` preimage.
+    pub public_inputs: CreditSourceValidityPublicInputs,
+    /// EIP-4844 versioned hashes of the blobs that carry the presented proof bytes (the exact
+    /// `SimpleCoder` encoding the Rollup's blob verifier reconstructs), computed by this signer.
+    pub blob_versioned_hashes: Vec<Bytes32>,
+    /// The public inputs the Rollup's pinned validity verifier returned for the presented proof
+    /// bytes when this signer evaluated it off-chain (a read-only call of
+    /// `validityMleVerifier.verifyCompactPublicInputs`, which reverts for a proof it rejects).
+    pub verifier_public_inputs: Vec<u64>,
+}
+
+/// One posted, not yet finalized submission of the Rollup, as the destination's signer read it.
+#[derive(Clone, Debug)]
+pub struct CreditSourceUnfinalizedSubmission {
+    pub submission_id: u64,
+    /// `getSubmission(id)`: the Proof-DA commitment, the L1 block of the post, the state root.
+    pub commitment: Bytes32,
+    pub submitted_at_l1_block: u64,
+    pub state_root: Bytes32,
+    /// The last block of the submission's batch and `blockHashChainAt` of that block.
+    pub end_block_number: u64,
+    pub end_block_chain: Bytes32,
+    /// `None`: this signer holds no proof for the submission.
+    pub proof: Option<CreditSourceValidityProof>,
+}
+
+/// The destination signer's own L1 read, at ONE L1 block, of what stands between the Rollup's
+/// finalized state and the source block of an inter-channel credit.
+#[derive(Clone, Debug)]
+pub struct CreditSourceL1Finality {
+    /// The L1 block every answer was read at.
+    pub l1_block: u64,
+    /// `latestFinalizedBlockNumber()`, `latestFinalizedStateRoot()` and `blockHashChainAt` of
+    /// that block number.
+    pub latest_finalized_block_number: u64,
+    pub latest_finalized_state_root: Bytes32,
+    pub latest_finalized_block_chain: Bytes32,
+    /// EVERY posted submission whose batch lies above the finalized height, in posting order,
+    /// from the first one up to (at least) the one that contains the source block. Empty when
+    /// the source block is finalized.
+    pub unfinalized: Vec<CreditSourceUnfinalizedSubmission>,
+}
+
+/// `BlobKZGVerifierExt._commitment`: the Proof-DA commitment a post of `submission_id` at L1 block
+/// `submitted_at_l1_block` with state root `state_root` records for a proof carried in blobs
+/// with these versioned hashes. `None` unless there are one or two nonzero hashes.
+pub fn proof_da_commitment(
+    blob_versioned_hashes: &[Bytes32],
+    state_root: Bytes32,
+    submitted_at_l1_block: u64,
+    submission_id: u64,
+) -> Option<Bytes32> {
+    let hashes = blob_versioned_hashes;
+    if hashes.is_empty() || hashes.len() > 2 || hashes.contains(&Bytes32::default()) {
+        return None;
+    }
+    let word = |value: u64| {
+        let mut word = [0u8; 32];
+        word[24..].copy_from_slice(&value.to_be_bytes());
+        word.to_vec()
+    };
+    let image = [
+        PROOF_DA_DOMAIN.to_vec(),
+        hashes[0].to_bytes_be(),
+        hashes.get(1).copied().unwrap_or_default().to_bytes_be(),
+        word(hashes.len() as u64),
+        state_root.to_bytes_be(),
+        word(submitted_at_l1_block),
+        word(submission_id),
+    ]
+    .concat();
+    Bytes32::from_bytes_be(&keccak_hash::keccak(image).0).ok()
+}
+
+/// The import rule of an inter-channel credit (owner decision 2026-12-19): SUBJECTIVE FINALITY of
+/// the source block. A destination sig-cluster releases its import signatures
+/// (`InterChannelFundImport`, `InterChannelBundleApply`) for the source debit head
+/// `a_signed_state` only when its own signer established that
+///
+/// 1. the source block is posted with that head ([`verify_inter_channel_credit_source_posted`]),
+///    and
+/// 2. the block is final for this signer: either the Rollup already finalized it
+///    (`source_block_number <= latestFinalizedBlockNumber`, the statement of
+///    `isFinalizedPostedHead`), or this signer verified OFF-CHAIN the posted validity proofs that
+///    stand between the finalized state and the block. The destination does not wait for the
+///    on-chain execution of `finalize`.
+///
+/// "Verified" is a replay, in posting order from the finalized state, of what the Rollup will do
+/// with EVERY unfinalized submission up to the one that finalizes the source block:
+///
+/// * (cannot be removed) the proof bytes this signer holds for the submission are the bytes its
+///   post committed to (the Proof-DA commitment recomputed from their blob hashes equals the
+///   recorded one) and the Rollup's pinned validity verifier accepts them. The only bytes that open
+///   the commitment therefore verify, so no fraud proof can remove the submission;
+/// * (will finalize) for a submission whose proof's public inputs lead from the state reached so
+///   far (the finalized state, or the previous submission that finalizes) to this submission's own
+///   batch end, state root and block hash chain, and whose verifier answer is the hash of exactly
+///   those public inputs, `IntmaxRollup.finalize` accepts the same arguments; anyone who holds the
+///   bytes can attest and finalize it. The state reached advances to its batch end.
+///
+/// The source block is final for this signer when the state reached covers it. A block producer
+/// may post one proof for several consecutive submissions (one post per sub-block, all carrying
+/// the proof of the whole range); the earlier ones are then not finalized themselves but are
+/// covered when the last one is, and here they only have to be irremovable.
+///
+/// SECURITY:
+/// * Every earlier unfinalized submission needs a verified proof: submissions are removed from the
+///   first removable one upwards, so one submission below the source block whose proof this signer
+///   does not hold, or whose proof does not verify, takes the source block with it.
+/// * Nothing in `finality` is believed except what the field documentation says this signer read or
+///   computed itself. The caller refuses on any failed read; this function never sees "unknown".
+/// * What remains is liveness, not validity: a verified submission is still removed if NOBODY
+///   finalizes it before its deadline. Submissions close to the deadline are refused here
+///   ([`CREDIT_SOURCE_FINALIZE_MARGIN_L1_BLOCKS`]); within the margin any party, the destination's
+///   members included, can finalize with the proof bytes they verified.
+/// * A refusal leaves no trace (no signature, no ledger entry); the same credit is presented again
+///   later, at the latest when the block is finalized on L1.
+pub fn verify_inter_channel_credit_source_final(
+    a_signed_state: &ChannelState,
+    source_block_number: u64,
+    l1_block_number: u64,
+    l1_posted_head_digest: Bytes32,
+    finality: &CreditSourceL1Finality,
+) -> WResult<()> {
+    verify_inter_channel_credit_source_posted(
+        a_signed_state,
+        source_block_number,
+        l1_block_number,
+        l1_posted_head_digest,
+    )?;
+    if source_block_number <= finality.latest_finalized_block_number {
+        return Ok(());
+    }
+    let mut height = finality.latest_finalized_block_number;
+    let mut root = finality.latest_finalized_state_root;
+    let mut chain = finality.latest_finalized_block_chain;
+    let mut previous_end = height;
+    let mut not_finalizable = String::new();
+    for submission in &finality.unfinalized {
+        let id = submission.submission_id;
+        let end = submission.end_block_number;
+        if end <= previous_end
+            || submission.commitment == Bytes32::default()
+            || submission.end_block_chain == Bytes32::default()
+        {
+            return bail(format!(
+                "CREDIT SOURCE NOT FINAL: the Rollup read of submission {id} (batch end {end}, \
+                 after block {previous_end}) is not a posted batch in posting order"
+            ));
+        }
+        if finality
+            .l1_block
+            .saturating_add(CREDIT_SOURCE_FINALIZE_MARGIN_L1_BLOCKS)
+            > submission
+                .submitted_at_l1_block
+                .saturating_add(ROLLUP_FINALIZE_DEADLINE_L1_BLOCKS)
+        {
+            return bail(format!(
+                "CREDIT SOURCE NOT FINAL: submission {id} was posted at L1 block {} and is not \
+                 finalized at L1 block {}; it is at or near the finalize deadline and can be \
+                 removed",
+                submission.submitted_at_l1_block, finality.l1_block
+            ));
+        }
+        let Some(proof) = submission.proof.as_ref() else {
+            return bail(format!(
+                "CREDIT SOURCE NOT FINAL: source block {source_block_number} is above the \
+                 finalized block {} and this signer holds no verified validity proof for the \
+                 unfinalized submission {id} (blocks {}..={end})",
+                finality.latest_finalized_block_number,
+                previous_end + 1
+            ));
+        };
+        // Cannot be removed: the presented bytes are the bytes the post committed to, and the
+        // pinned verifier accepted them (it answers with exactly eight public-input limbs).
+        if proof_da_commitment(
+            &proof.blob_versioned_hashes,
+            submission.state_root,
+            submission.submitted_at_l1_block,
+            id,
+        ) != Some(submission.commitment)
+        {
+            return bail(format!(
+                "CREDIT SOURCE NOT FINAL: the proof presented for submission {id} is not the proof \
+                 its post committed to (Proof-DA commitment mismatch)"
+            ));
+        }
+        if proof.verifier_public_inputs.len() != 8 {
+            return bail(format!(
+                "CREDIT SOURCE NOT FINAL: the Rollup's validity verifier did not answer with the \
+                 public inputs of the proof presented for submission {id}"
+            ));
+        }
+        previous_end = end;
+        // Will finalize: the public inputs `finalize` accepts for this submission from the state
+        // reached so far, and the verifier's answer is their hash as eight big-endian u32 limbs
+        // (`IntmaxRollup._mlePublicInputsMatch`).
+        let pis = &proof.public_inputs;
+        if pis.initial_block_number != height
+            || pis.initial_ext_commitment != root
+            || pis.initial_block_chain != chain
+            || pis.final_block_number != end
+            || pis.final_block_chain != submission.end_block_chain
+            || pis.final_ext_commitment != submission.state_root
+        {
+            not_finalizable = format!(
+                "the validity public inputs presented for submission {id} do not lead from block \
+                 {height} (the finalized state, or the previous submission that finalizes) to \
+                 this submission's batch end {end}, state root and block hash chain"
+            );
+            continue;
+        }
+        let hash = pis.hash();
+        let limbs_match = proof
+            .verifier_public_inputs
+            .iter()
+            .zip(hash.chunks_exact(4))
+            .all(|(limb, bytes)| {
+                *limb == u64::from(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+            });
+        if !limbs_match {
+            not_finalizable = format!(
+                "the proof presented for submission {id} verifies for other public inputs than \
+                 the presented ones"
+            );
+            continue;
+        }
+        height = end;
+        root = submission.state_root;
+        chain = submission.end_block_chain;
+        if source_block_number <= height {
+            return Ok(());
+        }
+    }
+    bail(format!(
+        "CREDIT SOURCE NOT FINAL: the unfinalized submissions this signer read and verified \
+         finalize up to block {height}, below source block {source_block_number}{}{not_finalizable}",
+        if not_finalizable.is_empty() { "" } else { ": " }
+    ))
 }
 
 /// A send payload: the `ChannelTx` (with its E-1 proof + sender signature) plus the proposed next

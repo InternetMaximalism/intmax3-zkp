@@ -12,7 +12,7 @@ pragma solidity ^0.8.24;
 // CloseFundingMaterializer (harness of AuditFixHPostedHead.t.sol; only the MLE verifiers are the
 // repo's mocks, which accept any public inputs) and grants the defender EVERY backing statement
 // with `processedSend <= B - 1`, for every head it could want to close on, including heads the
-// Balance circuit could never actually produce. Every close is refused. The single thing that
+// Balance circuit could never actually produce. Every close is admitted and none can finalize. The single thing that
 // would open the exit is a backing with `processedSend >= B`, which is what the Rust half shows
 // cannot exist.
 
@@ -25,17 +25,19 @@ contract Hunt2PoC_T1_6 is AuditFixHWithheldSignatureTest {
     bytes32 internal constant DIGEST_RESIGNED = keccak256("IMCH(re-signed head)");
     uint64 internal constant B = 2;
 
+    /// Hunt-3 C1 moved the currency requirement from admission to finalization: the intent is
+    /// admitted (its backing is attested) and can never finalize.
     function _expectRefused(ChannelSettlementManager.CloseIntent memory i, string memory what) internal {
         bytes memory proof = this.closeProof(i);
-        try manager.submitCloseIntent(i, proof) {
-            revert(string.concat("REFUTED: close admitted for ", what));
-        } catch (bytes memory err) {
-            assertEq(
-                bytes4(err),
-                CloseFundingMaterializer.BackingProofNotAttested.selector,
-                string.concat("refused for another reason: ", what)
-            );
-        }
+        uint256 snap = vm.snapshotState();
+        manager.submitCloseIntent(i, proof);
+        assertTrue(manager.getPendingClose().active, what);
+        bytes32 digest = manager.getPendingClose().closeIntentDigest;
+        uint64 generation = manager.closeRequestGeneration();
+        vm.warp(manager.getPendingClose().challengeDeadline + 1);
+        vm.expectRevert(ChannelSettlementManager.CloseBackingNotCurrent.selector);
+        manager.finalizeCloseGuarded(digest, generation);
+        vm.revertToState(snap);
     }
 
     /// setUp (inherited): channel 9 registered, Manager bound, 10 ETH deposited, block 1 = an
@@ -107,9 +109,9 @@ contract Hunt2PoC_T1_6 is AuditFixHWithheldSignatureTest {
         _expectRefused(_intent(DIGEST_RESIGNED, SETTLED_RESIGNED, FUND - BURN, 11, 0), "re-signed head, post-debit funds");
         _expectRefused(_intent(DIGEST_RESIGNED, SETTLED_V, FUND, 11, 0), "re-signed head carrying S_v's chain");
 
-        // The channel is now frozen with no admissible intent: nothing pending, nothing to
-        // cancel, no further post for it, nothing materialized.
-        assertFalse(manager.getPendingClose().active, "no close intent was admitted");
+        // The channel is now frozen with no intent that can finalize: no further post for it,
+        // nothing materialized.
+        assertFalse(manager.getPendingClose().active, "no close intent is kept (each probe is reverted)");
         assertEq(materializer.materializedChannelExit(CH), bytes32(0), "no exit");
         assertEq(rollup.pendingWithdrawals(address(manager)), 0, "the 10 ETH stay in the Rollup escrow");
 

@@ -17,7 +17,9 @@
 //! * whose record commits to exactly the sig-cluster the Rollup registered for that channel id
 //!   (`channelMemberSetCommitment`, read by the destination's signer),
 //! * is backed by a pre-sign exit kit the destination's signer verified and anchored itself, and
-//! * is the head the Rollup recorded for a posted block (`postedHeadDigest`).
+//! * is the head the Rollup recorded for a posted block (`postedHeadDigest`) that is final for the
+//!   destination's signer: finalized on L1, or covered by posted validity proofs that signer
+//!   verified off-chain (`wallet_core::verify_inter_channel_credit_source_final`).
 //! The first two make a head forged from any other keys useless; the old single-process command
 //! got the same from "the source head is the one this process just signed".
 
@@ -290,8 +292,13 @@ fn write_inter_leg_commit(path: &Path, journal: &InterLegCommitJournal) {
     write_private_json_at(path, &envelope);
 }
 
-/// Read and validate a leg journal. `None` when another process retired it meanwhile.
-pub(super) fn read_inter_leg_commit(path: &Path) -> Option<InterLegCommitJournal> {
+/// Read and validate a leg journal. `None` when another process retired it meanwhile, or (only
+/// with `skip_foreign_unreadable`, the recovery scan) when it cannot be validated and names
+/// another channel.
+pub(super) fn read_inter_leg_commit(
+    path: &Path,
+    skip_foreign_unreadable: bool,
+) -> Option<InterLegCommitJournal> {
     secure_private_path(path);
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
@@ -301,20 +308,47 @@ pub(super) fn read_inter_leg_commit(path: &Path) -> Option<InterLegCommitJournal
             path.display()
         )),
     };
-    let journal: InterLegCommitJournal = inter_transfer_recovery_codec::decode_as(&bytes)
-        .unwrap_or_else(|error| {
+    let journal = match inter_transfer_recovery_codec::decode_as::<InterLegCommitJournal>(&bytes)
+        .and_then(|journal| validate_inter_leg_commit(&journal).map(|()| journal))
+    {
+        Ok(journal) => journal,
+        Err(error) => {
+            // hunt-3 H2-08: the journal directory is shared by every channel of the host, and
+            // every command of every channel scans it. A file this process cannot validate is
+            // skipped ONLY when its (unverified) content names another channel: it is then not
+            // this channel's to recover, and that channel's own process still refuses on it.
+            // SECURITY: a file that names THIS channel, or names none, stays fatal. A PREPARED
+            // leg journal is the only durable copy of this channel's post-state (the released
+            // signatures and their signing-ledger entries) until it is rolled forward; skipping
+            // it could let the channel sign a sibling of a state it already signed.
+            if let Some(other) = unverified_leg_journal_channel(&bytes).filter(|channel| {
+                skip_foreign_unreadable && *channel != u64::from(channel_id_env())
+            }) {
+                eprintln!(
+                    "WARNING: SKIPPING UNREADABLE inter-transfer leg journal {} of channel \
+                     {other} (not this channel's; that channel cannot run until it is repaired): \
+                     {error}",
+                    path.display()
+                );
+                return None;
+            }
             die(format!(
                 "inter-transfer leg journal {}: {error}",
                 path.display()
             ))
-        });
-    validate_inter_leg_commit(&journal).unwrap_or_else(|error| {
-        die(format!(
-            "inter-transfer leg journal {}: {error}",
-            path.display()
-        ))
-    });
+        }
+    };
     Some(journal)
+}
+
+/// The channel a leg journal file names, read WITHOUT its integrity check. Only ever used to
+/// decide that a file this process cannot validate belongs to another channel.
+fn unverified_leg_journal_channel(bytes: &[u8]) -> Option<u64> {
+    serde_json::from_slice::<serde_json::Value>(bytes)
+        .ok()?
+        .get("journal")?
+        .get("channelId")?
+        .as_u64()
 }
 
 /// Release-only crash testing of the real fsync/rename boundary; unreachable under production
@@ -751,29 +785,333 @@ fn source_kit_anchor_block_hint(envelope_bytes: &[u8]) -> Result<u64, String> {
         .ok_or_else(|| "the presented source exit-kit envelope carries no exit kit".to_string())
 }
 
-/// The posted-block rule applied to this signer's Rollup read. A failed read is a refusal, never
-/// "not found": the destination signs nothing it could not check.
+/// `--source-validity=<dir>`: a directory holding the publication artifacts of ONE posted
+/// validity submission, `vpis.json` and `proof.bin`, exactly as the block producer's
+/// `publish-wallet-validity` writes them before it posts. Repeatable. Untrusted.
+const SOURCE_VALIDITY_FLAG: &str = "--source-validity=";
+const SOURCE_VALIDITY_VPIS_FILE: &str = "vpis.json";
+const SOURCE_VALIDITY_PROOF_FILE: &str = "proof.bin";
+/// Unfinalized Rollup blocks this signer walks to find the batches above the finalized height
+/// (one read per block). Above it the source block is treated as not final yet.
+const MAX_UNFINALIZED_BLOCKS_WALKED: u64 = 4096;
+
+fn parse_validity_public_inputs(bytes: &[u8]) -> Result<CreditSourceValidityPublicInputs, String> {
+    let value: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|error| format!("parse: {error}"))?;
+    let number = |key: &str| {
+        value[key]
+            .as_u64()
+            .ok_or_else(|| format!("{key} is not a u64"))
+    };
+    let word = |key: &str| {
+        value[key]
+            .as_str()
+            .ok_or_else(|| format!("{key} is not a string"))
+            .and_then(|raw| parse_bytes32_word(raw, key))
+    };
+    let prover = value["prover"]
+        .as_str()
+        .and_then(|raw| hex::decode(raw.trim_start_matches("0x")).ok())
+        .and_then(|bytes| <[u8; 20]>::try_from(bytes).ok())
+        .ok_or_else(|| "prover is not a 20-byte address".to_string())?;
+    Ok(CreditSourceValidityPublicInputs {
+        initial_block_number: number("initial_block_number")?,
+        initial_block_chain: word("initial_block_chain")?,
+        initial_ext_commitment: word("initial_ext_commitment")?,
+        final_block_number: number("final_block_number")?,
+        final_block_chain: word("final_block_chain")?,
+        final_ext_commitment: word("final_ext_commitment")?,
+        prover,
+    })
+}
+
+/// EIP-4844 versioned hashes of the blobs that carry `proof` (`0x01 ‖ sha256(commitment)[1..]`
+/// over the exact `SimpleCoder` blobs `BlobKZGVerifierExt` reconstructs from the same bytes).
+fn proof_blob_versioned_hashes(proof: &[u8]) -> Result<Vec<Bytes32>, String> {
+    let settings = intmax3_zkp::blob_sidecar::settings();
+    intmax3_zkp::proof_da::encode_simple_coder_blobs(proof)?
+        .iter()
+        .map(|blob| {
+            let blob = c_kzg::Blob::from_bytes(blob).map_err(|error| format!("blob: {error:?}"))?;
+            let commitment = settings
+                .blob_to_kzg_commitment(&blob)
+                .map_err(|error| format!("commit to blob: {error:?}"))?;
+            let mut hash = sha256_bytes(commitment.to_bytes().as_slice());
+            hash[0] = 0x01;
+            Bytes32::from_bytes_be(&hash).map_err(|error| format!("{error:?}"))
+        })
+        .collect()
+}
+
+/// Calldata of `verifyCompactPublicInputs(bytes)`.
+fn verify_compact_public_inputs_calldata(proof: &[u8]) -> Vec<u8> {
+    let mut data = keccak_hash::keccak(b"verifyCompactPublicInputs(bytes)").0[..4].to_vec();
+    let mut word = [0u8; 32];
+    word[31] = 0x20;
+    data.extend_from_slice(&word);
+    word = [0u8; 32];
+    word[24..].copy_from_slice(&(proof.len() as u64).to_be_bytes());
+    data.extend_from_slice(&word);
+    data.extend_from_slice(proof);
+    data.resize(data.len() + (32 - proof.len() % 32) % 32, 0);
+    data
+}
+
+/// Decode an ABI `uint256[]` return whose elements all fit `u64`.
+fn decode_u64_array_return(raw: &str) -> Result<Vec<u64>, String> {
+    let bytes = hex::decode(raw.trim().trim_start_matches("0x"))
+        .map_err(|error| format!("verifier answer is not hex: {error}"))?;
+    let word = |index: usize| -> Result<u64, String> {
+        let word = bytes
+            .get(index * 32..index * 32 + 32)
+            .ok_or_else(|| "verifier answer is truncated".to_string())?;
+        if word[..24].iter().any(|byte| *byte != 0) {
+            return Err("verifier answer holds a word above u64".into());
+        }
+        Ok(u64::from_be_bytes(word[24..].try_into().expect("8 bytes")))
+    };
+    let length = word(1)?;
+    if word(0)? != 32 || length > 64 || bytes.len() as u64 != 32 * (2 + length) {
+        return Err("verifier answer is not one uint256[]".into());
+    }
+    (0..length as usize).map(|index| word(2 + index)).collect()
+}
+
+/// The destination signer's own read of every posted submission above the Rollup's finalized
+/// state (none when `source_block_number` is finalized, or 0: no read beyond the finalized state
+/// is needed), with every presented validity proof it could verify off-chain. All of them are
+/// read, not only those up to the source block: the submission that finalizes the source block
+/// may be a later one (one proof posted for several consecutive submissions). See
+/// `wallet_core::verify_inter_channel_credit_source_final` for the rule over these values.
+///
+/// SECURITY:
+/// * Everything is read at the view's ONE L1 block. A failed Rollup read is an `Err` (the caller
+///   refuses). A presented artifact that cannot be read, or a proof the pinned verifier does not
+///   accept, is NOT an error: that submission simply has no verified proof and the rule refuses.
+/// * Batch ends are the block numbers above the finalized height at which `blockHashChainAt` is set
+///   (`_postBlock` writes it once per batch, at the batch's last block; a rollback deletes it).
+///   Submission ids are consecutive, so the batches above the finalized height are the last ones
+///   below `nextSubmissionId`, in order. Nothing a presenter says picks the submission: a presented
+///   proof belongs to the submission whose recorded commitment its bytes open.
+/// * The proof is verified by the validity verifier THIS Rollup pins (`validityMleVerifier`), run
+///   off-chain as a read-only call on this signer's RPC at the same block: exactly the code and
+///   configuration `finalize` will run, with no transaction. The call is given at most the gas one
+///   transaction may carry, because a proof that cannot be verified within one transaction cannot
+///   be finalized.
+pub(super) fn read_credit_source_finality(
+    l1: &CastExitKitL1View,
+    source_block_number: u64,
+    l1_block_number: u64,
+    validity_dirs: &[PathBuf],
+) -> Result<CreditSourceL1Finality, String> {
+    let (latest_finalized_block_number, latest_finalized_state_root) = l1.latest_finalized()?;
+    let chain_at = |block: u64| {
+        parse_bytes32_word(
+            &l1.call("blockHashChainAt(uint64)(bytes32)", &[&block.to_string()])?,
+            "blockHashChainAt",
+        )
+    };
+    let mut finality = CreditSourceL1Finality {
+        l1_block: parse_u64_word(&l1.block, "L1 block")?,
+        latest_finalized_block_number,
+        latest_finalized_state_root,
+        // Read below, and only when a proof has to chain from the finalized state.
+        latest_finalized_block_chain: Bytes32::default(),
+        unfinalized: Vec::new(),
+    };
+    if source_block_number <= latest_finalized_block_number {
+        return Ok(finality);
+    }
+    finality.latest_finalized_block_chain = chain_at(latest_finalized_block_number)?;
+    if l1_block_number - latest_finalized_block_number > MAX_UNFINALIZED_BLOCKS_WALKED {
+        eprintln!(
+            "[inter-credit] the Rollup has {} unfinalized blocks, more than this signer walks \
+             ({MAX_UNFINALIZED_BLOCKS_WALKED}); the source block is treated as not final",
+            l1_block_number - latest_finalized_block_number
+        );
+        return Ok(finality);
+    }
+    let mut ends = Vec::new();
+    for block in latest_finalized_block_number + 1..=l1_block_number {
+        let chain = chain_at(block)?;
+        if chain != Bytes32::default() {
+            ends.push((block, chain));
+        }
+    }
+    let next_submission_id = parse_u64_word(
+        &l1.call("nextSubmissionId()(uint256)", &[])?,
+        "nextSubmissionId",
+    )?;
+    let first_id = next_submission_id
+        .checked_sub(ends.len() as u64)
+        .ok_or_else(|| "the Rollup has fewer submissions than posted batches".to_string())?;
+
+    // The presented artifacts (untrusted), with the blob hashes this signer computed from each
+    // proof. One that cannot be read is ignored: it then verifies nothing.
+    struct Presented {
+        public_inputs: CreditSourceValidityPublicInputs,
+        proof: Vec<u8>,
+        blob_versioned_hashes: Vec<Bytes32>,
+        /// The pinned verifier's answer for `proof`, asked at most once.
+        verifier_public_inputs: Option<Result<Vec<u64>, String>>,
+    }
+    let mut presented: Vec<Presented> = Vec::new();
+    for dir in validity_dirs {
+        let read = || -> Result<Presented, String> {
+            let public_inputs = parse_validity_public_inputs(&read_bounded_regular_file(
+                &dir.join(SOURCE_VALIDITY_VPIS_FILE),
+                64 * 1024,
+                "validity public inputs",
+            )?)?;
+            let proof = read_bounded_regular_file(
+                &dir.join(SOURCE_VALIDITY_PROOF_FILE),
+                intmax3_zkp::proof_da::TWO_BLOB_CAPACITY as u64,
+                "validity proof",
+            )?;
+            Ok(Presented {
+                blob_versioned_hashes: proof_blob_versioned_hashes(&proof)?,
+                public_inputs,
+                proof,
+                verifier_public_inputs: None,
+            })
+        };
+        match read() {
+            Ok(artifacts) => presented.push(artifacts),
+            Err(error) => eprintln!(
+                "[inter-credit] ignoring presented validity artifacts {}: {error}",
+                dir.display()
+            ),
+        }
+    }
+    let verifier = l1.call("validityMleVerifier()(address)", &[])?;
+    let verifier_answer = |proof: &[u8]| -> Result<Vec<u64>, String> {
+        let mut call = serde_json::json!({
+            "to": verifier,
+            "data": format!("0x{}", hex::encode(verify_compact_public_inputs_calldata(proof))),
+        });
+        if let Some(cap) = l1_tx_gas_limit_cap() {
+            call["gas"] = serde_json::json!(format!("0x{cap:x}"));
+        }
+        let answer = intmax3_zkp::l1_raw_transaction::rpc_call(
+            &l1.rpc,
+            "eth_call",
+            &serde_json::json!([call, l1.block]),
+        )?;
+        decode_u64_array_return(answer.as_str().ok_or("verifier answer is not a string")?)
+    };
+    for (index, (end_block_number, end_block_chain)) in ends.into_iter().enumerate() {
+        let submission_id = first_id + index as u64;
+        let answer = l1.call(
+            "getSubmission(uint256)(bytes32,address,bool,uint64,bytes32)",
+            &[&submission_id.to_string()],
+        )?;
+        let fields: Vec<&str> = answer.lines().map(str::trim).collect();
+        if fields.len() != 5 || fields[2] != "false" {
+            return Err(format!(
+                "getSubmission({submission_id}) is not an unfinalized submission: {answer:?}"
+            ));
+        }
+        let commitment = parse_bytes32_word(fields[0], "submission commitment")?;
+        let submitted_at_l1_block = parse_u64_word(fields[3], "submittedAtBlock")?;
+        let state_root = parse_bytes32_word(fields[4], "submission state root")?;
+        // The presented proof whose bytes this post committed to, if any, and the pinned
+        // verifier's answer for it. A proof the verifier does not accept is no proof.
+        let proof = presented
+            .iter_mut()
+            .find(|artifacts| {
+                intmax3_zkp::wallet_core::proof_da_commitment(
+                    &artifacts.blob_versioned_hashes,
+                    state_root,
+                    submitted_at_l1_block,
+                    submission_id,
+                ) == Some(commitment)
+            })
+            .and_then(|artifacts| {
+                let answer = artifacts
+                    .verifier_public_inputs
+                    .get_or_insert_with(|| verifier_answer(&artifacts.proof));
+                match answer {
+                    Ok(verifier_public_inputs) => Some(CreditSourceValidityProof {
+                        public_inputs: artifacts.public_inputs.clone(),
+                        blob_versioned_hashes: artifacts.blob_versioned_hashes.clone(),
+                        verifier_public_inputs: verifier_public_inputs.clone(),
+                    }),
+                    Err(error) => {
+                        eprintln!(
+                            "[inter-credit] the Rollup's validity verifier did not accept the \
+                             proof posted for submission {submission_id}: {error}"
+                        );
+                        None
+                    }
+                }
+            });
+        finality
+            .unfinalized
+            .push(CreditSourceUnfinalizedSubmission {
+                submission_id,
+                commitment,
+                submitted_at_l1_block,
+                state_root,
+                end_block_number,
+                end_block_chain,
+                proof,
+            });
+    }
+    Ok(finality)
+}
+
+/// The import rule (posted + subjectively final) applied to this signer's Rollup read. A failed
+/// read is a refusal, never "not found": the destination signs nothing it could not check.
 pub(super) fn require_source_posted(
     source_head: &ChannelState,
     read: Result<CreditSourcePostedRead, String>,
 ) -> Result<CreditSourcePostedRead, String> {
-    let posted = read.map_err(|error| format!("cannot read the Rollup (fail-closed): {error}"))?;
-    verify_inter_channel_credit_source_posted(
+    let posted = read.map_err(|error| format!("{ROLLUP_UNREADABLE}: {error}"))?;
+    verify_inter_channel_credit_source_final(
         source_head,
         posted.source_block_number,
         posted.l1_block_number,
         posted.l1_posted_head_digest,
+        &posted.finality,
     )
     .map_err(|error| error.0)?;
     Ok(posted)
 }
 
+const ROLLUP_UNREADABLE: &str = "cannot read the Rollup (fail-closed)";
+
+/// Why a credit is pending, for the host that retries (hunt-3 H2-07): `l1_unreadable` is a fault
+/// of this signer's own L1 access (RPC down, wrong chain id, `cast` missing) that no amount of
+/// waiting repairs and that must be alerted on; the other two are the normal wait.
+fn credit_pending_cause(reason: &str) -> &'static str {
+    if reason.starts_with(ROLLUP_UNREADABLE) {
+        "l1_unreadable"
+    } else if reason.starts_with("CREDIT SOURCE NOT FINAL") {
+        "source_not_final"
+    } else {
+        "source_not_posted"
+    }
+}
+
 fn credit_not_posted(reason: impl std::fmt::Display) -> ! {
+    let reason = reason.to_string();
+    let cause = credit_pending_cause(&reason);
     println!(
         "{}",
-        serde_json::json!({ "applied": false, "pending": true, "reason": reason.to_string() })
+        serde_json::json!({ "applied": false, "pending": true, "cause": cause, "reason": reason })
     );
-    eprintln!("inter-channel credit not applied yet (nothing signed, nothing written): {reason}");
+    if cause == "l1_unreadable" {
+        eprintln!(
+            "inter-channel credit NOT applied: THIS SIGNER CANNOT READ L1 (check the RPC and its \
+             chain id; retrying will not help until that is repaired). Nothing signed, nothing \
+             written: {reason}"
+        );
+    } else {
+        eprintln!(
+            "inter-channel credit not applied yet ({cause}; nothing signed, nothing written): \
+             {reason}"
+        );
+    }
     exit(CREDIT_NOT_POSTED_EXIT);
 }
 
@@ -789,13 +1127,18 @@ fn remove_spent_pending_credit(tx_hash: Bytes32) {
     }
 }
 
-/// `cosign-inter-credit <pending_credit.json> [--source-block=<n>]`. Phase 2 of an inter-channel
-/// transfer. Run with cwd = DESTINATION channel B, INTMAX_CHANNEL = B.
+/// `cosign-inter-credit <pending_credit.json> [--source-block=<n>] [--source-validity=<dir>]...`.
+/// Phase 2 of an inter-channel transfer. Run with cwd = DESTINATION channel B,
+/// INTMAX_CHANNEL = B.
 ///
-/// Exit status: 0 applied (or already applied: a no-op), 3 the source block is not posted yet or
-/// the Rollup could not be read (nothing signed or written; retry later), 1 refused.
+/// Exit status: 0 applied (or already applied: a no-op), 3 pending (nothing signed or written;
+/// retry later), 1 refused. With status 3 the JSON line on stdout names the `cause`:
+/// `source_not_posted`, `source_not_final` (posted, but neither finalized on L1 nor covered by
+/// validity proofs this signer could verify from the `--source-validity` directories), or
+/// `l1_unreadable` (this signer's own L1 access is broken: alert, do not just retry).
 pub(super) fn cmd_cosign_inter_credit(args: &[String]) {
-    const USAGE: &str = "cosign-inter-credit <pending_credit.json> [--source-block=<n>]";
+    const USAGE: &str = "cosign-inter-credit <pending_credit.json> [--source-block=<n>] \
+                         [--source-validity=<dir>]...";
     recover_pending_inter_transfers();
     let package_path = args.get(1).unwrap_or_else(|| die(USAGE));
     let block_overrides: Vec<&str> = args
@@ -856,20 +1199,25 @@ pub(super) fn cmd_cosign_inter_credit(args: &[String]) {
     });
     let (chain_id, rollup, _) = signer_exit_kit_context(&b_state)
         .unwrap_or_else(|error| die(format!("inter-channel credit REFUSED: {error}")));
-    let l1 = CastExitKitL1View::open(&signer_rpc(), chain_id, rollup).unwrap_or_else(|error| {
-        credit_not_posted(format!("cannot read the Rollup (fail-closed): {error}"))
-    });
-    // The cheap rule first: while the source block is not posted, stop before proof verification.
+    let l1 = CastExitKitL1View::open(&signer_rpc(), chain_id, rollup)
+        .unwrap_or_else(|error| credit_not_posted(format!("{ROLLUP_UNREADABLE}: {error}")));
+    // The cheap rule first: while the source block is not posted and final for this signer, stop
+    // before the kit's proof verification.
+    let validity_dirs: Vec<PathBuf> = args
+        .iter()
+        .filter_map(|arg| arg.strip_prefix(SOURCE_VALIDITY_FLAG))
+        .map(PathBuf::from)
+        .collect();
     let posted = require_source_posted(
         &package.source_head,
-        l1.credit_source_posted_read(source_block_number),
+        l1.credit_source_posted_read(source_block_number, &validity_dirs),
     )
     .unwrap_or_else(|reason| credit_not_posted(reason));
     let l1_member_set_commitment = l1
         .registered_member_set_commitment(package.source_record.channel_id)
         .unwrap_or_else(|error| {
             credit_not_posted(format!(
-                "cannot read the source channel's L1 registration (fail-closed): {error}"
+                "{ROLLUP_UNREADABLE}: the source channel's L1 registration: {error}"
             ))
         });
     let source_kit = verified_source_debit_kit_receipt(
@@ -986,6 +1334,120 @@ mod tests {
 
     fn replay_identity(s: &Scenario) -> Bytes32 {
         s.descriptor.inter_channel_tx.replay_identity().unwrap()
+    }
+
+    /// The pieces of the off-chain validity verification that touch bytes: the verifier call's
+    /// calldata, the decoding of its answer, the publication artifact's public inputs, and the
+    /// blob hashes of a proof.
+    #[test]
+    fn validity_proof_artifacts_are_encoded_and_decoded_exactly() {
+        let data = verify_compact_public_inputs_calldata(&[0xaa; 33]);
+        assert_eq!(data.len(), 4 + 32 + 32 + 64);
+        assert_eq!(
+            data[..4],
+            keccak_hash::keccak(b"verifyCompactPublicInputs(bytes)").0[..4]
+        );
+        assert_eq!((data[35], data[67]), (0x20, 33));
+        assert!(data[68..101].iter().all(|byte| *byte == 0xaa));
+        assert!(data[101..].iter().all(|byte| *byte == 0));
+        assert_eq!(
+            verify_compact_public_inputs_calldata(&[1; 64]).len(),
+            4 + 64 + 64
+        );
+
+        let word = |value: u64| format!("{value:064x}");
+        let answer = format!("0x{}{}{}{}", word(32), word(2), word(7), word(u64::MAX));
+        assert_eq!(decode_u64_array_return(&answer), Ok(vec![7, u64::MAX]));
+        assert!(decode_u64_array_return(&answer[..answer.len() - 2]).is_err());
+        assert!(decode_u64_array_return(&format!("0x{}{}{}", word(32), word(2), word(7))).is_err());
+        let wide = format!("0x{}{}{}", word(32), word(1), "f".repeat(64));
+        assert!(decode_u64_array_return(&wide).is_err());
+
+        let public_inputs = parse_validity_public_inputs(
+            serde_json::json!({
+                "initial_block_number": 3,
+                "initial_block_chain": Bytes32::from_bytes_be(&[1; 32]).unwrap().to_hex(),
+                "initial_ext_commitment": Bytes32::from_bytes_be(&[2; 32]).unwrap().to_hex(),
+                "final_block_number": 5,
+                "final_block_chain": Bytes32::from_bytes_be(&[3; 32]).unwrap().to_hex(),
+                "final_ext_commitment": Bytes32::from_bytes_be(&[4; 32]).unwrap().to_hex(),
+                "prover": format!("0x{}", "ab".repeat(20)),
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                public_inputs.initial_block_number,
+                public_inputs.final_block_number
+            ),
+            (3, 5)
+        );
+        assert_eq!(public_inputs.prover, [0xab; 20]);
+        assert!(parse_validity_public_inputs(b"{}").is_err());
+
+        let hashes = proof_blob_versioned_hashes(&[0x42; 1000]).unwrap();
+        assert_eq!(hashes.len(), 1);
+        assert_eq!(hashes[0].to_bytes_be()[0], 0x01);
+        assert_eq!(hashes, proof_blob_versioned_hashes(&[0x42; 1000]).unwrap());
+        assert_ne!(hashes, proof_blob_versioned_hashes(&[0x43; 1000]).unwrap());
+        assert_eq!(
+            proof_blob_versioned_hashes(&vec![7u8; intmax3_zkp::proof_da::ONE_BLOB_CAPACITY + 1])
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(proof_blob_versioned_hashes(&[]).is_err());
+
+        // Against a real post, when a publication directory of `publish-wallet-validity` is
+        // named: the hashes computed from `proof.bin` are the blob hashes of the transaction
+        // that posted it (`posts.json`).
+        if let Ok(dir) = std::env::var("INTMAX_TEST_VALIDITY_ARTIFACT_DIR") {
+            let dir = Path::new(&dir);
+            let posts: serde_json::Value =
+                serde_json::from_slice(&fs::read(dir.join("posts.json")).unwrap()).unwrap();
+            let posted: Vec<Bytes32> = posts["rounds"][0]["blobVersionedHashes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|hash| parse_bytes32_word(hash.as_str().unwrap(), "blob hash").unwrap())
+                .collect();
+            let proof = fs::read(dir.join(SOURCE_VALIDITY_PROOF_FILE)).unwrap();
+            assert_eq!(proof_blob_versioned_hashes(&proof).unwrap(), posted);
+            parse_validity_public_inputs(&fs::read(dir.join(SOURCE_VALIDITY_VPIS_FILE)).unwrap())
+                .unwrap();
+            eprintln!("[inter-credit] real post {}: {posted:?}", dir.display());
+        }
+    }
+
+    /// hunt-3 H2-08: a leg journal of ANOTHER channel that cannot be validated does not stop this
+    /// channel's commands (before the fix the scan died on it, for every channel of the host).
+    #[test]
+    fn unreadable_leg_journal_of_another_channel_does_not_stop_this_channel() {
+        let _workspace = Workspace::enter("foreign-journal", 7);
+        fs::create_dir_all(inter_transfer_commit_dir()).unwrap();
+        let path = inter_transfer_commit_dir().join("00.credit.json");
+        fs::write(
+            &path,
+            format!(
+                r#"{{"checksum":"{}","journal":{{"channelId":9}}}}"#,
+                Bytes32::default()
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            unverified_leg_journal_channel(&fs::read(&path).unwrap()),
+            Some(9)
+        );
+        recover_pending_inter_transfers();
+        assert!(
+            path.exists(),
+            "the foreign journal is left for its own channel"
+        );
+        // What names this channel, or no channel, is never skipped.
+        assert_eq!(unverified_leg_journal_channel(b"{\"journal\":{}}"), None);
+        assert_eq!(unverified_leg_journal_channel(b"not json"), None);
     }
 
     #[test]

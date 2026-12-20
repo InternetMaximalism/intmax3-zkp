@@ -8,7 +8,9 @@ use std::{
 
 use intmax3_zkp::{
     block_producer::{ProductionBlockProducerError, ProductionDepositRequest},
-    block_producer_service::{BlockProducerService, BlockProducerServiceError},
+    block_producer_service::{
+        BlockProducerReceipt, BlockProducerService, BlockProducerServiceError,
+    },
     circuits::balance::common::recipient::{
         calculate_recipient_from_user_id, extract_address_from_recipient,
     },
@@ -23,19 +25,23 @@ use intmax3_zkp::{
     ethereum_types::{
         address::Address, bytes32::Bytes32, u32limb_trait::U32LimbTrait as _, u256::U256,
     },
-    live_balance_service::{LiveBalanceService, LiveBalanceServiceError, PreparedExitKitProposal},
+    live_balance_service::{
+        LiveBalanceService, LiveBalanceServiceError, LiveInterChannelSendArtifact,
+        PreparedExitKitProposal,
+    },
     public_close_prover::{
         PUBLIC_CLOSE_ENVELOPE_SCHEMA_VERSION, PublicCloseBackingEnvelope, PublicCloseExpectations,
         verify_public_backing, verify_public_backing_proposed,
     },
     regev::{RegevSecurityLevel, encrypt_amount},
+    validity_prover_service::candidate_span_end,
     wallet_core::{
         BuiltInterChannelSend, ChannelSnapshot, MemberInfo, MemberKeys, add_signature,
         assemble_genesis_state_backed, attach_small_block_signatures,
         build_burn_send_token_at_base_nonce_decrypted, build_inter_channel_credit,
-        build_inter_channel_send_token_at_base_nonce_decrypted, build_record, build_token_register,
-        canonical_inter_channel_base_transfer, default_settled_tx_accumulator, sign_state,
-        verify_snapshot,
+        build_inter_channel_send_token_at_base_nonce_decrypted, build_l1_deposit_import,
+        build_record, build_token_register, canonical_inter_channel_base_transfer,
+        default_settled_tx_accumulator, sign_state, verify_snapshot,
     },
 };
 use rand010::{SeedableRng as _, rngs::StdRng};
@@ -282,6 +288,25 @@ fn run_zero_funded_binding_and_h2_zero_head_rebinding() {
         live.channel_backing_artifact().is_err(),
         "a fresh unbound balance must not expose public backing"
     );
+    // The first bound head fixes the channel's deployment word, so a balance service next to a
+    // producer pinned to another deployment binds no head of this one.
+    {
+        let foreign_directory = TestDirectory::new();
+        let mut foreign =
+            BlockProducerService::open(foreign_directory.producer(), &[2]).expect("producer");
+        foreign
+            .pin_deployment(intmax3_zkp::common::channel::deployment_digest(
+                1,
+                Address::from_u32_slice(&[0x1111_1111; 5]).expect("rollup"),
+            ))
+            .expect("pin another deployment");
+        assert!(matches!(
+            live.bind_signed_snapshot(&foreign, &genesis_snapshot),
+            Err(LiveBalanceServiceError::InvalidRequest(message))
+                if message.contains("names deployment")
+        ));
+        assert!(live.channel_backing_artifact().is_err());
+    }
     let unbound = live.status().expect("unbound status");
     let proof_before_binding = live.attestation().expect("initial proof").balance_proof;
     live.bind_signed_snapshot(&producer, &genesis_snapshot)
@@ -1456,6 +1481,498 @@ fn run_live_balance_e2e(tail_roundtrip: bool) {
         LiveBalanceService::open(&balance_path, &producer),
         Err(LiveBalanceServiceError::Snapshot(message)) if message.contains("checksum")
     ));
+}
+
+/// A credit is journaled by the source (phase 1) long before the destination imports it
+/// (phase 2, after the L1 post). In between the destination applies other base transitions whose
+/// producer blocks are NEWER than the credit's source block: here a later credit of the same
+/// source and an L1 deposit import. The older credit must still be received; a replay of it must
+/// not credit twice; the snapshot with a non-monotone applied journal must reopen.
+#[test]
+fn credit_of_an_older_source_block_is_received_after_the_destination_moved_on() {
+    std::thread::Builder::new()
+        .name("out-of-order-credit".into())
+        .stack_size(64 * 1024 * 1024)
+        .spawn(run_out_of_order_credit)
+        .expect("spawn large-stack prover thread")
+        .join()
+        .expect("out-of-order credit thread");
+}
+
+fn test_salt(tag: u64) -> Salt {
+    Salt(
+        intmax3_zkp::utils::poseidon_hash_out::PoseidonHashOut::from_u64_slice(&[
+            tag,
+            tag + 1,
+            tag + 2,
+            tag + 3,
+        ])
+        .expect("salt"),
+    )
+}
+
+/// Journal one L1 deposit to `channel_id` as a dedicated producer block.
+fn post_deposit_block(
+    producer: &mut BlockProducerService,
+    channel_id: ChannelId,
+    deposit_salt: Salt,
+    index: u64,
+    amount: u64,
+    l1_chain: &mut Bytes32,
+) -> (Deposit, ProductionDepositRequest, BlockProducerReceipt) {
+    let depositor = Address::from_u32_slice(&[0, 0, 0, 0, 0xD0 + index as u32]).expect("depositor");
+    let recipient = calculate_recipient_from_user_id(channel_id, deposit_salt);
+    let block = producer.status().expect("producer status").block_number + 1;
+    let deposit = Deposit {
+        deposit_index: U63::new(index).expect("index"),
+        depositor,
+        recipient,
+        token_index: 0,
+        amount: U256::from(amount),
+        block_number: BlockNumber::new(block).expect("block"),
+        aux_data: Bytes32::default(),
+    };
+    *l1_chain = deposit.hash_with_prev_hash(*l1_chain);
+    let request = ProductionDepositRequest {
+        deposit_index: index,
+        depositor,
+        recipient,
+        token_index: 0,
+        amount: U256::from(amount),
+        aux_data: Bytes32::default(),
+        expected_deposit_hash_chain: *l1_chain,
+    };
+    let receipt = producer
+        .post_deposit(format!("l1:deposit:{index}"), request.clone())
+        .expect("durable L1 deposit block");
+    (deposit, request, receipt)
+}
+
+/// A two-member channel whose slot 0 holds one imported L1 deposit, bound and registered.
+fn funded_channel(
+    producer: &mut BlockProducerService,
+    directory: &TestDirectory,
+    channel: u32,
+    deposit_index: u64,
+    amount: u64,
+    l1_chain: &mut Bytes32,
+    rng: &mut StdRng,
+) -> (LiveBalanceService, Vec<MemberKeys>, ChannelSnapshot) {
+    let channel_id = ChannelId::new(channel as u64).expect("channel id");
+    let mut live = LiveBalanceService::initialize(
+        directory.0.join(format!("{channel}.balance")),
+        channel_id,
+        test_salt(channel as u64 * 100),
+    )
+    .expect("initialize live balance");
+    let deposit_salt = test_salt(channel as u64 * 100 + 10);
+    let (deposit, request, receipt) = post_deposit_block(
+        producer,
+        channel_id,
+        deposit_salt,
+        deposit_index,
+        amount,
+        l1_chain,
+    );
+    let keys: Vec<MemberKeys> = (0..2).map(|_| MemberKeys::generate(&mut *rng)).collect();
+    let members: Vec<MemberInfo> = keys
+        .iter()
+        .enumerate()
+        .map(|(slot, keys)| member_info(slot, keys))
+        .collect();
+    let record = build_record(channel, &members, 0, 0).expect("record");
+    let (funded, _) = encrypt_amount(&mut *rng, &keys[0].regev_pk, amount).expect("encrypt");
+    let (empty, _) = encrypt_amount(&mut *rng, &keys[1].regev_pk, 0).expect("encrypt");
+    let regev_digests: Vec<Bytes32> = keys
+        .iter()
+        .map(|keys| Bytes32::from(keys.regev_pk.poseidon_digest()))
+        .collect();
+    let exits = [
+        Address::from_u32_slice(&[0, 0, 0, channel, 1]).expect("exit 1"),
+        Address::from_u32_slice(&[0, 0, 0, channel, 2]).expect("exit 2"),
+    ];
+    let genesis = assemble_genesis_state_backed(
+        intmax3_zkp::common::channel::devnet_deployment(),
+        &record,
+        &[funded, empty],
+        &regev_digests,
+        &exits,
+        amount,
+        settled_tx_chain_push(Bytes32::default(), settled_deposit_entry(&deposit)),
+        receipt.extended_state_commitment,
+    )
+    .expect("backed genesis");
+    let snapshot = ChannelSnapshot {
+        record,
+        state: sign_all(genesis, &keys),
+        members,
+        settled_tx_accumulator: default_settled_tx_accumulator(),
+    };
+    live.receive_deposit_unbound(producer, &receipt, &request, deposit_salt)
+        .expect("receive-deposit proof");
+    live.bind_signed_snapshot(producer, &snapshot)
+        .expect("bind signed genesis");
+    producer
+        .register(format!("register:{channel}"), snapshot.clone())
+        .expect("register head");
+    (live, keys, snapshot)
+}
+
+/// One N-of-N signed, producer-admitted and source-settled transfer from slot 0 of `snapshot`'s
+/// channel to slot 1 of the destination. Returns the send, its block receipt, the source's
+/// durable artifact, and the source's next snapshot.
+#[allow(clippy::too_many_arguments)]
+fn settled_inter_send(
+    producer: &mut BlockProducerService,
+    live: &mut LiveBalanceService,
+    keys: &[MemberKeys],
+    snapshot: &ChannelSnapshot,
+    destination: &ChannelSnapshot,
+    destination_keys: &[MemberKeys],
+    base_nonce: u32,
+    amount: u64,
+    rng: &mut StdRng,
+) -> (
+    BuiltInterChannelSend,
+    BlockProducerReceipt,
+    LiveInterChannelSendArtifact,
+    ChannelSnapshot,
+) {
+    let request_id = format!(
+        "inter:{}:{}:{base_nonce}",
+        snapshot.record.channel_id.as_u64(),
+        destination.record.channel_id.as_u64()
+    );
+    let mut send = build_inter_channel_send_token_at_base_nonce_decrypted(
+        &keys[0],
+        snapshot,
+        0,
+        destination.record.channel_id,
+        1,
+        destination_keys[1].regev_pk.clone(),
+        destination_keys[1].pk_g(),
+        test_salt(7000 + base_nonce as u64 * 10),
+        0,
+        base_nonce,
+        amount,
+        fresh_root(100 + base_nonce),
+        LEVEL,
+        rng,
+    )
+    .expect("build inter-channel send");
+    send.debit_payload.proposed_next_state =
+        sign_all(send.debit_payload.proposed_next_state.clone(), keys);
+    attach_small_block_signatures(
+        &snapshot.record,
+        &send.debit_payload.proposed_next_state,
+        &mut send.transfer_descriptor.inter_channel_tx,
+    )
+    .expect("attach source N-of-N to small block");
+    send.debit_payload.inter_channel_tx = send.transfer_descriptor.inter_channel_tx.clone();
+    let state = send.debit_payload.proposed_next_state.clone();
+    let receipt = producer
+        .post_inter_channel(
+            request_id.clone(),
+            state.clone(),
+            send.debit_payload.clone(),
+            send.transfer_descriptor.clone(),
+        )
+        .expect("durable inter-channel block");
+    live.settle_inter_channel(
+        producer,
+        &receipt,
+        &state,
+        &send.debit_payload,
+        &send.transfer_descriptor,
+    )
+    .expect("settle source base send");
+    let artifact = live
+        .inter_channel_send_artifact(&request_id)
+        .expect("durable source artifact");
+    let next = ChannelSnapshot {
+        record: snapshot.record.clone(),
+        state,
+        members: snapshot.members.clone(),
+        settled_tx_accumulator: send.settled_tx_accumulator.clone(),
+    };
+    (send, receipt, artifact, next)
+}
+
+/// The destination's two N-of-N credit states for `send`, built on `snapshot`.
+fn signed_credit(
+    keys: &[MemberKeys],
+    snapshot: &ChannelSnapshot,
+    send: &BuiltInterChannelSend,
+    rng: &mut StdRng,
+) -> (ChannelState, ChannelSnapshot) {
+    let credit =
+        build_inter_channel_credit(&keys[0], snapshot, &send.transfer_descriptor, LEVEL, rng)
+            .expect("build destination credit states");
+    let fund_import_state = sign_all(credit.fund_import_state, keys);
+    let credited = ChannelSnapshot {
+        record: snapshot.record.clone(),
+        state: sign_all(credit.bundle_apply_state, keys),
+        members: snapshot.members.clone(),
+        settled_tx_accumulator: credit.settled_tx_accumulator,
+    };
+    (fund_import_state, credited)
+}
+
+fn run_out_of_order_credit() {
+    let directory = TestDirectory::new();
+    let mut rng = StdRng::seed_from_u64(0x0DD_C4ED);
+    let mut l1_chain = Bytes32::default();
+    let mut producer = BlockProducerService::open(directory.producer(), &[2]).expect("producer");
+    let (mut source_live, source_keys, source_genesis) = funded_channel(
+        &mut producer,
+        &directory,
+        51,
+        0,
+        100,
+        &mut l1_chain,
+        &mut rng,
+    );
+    let (mut live, keys, genesis) = funded_channel(
+        &mut producer,
+        &directory,
+        52,
+        1,
+        50,
+        &mut l1_chain,
+        &mut rng,
+    );
+    let channel_id = genesis.record.channel_id;
+
+    // Phase 1 of two transfers: both source blocks are journaled, nothing is imported yet.
+    let (first, first_receipt, first_artifact, source_after_first) = settled_inter_send(
+        &mut producer,
+        &mut source_live,
+        &source_keys,
+        &source_genesis,
+        &genesis,
+        &keys,
+        0,
+        5,
+        &mut rng,
+    );
+    let (second, second_receipt, second_artifact, _) = settled_inter_send(
+        &mut producer,
+        &mut source_live,
+        &source_keys,
+        &source_after_first,
+        &genesis,
+        &keys,
+        1,
+        7,
+        &mut rng,
+    );
+    assert!(first_receipt.generation < second_receipt.generation);
+
+    // The destination imports the LATER credit first ...
+    let (second_fund_import, after_second) = signed_credit(&keys, &genesis, &second, &mut rng);
+    live.receive_inter_channel(
+        &producer,
+        &second_receipt,
+        &second.debit_payload,
+        &second.transfer_descriptor,
+        &second_artifact,
+        &second_fund_import,
+        &after_second,
+        LEVEL,
+    )
+    .expect("receive the later credit");
+
+    // ... and then an L1 deposit, whose dedicated block is newer than both source blocks.
+    let deposit_salt = test_salt(9000);
+    let (deposit, deposit_request, deposit_receipt) =
+        post_deposit_block(&mut producer, channel_id, deposit_salt, 2, 9, &mut l1_chain);
+    assert!(deposit_receipt.generation > second_receipt.generation);
+    live.receive_deposit_unbound(&producer, &deposit_receipt, &deposit_request, deposit_salt)
+        .expect("receive the deposit");
+    let (delta, _) = encrypt_amount(&mut rng, &keys[1].regev_pk, 9).expect("encrypt delta");
+    let import = build_l1_deposit_import(&keys[0], &after_second, &deposit, 1, &delta, LEVEL)
+        .expect("build deposit import");
+    let after_deposit = ChannelSnapshot {
+        record: after_second.record.clone(),
+        state: sign_all(import.import_state, &keys),
+        members: after_second.members.clone(),
+        settled_tx_accumulator: import.settled_tx_accumulator,
+    };
+    live.bind_signed_snapshot(&producer, &after_deposit)
+        .expect("bind the deposit import");
+    assert_eq!(
+        live.status().expect("status").processed_producer_generation,
+        Some(deposit_receipt.generation)
+    );
+
+    // The older credit: its source block precedes the destination's last two transitions.
+    let (first_fund_import, after_first) = signed_credit(&keys, &after_deposit, &first, &mut rng);
+    let received = live
+        .receive_inter_channel(
+            &producer,
+            &first_receipt,
+            &first.debit_payload,
+            &first.transfer_descriptor,
+            &first_artifact,
+            &first_fund_import,
+            &after_first,
+            LEVEL,
+        )
+        .expect("a credit of an older, not yet applied source block is received");
+    assert_eq!(received.producer_generation, first_receipt.generation);
+    assert_eq!(
+        received.settled_tx_chain,
+        after_first.state.balance_state.settled_tx_chain
+    );
+    assert_eq!(
+        live.channel_backing_artifact()
+            .expect("credited head has its exit kit")
+            .signed_head
+            .digest,
+        after_first.state.digest
+    );
+
+    // Replays stay refused as a second credit: the same request returns the original receipt,
+    // and the same source block on a further successor pair is rejected.
+    assert_eq!(
+        live.receive_inter_channel(
+            &producer,
+            &first_receipt,
+            &first.debit_payload,
+            &first.transfer_descriptor,
+            &first_artifact,
+            &first_fund_import,
+            &after_first,
+            LEVEL,
+        )
+        .expect("idempotent replay"),
+        received
+    );
+    let (again_fund_import, again) = signed_credit(&keys, &after_first, &first, &mut rng);
+    assert!(
+        live.receive_inter_channel(
+            &producer,
+            &first_receipt,
+            &first.debit_payload,
+            &first.transfer_descriptor,
+            &first_artifact,
+            &again_fund_import,
+            &again,
+            LEVEL,
+        )
+        .is_err(),
+        "an applied source block is never credited again"
+    );
+
+    drop(live);
+    let live = LiveBalanceService::open(directory.0.join("52.balance"), &producer)
+        .expect("a journal with an out-of-order credit reopens");
+    assert_eq!(
+        live.status().expect("status").signed_head_digest,
+        Some(after_first.state.digest)
+    );
+}
+
+/// The exit kit of a head that imported an L1 deposit is anchored at the keyless deposit block,
+/// and L1 attests a kit only against a root that ends a finalized batch. Ending candidates only
+/// at signed blocks puts that root strictly inside the candidate that runs to the next signed
+/// block of ANOTHER channel; with the anchors the live balances report, the candidate ends at it,
+/// and the signed block still ends a candidate of its own.
+#[test]
+fn a_candidate_ends_at_the_block_a_deposit_import_kit_is_anchored_at() {
+    std::thread::Builder::new()
+        .name("kit-anchor-span".into())
+        .stack_size(64 * 1024 * 1024)
+        .spawn(run_kit_anchor_span)
+        .expect("spawn large-stack prover thread")
+        .join()
+        .expect("kit anchor span thread");
+}
+
+fn run_kit_anchor_span() {
+    let directory = TestDirectory::new();
+    let mut rng = StdRng::seed_from_u64(0x0A2C_0402);
+    let mut l1_chain = Bytes32::default();
+    let mut producer = BlockProducerService::open(directory.producer(), &[2]).expect("producer");
+    let (live, _keys, _snapshot) = funded_channel(
+        &mut producer,
+        &directory,
+        61,
+        0,
+        100,
+        &mut l1_chain,
+        &mut rng,
+    );
+    let (other_live, other_keys, other_snapshot) = funded_channel(
+        &mut producer,
+        &directory,
+        62,
+        1,
+        50,
+        &mut l1_chain,
+        &mut rng,
+    );
+    let mut burn = build_burn(&other_keys, &other_snapshot, 0, 3, 1, &mut rng);
+    burn.debit_payload.proposed_next_state =
+        sign_all(burn.debit_payload.proposed_next_state.clone(), &other_keys);
+    let signed_block = producer
+        .post_inter_channel(
+            "burn:62:0".into(),
+            burn.debit_payload.proposed_next_state.clone(),
+            burn.debit_payload.clone(),
+            burn.transfer_descriptor.clone(),
+        )
+        .expect("the other channel's signed block");
+
+    let kit_root = live
+        .channel_backing_artifact()
+        .expect("deposit-backed head")
+        .signed_head_exit_kit
+        .expect("its exit kit")
+        .backing_public_inputs
+        .finalized_extended_state_commitment;
+    let genesis = producer
+        .anchor_at_generation(0)
+        .expect("journal")
+        .expect("genesis anchor");
+
+    // Signed blocks only: the candidate runs to the other channel's block, past the kit root.
+    let signed_only = candidate_span_end(&producer, &genesis, &[])
+        .expect("span")
+        .expect("a signed block is pending");
+    assert_eq!(signed_only.generation, signed_block.generation);
+    assert_ne!(signed_only.extended_state_commitment, kit_root);
+
+    // With the live channels' anchors the first candidate ends exactly at the kit root.
+    let mut anchors = live
+        .exit_kit_anchor_commitments(&producer)
+        .expect("anchors");
+    assert!(anchors.contains(&kit_root));
+    let first = candidate_span_end(&producer, &genesis, &anchors)
+        .expect("span")
+        .expect("the kit anchor is pending");
+    assert_eq!(first.extended_state_commitment, kit_root);
+    assert!(first.generation < signed_block.generation);
+
+    // The other channel's own deposit-backed kit and then its signed block each end a candidate.
+    let other_anchors = other_live
+        .exit_kit_anchor_commitments(&producer)
+        .expect("other anchors");
+    anchors.extend(other_anchors.iter().copied());
+    let second = candidate_span_end(&producer, &first, &anchors)
+        .expect("span")
+        .expect("the other kit anchor is pending");
+    assert!(other_anchors.contains(&second.extended_state_commitment));
+    assert!(first.generation < second.generation && second.generation < signed_block.generation);
+    let third = candidate_span_end(&producer, &second, &anchors)
+        .expect("span")
+        .expect("the signed block is pending");
+    assert_eq!(third.generation, signed_block.generation);
+    assert_eq!(
+        candidate_span_end(&producer, &third, &anchors).expect("span"),
+        None,
+        "nothing is left to cut before the journal head"
+    );
 }
 
 /// Post-close refunds of L1 deposits (G23) from every Balance generation a close can end on.

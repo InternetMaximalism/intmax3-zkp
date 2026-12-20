@@ -451,11 +451,12 @@ contract ChannelSettlementVerifier is IChannelSettlementVerifier {
     // withdrawal-claim and post-close-claim BINDING circuits, each through its own pinned v2
     // adapter fixed atomically in this contract's constructor.
     //
-    // SCOPE = Option D: these prove EVERYTHING EXCEPT the Regev decryption of the claimed
-    // ciphertext. SECURITY (RESIDUAL, documented loudly): the `amount` limb is NOT bound to the
-    // ciphertext plaintext — over-claim is bounded only by the manager's
-    // `totalWithdrawn <= finalizedChannelFundAmount` cap + the authoritative `receivedChannelFunds`
-    // ETH ceiling. The decryption binding is a deferred sub-phase.
+    // The `amount` limb IS bound to the plaintext of the claimed ciphertext by both claim circuits
+    // ("Decryption Stage 2": `withdrawal_claim_circuit.rs` and `post_close_claim_circuit.rs` prove
+    // `amount == decrypt(ct; s)` under the slot-bound Regev key). The former "Option D" residual
+    // (a free `amount` bounded only by the caps) no longer exists. The manager's
+    // `finalizedChannelFundAmount` cap and the `receivedChannelFunds` ceiling stay as the
+    // independent second bound, not as the only one.
     //
     // Each statement gets its OWN complete, independent VK/configuration inside an immutable
     // pinned adapter. There is no post-deployment initializer and no verification-disabled seam.

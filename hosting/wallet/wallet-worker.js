@@ -56,7 +56,14 @@ const CALLS = {
   // a genesis signature. The page passes the values it verified with its own L1 provider, never
   // ones read from the state it is about to have signed. After an import the session is already
   // pinned to the deployment of its first verified head.
-  setDeployment: (a) => wasm.wallet_set_deployment(String(a.chainId), a.rollup),
+  setDeployment: (a) => {
+    // A wasm package built before the deployment binding has no such export: say so, instead of
+    // "wasm.wallet_set_deployment is not a function", and never import a view unbound.
+    if (typeof wasm.wallet_set_deployment !== 'function') {
+      throw new Error('this wallet build (pkg/) cannot bind its session to a deployment (wallet_set_deployment is missing); rebuild and redeploy the wasm package');
+    }
+    return wasm.wallet_set_deployment(String(a.chainId), a.rollup);
+  },
   signState: (a) => wasm.wallet_sign_state(a.slot, a.stateJson),
   // Co-signer sessions only: the wasm refuses a full snapshot for a delegate slot.
   importChannel: (a) => wasm.wallet_import_channel(a.snapshotJson),
@@ -76,9 +83,14 @@ const CALLS = {
   cosign: (a) => wasm.wallet_cosign(a.payloadJson),
   finalize: (a) => wasm.wallet_finalize(a.viewJson),
   finalizeState: (a) => wasm.wallet_finalize_state(a.stateJson),
-  // The Regev secret never crosses this worker boundary. Only the public claim tuple and its
-  // self-verified MLE/WHIR proof are returned to the page for the keyless calldata handoff.
+  // In-WASM claim proving: returns only the public claim tuple and its self-verified proof. The
+  // claim circuit does not fit wasm32, so the page uses `claimDelegation` instead.
   withdrawalClaim: (a) => wasm.wallet_withdrawal_claim(
+    a.finalizedContextJson, claimTokenSlot(a.tokenSlot)
+  ),
+  // The claim delegation for a prover the user chose. It contains this slot's Regev SECRET key:
+  // the prover can read this slot's amounts, and cannot move funds.
+  claimDelegation: (a) => wasm.wallet_claim_delegation(
     a.finalizedContextJson, claimTokenSlot(a.tokenSlot)
   ),
 };

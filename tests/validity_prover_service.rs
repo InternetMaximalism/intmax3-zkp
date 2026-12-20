@@ -6,9 +6,9 @@ use std::{
 };
 
 use intmax3_zkp::{
-    block_producer::ProductionDepositRequest,
-    block_producer_service::BlockProducerService,
-    close_funding::{CloseFundingPlan, build_close_funding_proposal},
+    block_producer::{ProductionBlockProducerError, ProductionDepositRequest},
+    block_producer_service::{BlockProducerService, BlockProducerServiceError},
+    close_funding::{CloseFundingError, CloseFundingPlan, build_close_funding_proposal},
     common::{
         balance_state::{settled_send_entry_for_transfers, settled_tx_chain_push, tx_leaf_hash},
         channel::{
@@ -32,7 +32,7 @@ use intmax3_zkp::{
     wallet_core::{
         ChannelSnapshot, InterChannelDebitPayload, InterChannelTransferDescriptor, MemberInfo,
         MemberKeys, assemble_genesis_state, build_record, default_settled_tx_accumulator,
-        inter_channel_base_transfer, inter_channel_tx_v2, sign_state,
+        inter_channel_base_transfer, inter_channel_tx_v2, sign_state, solo_next_state,
     },
 };
 use rand010::SeedableRng as _;
@@ -260,13 +260,41 @@ fn next_descriptor(
     (signed_state, debit, descriptor)
 }
 
+/// The N-of-N signed in-channel successor of `previous`: member 0 sends to member 1 inside the
+/// channel, built by the same `solo_next_state` the wallet's `build_send` and every co-signer use.
+///
+/// An in-channel transition creates no base-layer block, so its head carries `h2_tag == 0`
+/// (an inter-channel debit head carries its block's tx-tree root there instead). This is the head
+/// a channel returns to between blocks, and the only kind terminal close funding may start from.
+fn signed_in_channel_successor(keys: &[MemberKeys], previous: &ChannelState) -> ChannelState {
+    let mut state = solo_next_state(
+        previous,
+        0,
+        1,
+        0,
+        &RegevCiphertext::padding(),
+        &RegevCiphertext::padding(),
+    )
+    .expect("canonical in-channel successor");
+    state.member_signatures = keys
+        .iter()
+        .enumerate()
+        .map(|(slot, keys)| sign_state(keys, slot as u8, &state).expect("sign in-channel head"))
+        .collect();
+    state
+}
+
+/// The canonical terminal close-funding child of `previous`, N-of-N signed. `base_nonce` is the
+/// channel base account's next send nonce: the producer's replay fence admits exactly the
+/// successor of the last accepted one.
 fn signed_close_funding(
     keys: &[MemberKeys],
     previous: &ChannelState,
+    base_nonce: u32,
 ) -> (ChannelState, CloseFundingPlan) {
     let rollup = Address::from_u32_slice(&[0x524f_4c4c; 5]).expect("rollup");
     let manager = Address::from_u32_slice(&[0x4d41_4e47; 5]).expect("manager");
-    let proposal = build_close_funding_proposal(previous, 31_337, rollup, manager, 0)
+    let proposal = build_close_funding_proposal(previous, 31_337, rollup, manager, base_nonce)
         .expect("canonical close funding");
     let mut state = proposal.proposed_state;
     state.member_signatures = keys
@@ -506,7 +534,63 @@ fn resident_prover_recovers_candidate_and_proves_two_independent_spans() {
     // service must nevertheless prove/export that exact frozen candidate. Only after simulated
     // L1 finality may the proof-bound anchor be committed and promoted; the final receipt exposes
     // the exact committed producer receipt for downstream live settlement.
-    let (close_state, close_plan) = signed_close_funding(&keys, &second_state);
+    //
+    // SECURITY: close funding moves the channel's whole fund vector to the Manager, so it may
+    // start only from a settled head, one whose `h2_tag` is zero. The head of an inter-channel
+    // debit still names that debit's block in `h2_tag`; a close built on it is refused, here by
+    // the builder and (through the rebuild-equality gate) by every co-signer and the producer.
+    let rollup = Address::from_u32_slice(&[0x524f_4c4c; 5]).expect("rollup");
+    let manager = Address::from_u32_slice(&[0x4d41_4e47; 5]).expect("manager");
+    assert_ne!(second_state.h2_tag, Bytes32::default());
+    assert!(matches!(
+        build_close_funding_proposal(&second_state, 31_337, rollup, manager, 2),
+        Err(CloseFundingError::Invalid(message)) if message.contains("zero-H2")
+    ));
+
+    // The channel settles with an ordinary in-channel send: no block, `h2_tag` back to zero. The
+    // producer learns that N-of-N head through the journaled off-chain head sync, exactly as it
+    // learns every in-channel transition; the sync moves its replay fence and creates no block.
+    let settled_head = signed_in_channel_successor(&keys, &second_state);
+    assert_eq!(settled_head.h2_tag, Bytes32::default());
+    assert_eq!(settled_head.prev_digest, second_state.digest);
+    let anchor_before_sync = producer.current_anchor().expect("anchor before sync");
+    let sync_receipt = producer
+        .sync_offchain_heads("sync-41-settled".into(), vec![settled_head.clone()])
+        .expect("journal the settled in-channel head");
+    assert_eq!(sync_receipt.block_number, 3, "a head sync creates no block");
+    assert_eq!(sync_receipt.generation, anchor_before_sync.generation + 1);
+    assert_eq!(
+        sync_receipt.extended_state_commitment, anchor_before_sync.extended_state_commitment,
+        "a head sync leaves the public state untouched"
+    );
+    assert_eq!(
+        producer.status().expect("status").channel_heads[0].state_digest,
+        settled_head.digest
+    );
+    // Nothing new to prove: the finalized cursor already covers every block.
+    assert!(matches!(
+        validity.prove_candidate("validity-span-no-block".into(), &producer),
+        Err(ValidityProverServiceError::InvalidRequest(_))
+    ));
+
+    // The two debits above consumed base nonces 0 and 1; the close is the base account's third
+    // send. A stale nonce is refused by the producer's replay fence without staging anything.
+    let (stale_state, stale_plan) = signed_close_funding(&keys, &settled_head, 0);
+    assert!(matches!(
+        producer.prepare_close_funding("close-41-stale-nonce".into(), stale_state, stale_plan),
+        Err(BlockProducerServiceError::Producer(
+            ProductionBlockProducerError::WalletAuthorization(message)
+        )) if message.contains("base nonce")
+    ));
+    assert!(
+        producer
+            .prepared_anchor()
+            .expect("prepared anchor read")
+            .is_none()
+    );
+
+    let (close_state, close_plan) = signed_close_funding(&keys, &settled_head, 2);
+    assert_eq!(close_state.prev_digest, settled_head.digest);
     let authoritative_before_close = producer.current_anchor().expect("authoritative anchor");
     let prepared_receipt = producer
         .prepare_close_funding("close-41".into(), close_state, close_plan)

@@ -118,7 +118,10 @@ async function cliWithPreparedExitKit(ch, args, extraEnv, options = {}) {
     // A debit stages a producer block: the block producer reads the channel's L1 close state
     // first and stages nothing for a frozen or exited channel (lib/producer-admission.js). No
     // member has signed at this point.
-    if (operation.proposal.kind === 'interChannelDebit') require('./producer-admission').assertAdmissible(ch, 'stage');
+    if (operation.proposal.kind === 'interChannelDebit') {
+      require('./producer-admission').assertAdmissible(ch, 'stage');
+      await require('./producer-admission').assertQueueDrains(ch, 'stage', producer.status);
+    }
     // An interrupted daemon request is replayed with the exact saved proposal/request id.
     const artifact = await producer.livePrepareExitKit(ch, operation.proposal);
     operation = { ...operation, status: 'prepared', envelope: envelopeFor(ch, artifact) };

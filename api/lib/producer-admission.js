@@ -96,4 +96,68 @@ function assertAdmissible(ch, phase) {
   return state;
 }
 
-module.exports = { assertAdmissible, closeState };
+// ── The queue must drain inside the post window (hunt-3 H4-06) ─────────────────────────────────
+// The rules above read the freeze as it is NOW. A freeze that starts right AFTER a block was
+// journaled leaves that block exactly `window = GRACE_BEFORE_PROCESS_SECS + challengePeriod`
+// seconds (`frozenPostDeadline`) to reach L1, behind every block journaled before it; L1 block
+// numbers are sequential and each candidate is proved, posted and finalized in turn. A block that
+// misses the window is refused by L1, and once that close materializes, for good: every later
+// block of every channel is then stuck behind it. So, off the devnet:
+//   * `stage` (nothing signed): refused (409, retry) while the queue in front of the new block
+//     would not drain inside one window: W = (unfinalized producer blocks + 1) * ROUND + MARGIN
+//     must be below the channel Manager's window;
+//   * `post` (the N-of-N block): not journaled while L1 itself says a post of this channel at
+//     `now + W` is refused (`CloseFundingMaterializer.postAdmissibleAt`): frozen, and the queue
+//     will not drain before the deadline. The signed block is kept by its caller and retried.
+// ROUND = worst-case seconds to prove, post AND finalize one candidate (L1 finality included);
+// one candidate per block is the worst case. Keyless deposit blocks are not gated; they count.
+// An unreadable L1 at `post` still journals (fund safety, as above) EXCEPT for a channel this
+// process last saw frozen: that is a retry.
+const ROUND_SECS = Math.max(1, Number(process.env.PRODUCER_ADMISSION_ROUND_SECS) || 1200);
+const MARGIN_SECS = Math.max(0, Number(process.env.PRODUCER_ADMISSION_MARGIN_SECS) || 600);
+const lastSeenFrozen = new Set();
+
+async function assertQueueDrains(ch, phase, producerStatus, now = () => Math.floor(Date.now() / 1000)) {
+  if (phase !== 'stage' && phase !== 'post') throw new Error('admission phase must be stage or post');
+  const channel = Number(ch);
+  try {
+    if (cliModule.chainId() === cliModule.DEVNET_CHAIN_ID) return null;
+    const materializer = materializerOf(channel);
+    if (!materializer) return null;
+    const manager = view(materializer, 'managerOfChannel(uint32)(address)', [channel]);
+    if (ZERO_ADDRESS.test(manager)) return null;
+    if (view(materializer, 'frozenGeneration(uint32)(uint64)', [channel]) !== '0') lastSeenFrozen.add(channel);
+    else lastSeenFrozen.delete(channel);
+    const finalized = Number(view(cliModule.rollupOf(channel), 'latestFinalizedBlockNumber()(uint64)'));
+    const head = Number((await producerStatus()).blockNumber);
+    if (!Number.isSafeInteger(finalized) || !Number.isSafeInteger(head)) throw new Error('the producer head or the finalized height is not a number');
+    const backlog = Math.max(0, head - finalized) + 1;
+    const drainSecs = backlog * ROUND_SECS + MARGIN_SECS;
+    if (phase === 'stage') {
+      const window = Number(view(manager, 'GRACE_BEFORE_PROCESS_SECS()(uint64)')) + Number(view(manager, 'challengePeriod()(uint64)'));
+      if (!(drainSecs < window)) {
+        throw refusal('PRODUCER_ADMISSION_BACKLOG',
+          `channel ${channel}: ${backlog - 1} producer blocks are not finalized on L1; a block staged now would need about ${drainSecs} s ` +
+          `to reach L1, and a close requested right after it leaves it ${window} s (grace + challenge period). ` +
+          'Nothing was signed; retry when the block producer has caught up.', { channelId: channel, backlog, drainSecs, window });
+      }
+    } else if (view(materializer, 'postAdmissibleAt(uint32,uint64)(bool)', [channel, now() + drainSecs]) !== 'true') {
+      throw refusal('PRODUCER_ADMISSION_POST_WINDOW',
+        `channel ${channel} is frozen on L1 and its post window ends before this block can be posted (about ${drainSecs} s behind ` +
+        `${backlog - 1} unfinalized producer blocks): L1 would refuse it and hold every later block of every channel, so it is ` +
+        'not journaled now. The signed head is kept; retry.', { channelId: channel, backlog, drainSecs });
+    }
+    return { backlog, drainSecs };
+  } catch (error) {
+    if (error && (error.code === 'PRODUCER_ADMISSION_BACKLOG' || error.code === 'PRODUCER_ADMISSION_POST_WINDOW')) throw error;
+    const text = String((error && (error.stderr || error.message)) || error).trim().slice(0, 300);
+    if (phase === 'post' && !lastSeenFrozen.has(channel)) {
+      console.error(`[producer-admission] channel ${channel}: the post window could not be read (${text}); the signed block is journaled anyway`);
+      return null;
+    }
+    throw refusal('PRODUCER_ADMISSION_L1_UNREADABLE',
+      `channel ${channel}: L1 or the block producer could not be read, so ${phase === 'stage' ? 'no new block is staged (nothing was signed)' : 'the block of a channel last seen frozen is not journaled'}; retry: ${text}`);
+  }
+}
+
+module.exports = { assertAdmissible, assertQueueDrains, closeState };

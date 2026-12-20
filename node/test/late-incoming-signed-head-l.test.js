@@ -81,7 +81,9 @@ const slice = (from, to) => {
   assert.ok(start >= 0 && end > start, `relay source has ${from}`);
   return relaySource.slice(start, end);
 };
-const routes = slice('function lateIncomingBadRequest(', '// GET /api/settlement?channel=N');
+// (with the resend guard the claim routes share, J1-06)
+const routes = slice('const LATE_RESEND_MS', "app.post('/api/late-deposit/claim'")
+  + slice('function lateIncomingBadRequest(', '// GET /api/settlement?channel=N');
 const NULLIFIER = word('ee');
 const START = word('5a');
 const CLOSE = word('c0');
@@ -333,4 +335,60 @@ test('close routes answer a posted head awaiting finalization with 409 + Retry-A
   const failed = await loadCloseRouter(() => { throw new Error('manager unavailable'); })('/request');
   assert.equal(failed.statusCode, 500);
   assert.equal(failed.headers['Retry-After'], undefined);
+});
+
+// ── hunt-3 J1-06: an unauthenticated repeat must not send the same L1 transaction again ─────────
+test('J1-06: a late-incoming claim sent minutes ago is not sent again; a reverted or old send is', async () => {
+  const stored = (claim) => ({ channel: 7, manager: '0xmanager', materializer: '0xmaterializer', prepared: signedClaim(REGISTERED).prepared, ...(claim ? { claim } : {}) });
+  // First request sends and records when; the repeat (the "already claimed" read is at the
+  // finalized block and still says no) is refused without sending.
+  const r = relay({ stored: stored() });
+  assert.equal((await r.invoke('/api/late-incoming/claim', { nullifier: NULLIFIER })).status, 200);
+  assert.equal(typeof JSON.parse(r.files.get(`ch7/late_incoming_${NULLIFIER}.json`)).claim.sentAt, 'number');
+  for (let i = 0; i < 3; i++) {
+    const again = await r.invoke('/api/late-incoming/claim', { nullifier: NULLIFIER });
+    assert.deepEqual([again.status, again.body.code], [409, 'LATE_CALL_RECENTLY_SENT']);
+    assert.match(again.body.error, /transaction 0xtx.*Nothing was sent/);
+  }
+  assert.equal(r.calls.sent.length, 1);
+  // A send that reverted, or one older than the window, does not hold the next attempt.
+  const reverted = relay({ stored: stored({ txHash: '0xold', status: '0x0', sentAt: Date.now() - 1000 }) });
+  assert.equal((await reverted.invoke('/api/late-incoming/claim', { nullifier: NULLIFIER })).status, 200);
+  const old = relay({ stored: stored({ txHash: '0xold', status: '0x1', sentAt: Date.now() - 16 * 60 * 1000 }) });
+  assert.equal((await old.invoke('/api/late-incoming/claim', { nullifier: NULLIFIER })).status, 200);
+  const fresh = relay({ stored: stored({ txHash: '0xold', status: '0x1', sentAt: Date.now() - 14 * 60 * 1000 }) });
+  assert.equal((await fresh.invoke('/api/late-incoming/claim', { nullifier: NULLIFIER })).status, 409);
+  assert.deepEqual([reverted.calls.sent.length, old.calls.sent.length, fresh.calls.sent.length], [1, 1, 0]);
+});
+
+test('J1-06: the late-deposit claim and the start attestation use the same guard', async () => {
+  const depositRoutes = slice('const LATE_RESEND_MS', '// ─── Late incoming: post-close claim');
+  const files = new Map(), sent = [], handlers = new Map();
+  let proofs = 0;
+  const deposit = { depositNullifier: NULLIFIER, previousBalanceCommitment: START, depositor: '0xdep' };
+  files.set(`ch7/late_deposit_${NULLIFIER}.json`, JSON.stringify({ manager: '0xmanager', materializer: '0xmaterializer', prepared: { statement: deposit, compactProof: [9] } }));
+  const ctx = {
+    app: { post: (url, handler) => handlers.set(url, handler) }, reqChannel: () => 7, process, console: { error() {}, log() {} },
+    sendRouteError: (res, e) => res.status(e.status || 500).json({ error: e.message, ...(e.code ? { code: e.code } : {}) }),
+    lateClaimContext: () => ({ manager: '0xmanager', materializer: '0xmaterializer', nullifierUsed: () => false, isLateClaimStart: () => true, finalizedSettledTxChain: word('7c'), finalizedTokenFundsDigest: word('7d') }),
+    lateClaimStart: async () => ({ starts: [{ commitment: START }], start: null }),
+    withLock: (_ch, fn) => Promise.resolve().then(fn), wc: (ch, name) => `ch${ch}/${name}`,
+    fs: { readFileSync: (file) => { if (!files.has(file)) throw new Error(`ENOENT ${file}`); return files.get(file); }, existsSync: (file) => files.has(file) },
+    producer: { liveLateClaimStartBacking: async () => { proofs += 1; return { compactProof: [7], commitment: START, source: 'own' }; } },
+    writePrivateJsonAtomic: (file, value) => files.set(file, JSON.stringify(value)),
+    sendMaterializerProofCall: (_materializer, _manager, signature) => { sent.push(signature); return { txHash: '0xtx', status: '0x1' }; },
+  };
+  vm.createContext(ctx);
+  vm.runInContext(depositRoutes, ctx);
+  const invoke = (url, body) => new Promise((resolve) => {
+    let status = 200;
+    handlers.get(url)({ body, query: { channel: '7' } }, { status(code) { status = code; return this; }, json(payload) { resolve({ status, body: JSON.parse(JSON.stringify(payload)) }); } });
+  });
+  assert.equal((await invoke('/api/late-deposit/claim', { nullifier: NULLIFIER })).status, 200);
+  assert.equal((await invoke('/api/late-deposit/claim', { nullifier: NULLIFIER })).body.code, 'LATE_CALL_RECENTLY_SENT');
+  assert.equal((await invoke('/api/late-claim/attest-start', {})).status, 200);
+  const again = await invoke('/api/late-claim/attest-start', {});
+  assert.deepEqual([again.status, again.body.code], [409, 'LATE_CALL_RECENTLY_SENT']);
+  assert.deepEqual(sent, ['claimLateDeposit(address,bytes)', 'attestSignedHeadBacking(address,bytes)']);
+  assert.equal(proofs, 1, 'the repeat is refused before the backing proof is built again');
 });

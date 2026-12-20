@@ -61,12 +61,14 @@ struct Args {
     #[arg(long, requires = "validity_snapshot")]
     l1_rpc_url: Option<String>,
 
-    /// Expected `eth_chainId`; a responsive endpoint on another network is rejected.
-    #[arg(long, requires = "validity_snapshot")]
+    /// Expected `eth_chainId`; a responsive endpoint on another network is rejected. Together
+    /// with `--l1-rollup` it also pins the deployment every admitted channel head must name, with
+    /// or without `--validity-snapshot`.
+    #[arg(long, requires = "l1_rollup")]
     l1_chain_id: Option<u64>,
 
     /// Freshly deployed IntmaxRollup whose receipt/events/getters gate validity acknowledgement.
-    #[arg(long, requires = "validity_snapshot")]
+    #[arg(long, requires = "l1_chain_id")]
     l1_rollup: Option<String>,
 
     /// Keccak-256 of the exact IntmaxRollup runtime bytecode. Required out-of-band deployment
@@ -414,7 +416,9 @@ fn main() {
     };
     // SECURITY (hunt-2 T1-7): pin the deployment this producer serves, so no channel head that
     // names another Rollup or chain enters the journal (`BlockProducerService::pin_deployment`).
-    // Both flags are required together with --validity-snapshot, i.e. on every posting producer.
+    // The two flags do not depend on --validity-snapshot: a producer that journals heads before
+    // its validity prover is configured must already refuse a head of another deployment, or a
+    // later pinned restart would find a journal it cannot adopt.
     match (args.l1_chain_id, args.l1_rollup.as_deref()) {
         (Some(chain_id), Some(rollup)) => {
             let rollup = match rollup.parse::<Address>() {
@@ -434,8 +438,8 @@ fn main() {
         }
         _ => eprintln!(
             "[block-producer] no --l1-chain-id/--l1-rollup: this process does not check channel \
-             heads against a deployment digest (hunt-2 T1-7). A posting producer always runs \
-             with --validity-snapshot, which requires both flags."
+             heads against a deployment digest (hunt-2 T1-7). Pass both flags on every \
+             producer that serves a Rollup."
         ),
     }
     let mut live = args.live_root.as_ref().map(|root| LiveState {
@@ -613,6 +617,43 @@ impl LiveState {
         self.root
             .join(format!("channel-{}", channel_id.as_u64()))
             .join("balance.snapshot")
+    }
+
+    /// The producer states the exit kits of every channel under the live root are anchored at
+    /// (`LiveBalanceService::exit_kit_anchor_commitments`). A channel whose snapshot cannot be
+    /// opened is reported and skipped: it can serve no live command either, and one damaged
+    /// channel must not stop validity proving for every other channel.
+    fn exit_kit_anchors(&mut self, producer: &BlockProducerService) -> Vec<Bytes32> {
+        let mut anchors = Vec::new();
+        let Ok(directory) = std::fs::read_dir(&self.root) else {
+            return anchors;
+        };
+        for entry in directory.flatten() {
+            let Some(channel_id) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.strip_prefix("channel-"))
+                .and_then(|id| id.parse::<u64>().ok())
+                .and_then(|id| ChannelId::new(id).ok())
+            else {
+                continue;
+            };
+            if !self.snapshot_path(channel_id).exists() {
+                continue;
+            }
+            match self
+                .service(channel_id, producer)
+                .and_then(|service| service.exit_kit_anchor_commitments(producer))
+            {
+                Ok(found) => anchors.extend(found),
+                Err(error) => eprintln!(
+                    "[validity] channel {}: exit-kit anchor unavailable, its head may not end a \
+                     candidate: {error}",
+                    channel_id.as_u64()
+                ),
+            }
+        }
+        anchors
     }
 
     /// Resolve the resident service for `channel_id`, opening the durable snapshot on first use.
@@ -1064,8 +1105,20 @@ fn execute_command(
     producer: &mut BlockProducerService,
     mut validity: Option<&mut ValidityProverService>,
     l1: Option<&L1FinalizationRpcConfig>,
-    live: Option<&mut LiveState>,
+    mut live: Option<&mut LiveState>,
 ) -> Result<serde_json::Value, (&'static str, String)> {
+    // A command that may prove a new validity candidate first tells the prover where the live
+    // channels' exit kits are anchored, so the candidate ends at such a state
+    // (`validity_prover_service::candidate_span_end`).
+    if matches!(
+        &command,
+        ServiceCommand::Validity(ValidityCommand::ProveValidity { .. })
+            | ServiceCommand::Live(LiveCommand::LiveBurnPayoutArtifacts { .. })
+    ) {
+        if let (Some(validity), Some(live)) = (validity.as_deref_mut(), live.as_deref_mut()) {
+            validity.set_exit_kit_anchors(live.exit_kit_anchors(producer));
+        }
+    }
     match command {
         ServiceCommand::Live(command) => {
             let live = live.ok_or_else(|| {
@@ -1540,6 +1593,36 @@ fn read_bounded_line(reader: &mut impl io::BufRead) -> io::Result<BoundedLine> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The deployment pin is process configuration of every producer, not of the validity prover:
+    /// both flags parse without `--validity-snapshot`, and never one without the other.
+    #[test]
+    fn deployment_pin_flags_do_not_need_a_validity_snapshot() {
+        let rollup = "0x1111111111111111111111111111111111111111";
+        let args = Args::try_parse_from([
+            "block-producer-service",
+            "--journal",
+            "journal.json",
+            "--l1-chain-id",
+            "11155111",
+            "--l1-rollup",
+            rollup,
+        ])
+        .expect("pin flags without --validity-snapshot");
+        assert_eq!(args.l1_chain_id, Some(11155111));
+        assert_eq!(args.l1_rollup.as_deref(), Some(rollup));
+        assert!(args.validity_snapshot.is_none());
+        for lone in [["--l1-chain-id", "1"], ["--l1-rollup", rollup]] {
+            assert!(
+                Args::try_parse_from(
+                    ["block-producer-service", "--journal", "journal.json"]
+                        .into_iter()
+                        .chain(lone)
+                )
+                .is_err()
+            );
+        }
+    }
 
     #[test]
     fn public_ack_command_cannot_supply_a_caller_asserted_l1_ack() {

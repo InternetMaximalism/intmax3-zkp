@@ -72,7 +72,7 @@ scp -i $PEM ${=O} pkg/intmax3_zkp.js pkg/intmax3_zkp_bg.wasm ${H}:relay/public/p
 scp -i $PEM ${=O} hosting/wallet/wallet-live.html ${H}:relay/public/index.html     # if frontend changed
 scp -i $PEM ${=O} hosting/wallet/wallet-worker.js hosting/wallet/signature-release-ledger.mjs \
   hosting/wallet/wallet-outbox.js hosting/wallet/wallet-transactions.js ${H}:relay/public/  # index.html loads the last two
-scp -i $PEM ${=O} hosting/wallet/wallet-relay-ec2.js hosting/wallet/pkg-assets.js ${H}:relay/
+scp -i $PEM ${=O} hosting/wallet/wallet-relay-ec2.js hosting/wallet/pkg-assets.js hosting/wallet/security-headers.js ${H}:relay/
 scp -i $PEM ${=O} node/common/token-registry.js   ${H}:relay/token-registry.js  # token metadata (§N)
 ssh -i $PEM ${=O} $H 'chmod +x ~/relay/bin/channel_member; sudo systemctl restart intmax-relay'
 ```
@@ -312,6 +312,17 @@ copy it under `proof-da-output/` next to the contracts directory, which Foundry 
    `INTMAX_L1_ACCOUNT` / `ETH_KEYSTORE_ACCOUNT` / `ETH_PASSWORD` (a path), `RELAY_PORT=443`,
    `RELAY_HTTP_PORT=0`, `RELAY_HTTP_REDIRECT_PORT=80`, `RELAY_PUBLIC_DIR`, `RELAY_PKG_DIR`,
    `TLS_CERT`, `TLS_KEY`. Verify `/api/health` reports the chain id and channels.
+   Optional: `PUBLIC_RPC` (the RPC URL offered to a wallet that does not know the chain; the
+   relay's own `RPC` is never published off the devnet), `INTMAX_INTER_MAX_UNPUBLISHED_BLOCKS`
+   (default 16: new inter-channel sends are refused with 429 above that many unfinalized producer
+   blocks), `INTMAX_LATE_RESEND_MS` (default 15 min: a late claim / start attestation that was sent
+   is not sent again sooner), `INTMAX_JOIN_PROOF` (default on off the devnet: a join needs the exit
+   address's `personal_sign`). A cluster (`INTMAX_CLUSTER_*`) requires `INTMAX_CLUSTER_SECRET` on
+   every host: peer requests and standby bundles are HMAC-authenticated with it and refused without it.
+   The relay sends a `Content-Security-Policy` naming the served pages' inline scripts by hash
+   (hosting/wallet/security-headers.js): serve only the shipped HTML files from `RELAY_PUBLIC_DIR`.
+   `wallet-relay-ec2.js` answers 501 on close / settle / withdraw / deploy-settlement / pw-finalize
+   unless its RPC is chain 31337.
 
 A failed `deploy-settlement` is safe to re-run: while the broadcaster's nonce has not moved since
 the PREPARED write it restarts at the same nonce; once anything was sent it resumes only the
@@ -353,7 +364,10 @@ verifiers, and the late-incoming, late-deposit and close verifiers, pin circuit 
 setter, so a plonky2 update or a circuit change cannot finalize anything on the deployed rollup
 (the deploy's re-verification refuses it). Deploy such a release with `DEPLOY_NEW_ROLLUP=1`
 (tree, binaries and wasm package installed, no re-verification, relay left stopped), then on the
-host run `REBUILD_ARCHIVE=<name> nohup hosting/wallet/rebuild-public-rollup.sh`. It archives the
+host run `REBUILD_ARCHIVE=<name> nohup hosting/wallet/rebuild-public-rollup.sh`. The script records
+the build that started a state directory (`~/relay/rebuild-<name>/build.revision`, `build.sha256`:
+the installed revision and the sha256 of the config generators and relay binaries) and stops when
+it is re-run by another build: after a hotfix use a new `<name>` (and so a new rollup). It archives the
 old rollup's relay state (including the old `contracts-tail/test/data`), refreshes that directory
 from this release and generates the feature-built `*_config.json` set with this build into it, deploys the rollup (validity verifier pinned to the producer's export;
 `BASE_STAKE_WEI` / `POST_STAKE_WEI` override the 0.1 + 0.001 ETH bond), runs `setup-backing`,
@@ -399,7 +413,9 @@ this one included, and each post tops the bond up with its `msg.value` as needed
 releases every post up to the finalized one; the bond stays in the rollup for the next posts and is
 withdrawable with `withdrawBond` whenever no post is unfinalized. A proven fraud forfeits the
 offender's base and `postStake` per truncated post (capped at the bond left); a timeout removal
-forfeits nothing. Both values are set at deployment (`Deploy.s.sol` reads `BASE_STAKE_WEI`, default
+of the FIRST-IN-LINE unfinalized submission (not finalized within 3,600 L1 blocks) forfeits its
+producer's base stake plus one post stake (0.101 ETH at the defaults), once; a submission removed
+behind it forfeits nothing. Both values are set at deployment (`Deploy.s.sol` reads `BASE_STAKE_WEI`, default
 0.1 ETH, and `POST_STAKE_WEI`, default 0.001 ETH; both non-zero) and are immutable. The relay offers
 a withdrawal only while the operator can top the bond up for every producer block not yet on L1
 plus the burn's own, and holds a 0.2 ETH gas reserve (`SETTLEMENT_GAS_RESERVE_WEI`).
@@ -432,7 +448,7 @@ sequencer's state and every outcome are in `wallet-live-work/producer/deposit-se
 
 | goal | script | what you get |
 |---|---|---|
-| rollup only: deposit, post, finalize, `withdrawNative`/`withdrawERC20` | `Deploy.s.sol` | validity VK + **withdrawal VK** + KZG satellite + block producer. **No** channel settlement stack. |
+| rollup only: post, finalize, `withdrawNative`/`withdrawERC20`; a deposit only on chain 31337 | `Deploy.s.sol` | validity VK + **withdrawal VK** + KZG satellite + block producer. **No** channel settlement stack. Off chain 31337 `deposit` reverts `DepositsNotOpen()` until the first `registerSettlementManager` has installed the exit materializer: the order is Rollup → first settlement Manager registered → deposits. |
 | rollup **and** the channel close/claim lifecycle | `DeployCloseCli.s.sol` | everything above **plus** `ChannelSettlementVerifier`, `CloseFundingMaterializer`, and `ChannelSettlementManager`, with the four live settlement VKs (close, withdrawalClaim, postCloseClaim, cancelClose), plus `registerChannel` **and `registerSettlementManager`**. Direct member-set updates are retired: there is no MSU VK or verifier initializer. The production `channel_member deploy-settlement <rpc>` command stages `contracts/test/data/cli_reg_record.json`, pins the complete deployment intent before broadcast, runs this script, and validates its broadcast artifact and finalized read-back. |
 | public-testnet rollup with posting restricted to a named admin | `DeployTestnetBlockProducer.s.sol` | as `Deploy.s.sol`, plus `setBlockProducerAdmin`. |
 | devnet demo / predict the close-manager address for a dry run | `DeployClose.s.sol` | **LOCAL DEVNET ONLY, and enforced as of 2026-08-13** — `run()` opens with `require(block.chainid == SETTLEMENT_LOCAL_DEVNET_CHAIN_ID, ...)`, so pointing it at Sepolia or mainnet now aborts before a single transaction. Previously this row was the only thing standing between an operator and a broken deployment. It deploys a settlement stack and initializes **none** of the settlement VKs (channel freezable by `requestClose()`, then `CloseVkNotSet()` / `CancelCloseVkNotSet()` forever), and its `sepolia_*` fixtures are one circuit generation stale — so keying the VKs would not have made it real-network-capable either. The address it predicts is its OWN manager's, at its own nonce offset; `DeployCloseCli.s.sol` sends a different number of transactions before its manager CREATE, so the prediction does not transfer. |
@@ -508,9 +524,14 @@ cd contracts && forge script script/Deploy.s.sol --rpc-url "$SEPOLIA_RPC_URL" \
 cast call <rollup7> "withdrawalVkInitialized()(bool)" --rpc-url "$SEPOLIA_RPC_URL"   # must print true
 cast call <rollup8> "withdrawalVkInitialized()(bool)" --rpc-url "$SEPOLIA_RPC_URL"   # must print true
 cd .. && mkdir -p deploy-staging/ch7 deploy-staging/ch8
-( cd deploy-staging/ch7 && INTMAX_CHANNEL=7 INTMAX_L1_ACCOUNT="$INTMAX_L1_ACCOUNT" \
-    ../../target/release/channel_member setup-backing "$SEPOLIA_RPC_URL" <rollup7> )   # real Sepolia deposit + balance proof
-( cd deploy-staging/ch8 && INTMAX_CHANNEL=8 INTMAX_L1_ACCOUNT="$INTMAX_L1_ACCOUNT" \
+# ORDER (enforced on L1 off chain 31337): Rollup -> first registerSettlementManager -> deposits.
+# `deposit` reverts DepositsNotOpen() until the first settlement Manager is registered, so the
+# backing is set up with an EMPTY genesis (no deposit), exactly as rebuild-public-rollup.sh does;
+# the channel is funded by ordinary deposits AFTER the settlement attach below. (The old order,
+# a depositing setup-backing right after Deploy.s.sol, no longer works on a public chain.)
+( cd deploy-staging/ch7 && INTMAX_CHANNEL=7 INTMAX_L1_ACCOUNT="$INTMAX_L1_ACCOUNT" SETUP_BACKING_EMPTY_GENESIS=1 \
+    ../../target/release/channel_member setup-backing "$SEPOLIA_RPC_URL" <rollup7> )   # empty genesis + balance proof, no deposit
+( cd deploy-staging/ch8 && INTMAX_CHANNEL=8 INTMAX_L1_ACCOUNT="$INTMAX_L1_ACCOUNT" SETUP_BACKING_EMPTY_GENESIS=1 \
     ../../target/release/channel_member setup-backing "$SEPOLIA_RPC_URL" <rollup8> )
 # ship deploy-staging/ch{7,8}/{channel_backing.json,channel_attestation.bin,balance_vd.bin,tokens.json} → EC2 ~/relay/wallet-live-work/ch{7,8}/
 ```

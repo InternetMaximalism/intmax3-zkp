@@ -249,6 +249,22 @@ function upsertTicket(ch, ticket) {
 
 // RPC the close-lifecycle commands talk to (this box targets a real chain — set RPC in the env).
 const RPC = process.env.RPC || 'http://127.0.0.1:8545';
+// J1-02: this relay has no authentication, and close / settle / withdraw / deploy-settlement /
+// pw-finalize sign with every co-signer key of a SHARED channel and spend the host's L1 funds.
+// They exist for the local devnet demo only: anywhere else they answer 501 before any lock or
+// signature (the main relay's rule, wallet-relay.js `requireCapability`). The chain id is read
+// from the RPC, never from a label; an unreadable RPC keeps the routes closed.
+let rpcIsDevnet = null;
+function requireDevnet(res, what) {
+  if (rpcIsDevnet === null) {
+    try {
+      rpcIsDevnet = Number(require('child_process').execFileSync('cast', ['chain-id', '--rpc-url', RPC], { encoding: 'utf8', stdio: 'pipe', timeout: 30000 }).trim()) === 31337;
+    } catch (e) { /* unreadable: answered 501 now, read again on the next request */ }
+  }
+  if (rpcIsDevnet) return true;
+  res.status(501).json({ code: 'DEVNET_ONLY', error: `${what} is only available on the local devnet (chain 31337) on this relay. Nothing was signed or sent.` });
+  return false;
+}
 function rollupOf(ch) {
   const b = JSON.parse(fs.readFileSync(wc(ch, 'channel_backing.json'), 'utf8'));
   if (!b.rollup) throw new Error('channel has no rollup in channel_backing.json');
@@ -517,6 +533,8 @@ app.use((err, req, res, next) => {
   if (err.type === 'entity.parse.failed') return res.status(400).json({ error: 'invalid JSON: ' + err.message });
   next(err);
 });
+// H5-11: Content-Security-Policy, nosniff, no framing (hosting/wallet/security-headers.js).
+app.use(require('./security-headers').securityHeaders(() => PUBLIC));
 app.use((req, res, next) => {
   res.setHeader('Cross-Origin-Embedder-Policy', 'require-corp');
   res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
@@ -967,6 +985,7 @@ app.post('/api/cosign-burn', (req, res) => {
 });
 
 app.post('/api/deploy-settlement', (req, res) => {
+  if (!requireDevnet(res, 'Deploying a settlement stack from a browser')) return;
   const ch = reqChannel(req);
   withLock(ch, async () => {
     if (fs.existsSync(wc(ch, 'settlement.json'))) {
@@ -998,6 +1017,7 @@ app.get('/api/settlement', (req, res) => {
 // A partial withdrawal is paid on L1 by its base withdrawal proof alone (no settlement-manager
 // submission): prove the payout, publish the validity batch it is anchored at, then pay.
 app.post('/api/pw-finalize', (req, res) => {
+  if (!requireDevnet(res, 'Settling a withdrawal from a browser')) return;
   const ch = reqChannel(req);
   withLock(ch, async () => {
     const live = require('../../api/lib/partial-withdrawal-live');
@@ -1019,6 +1039,7 @@ app.post('/api/pw-finalize', (req, res) => {
 
 // ─── Close lifecycle (close → settle → withdraw → claim) ──────────────────────────────────
 app.post('/api/close', (req, res) => {
+  if (!requireDevnet(res, 'Closing a shared channel')) return;
   const ch = reqChannel(req);
   // Locked + async (was an unlocked sync handler; execFileSync used to serialize implicitly).
   withLock(ch, async () => {
@@ -1032,6 +1053,7 @@ app.post('/api/close', (req, res) => {
   }).catch((e) => { console.error(e.stderr ? String(e.stderr) : (e.message||e)); res.status(500).json({ error: String(e.stderr || e.message || e) }); });
 });
 app.post('/api/settle', (req, res) => {
+  if (!requireDevnet(res, 'Closing a shared channel')) return;
   const ch = reqChannel(req);
   // Locked + async (was an unlocked sync handler; execFileSync used to serialize implicitly).
   withLock(ch, async () => {
@@ -1045,6 +1067,7 @@ app.post('/api/settle', (req, res) => {
   }).catch((e) => { console.error(e.stderr ? String(e.stderr) : (e.message||e)); res.status(500).json({ error: String(e.stderr || e.message || e) }); });
 });
 app.post('/api/withdraw', (req, res) => {
+  if (!requireDevnet(res, 'Closing a shared channel')) return;
   const ch = reqChannel(req);
   // Locked + async (was an unlocked sync handler; execFileSync used to serialize implicitly).
   withLock(ch, async () => {

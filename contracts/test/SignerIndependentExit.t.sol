@@ -287,9 +287,10 @@ contract SignerIndependentExitTest is Test {
             "the close lifecycle has started"
         );
 
+        // Hunt-3 C1: admission needs an attested backing only; finalization asks for a current one.
         vm.prank(address(manager));
-        vm.expectRevert(CloseFundingMaterializer.BackingProofNotAttested.selector);
         materializer.requireSignedHeadBacking(CHANNEL, PRE_BURN_SETTLED, PRE_BURN_TFD);
+        assertFalse(materializer.hasSignedHeadBacking(address(manager), CHANNEL, PRE_BURN_SETTLED, PRE_BURN_TFD, true));
 
         vm.prank(address(manager));
         materializer.requireSignedHeadBacking(CHANNEL, POST_BURN_SETTLED, POST_BURN_TFD);
@@ -342,9 +343,10 @@ contract SignerIndependentExitTest is Test {
         );
 
         manager.requestClose();
+        // Hunt-3 C1: admission needs an attested backing only; finalization asks for a current one.
         vm.prank(address(manager));
-        vm.expectRevert(CloseFundingMaterializer.BackingProofNotAttested.selector);
         materializer.requireSignedHeadBacking(CHANNEL, PRE_BURN_SETTLED, PRE_BURN_TFD);
+        assertFalse(materializer.hasSignedHeadBacking(address(manager), CHANNEL, PRE_BURN_SETTLED, PRE_BURN_TFD, true));
 
         // Even a finalized pre-burn close cannot materialize through the re-anchored proof.
         (uint32[] memory tokens, uint256[] memory amounts) = _twoTokenVector(11, 29);
@@ -425,9 +427,10 @@ contract SignerIndependentExitTest is Test {
         rollup.setHead(5, 5);
         manager.requestClose();
         assertEq(materializer.frozenGeneration(CHANNEL), 2, "a fresh freeze generation");
+        // Hunt-3 C1: admission needs an attested backing only; finalization asks for a current one.
         vm.prank(address(manager));
-        vm.expectRevert(CloseFundingMaterializer.BackingProofNotAttested.selector);
         materializer.requireSignedHeadBacking(CHANNEL, PRE_BURN_SETTLED, PRE_BURN_TFD);
+        assertFalse(materializer.hasSignedHeadBacking(address(manager), CHANNEL, PRE_BURN_SETTLED, PRE_BURN_TFD, true));
         vm.warp(materializer.frozenPostDeadline(CHANNEL) + 1);
         vm.expectRevert(CloseFundingMaterializer.ChannelExitAlreadyFrozen.selector);
         rollup.post(materializer, CHANNEL, 6);
@@ -452,9 +455,10 @@ contract SignerIndependentExitTest is Test {
         rollup.post(materializer, CHANNEL, 4);
         assertEq(materializer.lastPostedBlock(CHANNEL), 4, "journaled while frozen");
         assertFalse(materializer.hasSignedHeadBacking(address(manager), CHANNEL, PRE_BURN_SETTLED, PRE_BURN_TFD, true));
+        // Hunt-3 C1: admission needs an attested backing only; finalization asks for a current one.
         vm.prank(address(manager));
-        vm.expectRevert(CloseFundingMaterializer.BackingProofNotAttested.selector);
         materializer.requireSignedHeadBacking(CHANNEL, PRE_BURN_SETTLED, PRE_BURN_TFD);
+        assertFalse(materializer.hasSignedHeadBacking(address(manager), CHANNEL, PRE_BURN_SETTLED, PRE_BURN_TFD, true));
 
         rollup.rollback(materializer, 4, 3);
         assertEq(materializer.lastPostedBlock(CHANNEL), 3, "rollback works on a frozen channel");
@@ -889,7 +893,7 @@ contract SignerIndependentExitTest is Test {
     function _late(bytes32 previous, bytes32 next, bytes32 nullifier, uint32 token, uint64 amount)
         private view returns (uint256[] memory pi)
     {
-        pi = new uint256[](59);
+        pi = new uint256[](75);
         pi[0] = CHANNEL;
         _putBytes32(pi, 1, CLOSE_DIGEST);
         _putBytes32(pi, 9, manager.finalizedBalanceStateH1());
@@ -900,7 +904,7 @@ contract SignerIndependentExitTest is Test {
         pi[54] = uint160(address(0xB0B));
         pi[55] = token;
         pi[56] = amount >> 32; pi[57] = uint32(amount);
-        pi[58] = 1;
+        pi[66] = 3;
     }
 
     /// The mock backing of this suite exposes the all-zero Balance commitment, so `bytes32(0)`

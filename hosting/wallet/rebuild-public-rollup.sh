@@ -46,6 +46,27 @@ CHAIN_ID=$(cast chain-id --rpc-url "$RPC")
 STATE=$RELAY_HOME/rebuild-$REBUILD_ARCHIVE
 mkdir -p "$STATE"
 
+# hunt-3 H5-08: every marker below ($STATE/configs.done, the late verifier addresses, the rollup's
+# broadcast artifact) says "this step is done", not "done BY THIS BUILD". Re-running the script on a
+# state directory another build started would keep that build's configs and verifiers under this
+# build's binaries: a stale close or cancel config gives a Manager nobody can close. So the state
+# directory records the build that started it (the installed revision, then the sha256 of the
+# config generators and the relay binaries) and a different build stops here. A rebuild after a
+# hotfix needs a new REBUILD_ARCHIVE name (and so a new rollup).
+same_build() { # <file in $STATE> <identity text>
+  if [ -f "$STATE/$1" ]; then
+    if [ "$(cat "$STATE/$1")" != "$2" ]; then
+      log "$STATE was started by another build ($1 differs); its configs and verifiers are not this build's."
+      log "recorded:"; cat "$STATE/$1"; log "this build:"; printf '%s\n' "$2"
+      log "use a new REBUILD_ARCHIVE name for this build"
+      exit 1
+    fi
+  else
+    printf '%s\n' "$2" > "$STATE/$1"
+  fi
+}
+same_build build.revision "$(cat "$REPO/DEPLOYED_REVISION" 2>/dev/null || git -C "$REPO" rev-parse HEAD 2>/dev/null || echo unknown)"
+
 if [ ! -d "$A" ]; then
   log "stopping the relay and archiving the old rollup's state to $A"
   sudo systemctl stop "$RELAY_SERVICE"
@@ -96,6 +117,8 @@ cargo build --release --locked --features authenticated-tail-receive \
   --bin channel_member --bin block_producer_service --bin public_close_prover \
   --bin export_late_incoming_config --bin export_late_deposit_config --bin verify_live_replica \
   > "$STATE/build.log" 2>&1 || { tail -30 "$STATE/build.log"; exit 1; }
+same_build build.sha256 "$( (cd "$STATE/bin" && shasum -a 256 generate_*_fixture) && (cd "$REPO/target/release" && shasum -a 256 \
+  channel_member block_producer_service public_close_prover export_late_incoming_config export_late_deposit_config verify_live_replica) )"
 
 log "exporting the producer's validity configuration"
 CFG=$(node -e 'process.stdout.write(require("./api/lib/validity-deployment").exportedConfig())')

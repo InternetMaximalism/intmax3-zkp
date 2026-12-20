@@ -26,6 +26,7 @@ function makeCli({ binPath, repoRoot, defaultTimeoutMs = 600_000 }) {
           if (err) {
             const e = new Error(String(stderr || err.message || err));
             e.stderr = stderr;
+            e.stdout = stdout;
             e.code = err.code;
             return reject(e);
           }

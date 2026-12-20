@@ -291,3 +291,20 @@ test('a replacement is never refused locally for the pending deadline: the Manag
   await close.onCloseIntentObserved(EVENT, h.ctx);
   assert.deepEqual(h.commands(), ['close']);
 });
+
+// hunt-3 (FIX_R2 item 6): `cancel-close` refuses, before proving, a cancel the Manager already
+// consumed (`CancelCloseReplay`). It is final for that close, like `CloseAlreadyCancelledOnce`.
+test('CancelCloseReplay ends the cancel lane like a spent cancel: only a replacement is left', async () => {
+  const REPLAY = () => cliError('close-timing-refusal: {"code":"CancelCloseReplay","retryAt":null,"observedAt":null,"waitSecs":null}\nerror: replay\n');
+  const h = harness({ run: ({ command, env }) => {
+    if (command === 'cancel-close') throw REPLAY();
+    if (env.CLOSE_REQUIRE_LATEST_HEAD === '1') throw NOT_BACKABLE();
+  } });
+  await close.onCloseIntentObserved(EVENT, h.ctx);
+  assert.deepEqual(h.commands(), ['close', 'cancel-close', 'close']);
+  assert.equal(h.runs[2].env.CLOSE_REQUIRE_LATEST_HEAD, undefined);
+  assert.ok(h.alerts.includes('STALE_CLOSE_CANCEL_SPENT'));
+  // The relay/API helper reports it as a timing refusal with no retry time (409, not a 500).
+  const refusal = require('../../api/lib/close-timing').closeTimingRefusal(REPLAY());
+  assert.deepEqual([refusal.code, refusal.retryAt], ['CancelCloseReplay', null]);
+});

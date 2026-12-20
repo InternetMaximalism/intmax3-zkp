@@ -1068,6 +1068,16 @@ impl ProductionBlockProducer {
                     "off-chain state {offset} does not extend the committed head"
                 )));
             }
+            // SECURITY: the replay-fence head decides which deployment word this channel's next
+            // signing block may seal the chain with (`produce_cosigned_block_with`). A successor
+            // that names another deployment would move that word away from the Rollup's and stall
+            // every later block of every channel.
+            if state.deployment != previous.deployment {
+                return Err(ProductionBlockProducerError::WalletAuthorization(format!(
+                    "off-chain state {offset} names deployment {}, its committed head names {}",
+                    state.deployment, previous.deployment
+                )));
+            }
             let expected_epoch = previous.epoch.checked_add(1).ok_or_else(|| {
                 ProductionBlockProducerError::WalletAuthorization(
                     "channel epoch overflow".to_string(),

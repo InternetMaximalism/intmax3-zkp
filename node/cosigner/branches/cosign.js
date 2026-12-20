@@ -90,7 +90,7 @@ async function handleInterChannel(event, ctx) {
       : null;
     return { ok: true, status: 200, body: { sourceHead: result.aHead || result, destSnapshot: result.bSnapshot || null, ...(credit ? { credit } : {}) } };
   } catch (e) {
-    if (!invocationStarted) {
+    if (!invocationStarted || refusedBeforeSignature(e)) {
       if (reservedNonce != null) store.releaseOutgoingBaseNonce(reservedNonce, actionId);
       store.releaseAction(actionId); // no signature exists — retry is safe
     } else {
@@ -101,6 +101,16 @@ async function handleInterChannel(event, ctx) {
     }
     return { ok: false, status: 500, body: { error: String(e.stderr || e.message || e) } };
   }
+}
+
+// H4-05: the one child outcome that PROVES no signature exists: the CLI exited with a status and
+// its own pre-sign gate says it refused "before signature release" (no verified exit kit for the
+// successor; src/bin/channel_member.rs `require_prepared_exit_kit`). Keeping the base-nonce fence
+// for it stopped every later debit of the channel for good, since the nonce only advances when a
+// debit succeeds. Every other failure after the child started stays ambiguous and keeps both fences.
+function refusedBeforeSignature(e) {
+  return !!e && typeof e.code === 'number'
+    && /SIGNER-INDEPENDENT EXIT REQUIRED: refusing [^\n]* before signature release/.test(String(e.stderr || e.message || ''));
 }
 
 // Fetch the daemon's authoritative live base nonce (served by /base-head → liveBaseHead) so the CLI
@@ -162,7 +172,7 @@ async function handleCosignBurn(event, ctx) {
     log.info({ event: 'COSIGN_OK', branch: BRANCHES.PEER_BURN_REQUEST, channel: ch.id, actionId });
     return { ok: true, status: 200, body: { state: cosigned, ticket } };
   } catch (e) {
-    if (!invocationStarted) {
+    if (!invocationStarted || refusedBeforeSignature(e)) {
       if (reservedNonce != null) store.releaseOutgoingBaseNonce(reservedNonce, actionId);
       store.releaseAction(actionId);
     } else {

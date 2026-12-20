@@ -48,10 +48,10 @@ test('completed deposit and new deposit in one millisecond retain distinct ticke
   const originalNow = Date.now;
   Date.now = () => 123456;
   try {
-    const first = await request('/', { type: 'deposit', amount: '1', depositor: 'alice', txHash: hash('a') });
+    const first = await request('/', { type: 'deposit', amount: '1', depositor: '0x' + 'a1'.repeat(20), txHash: hash('a') });
     assert.equal(first.status, 200);
     first.value.status = 'import_done';
-    const second = await request('/', { type: 'deposit', amount: '2', depositor: 'alice', txHash: hash('b') });
+    const second = await request('/', { type: 'deposit', amount: '2', depositor: '0x' + 'a1'.repeat(20), txHash: hash('b') });
     assert.equal(second.status, 200);
     assert.notEqual(first.value.id, second.value.id);
     assert.equal(journal.length, 2);
@@ -69,4 +69,20 @@ test('import only completes the ticket for its transaction, with case-insensitiv
   assert.equal((await request('/import', { recipientSlot: 0, txHash: hash('a') })).status, 200);
   assert.equal(journal[0].status, 'import_done');
   assert.ok(journal[0].steps.import.completedAt);
+});
+
+// hunt-3 H5-11: the API stores a deposit ticket under the relay ticket store's rules.
+test('a deposit ticket with a field of another shape is refused and nothing is stored', async () => {
+  const journal = [];
+  const request = loadRoute('tickets', journal);
+  const good = { type: 'deposit', amount: '1000', depositor: '0x' + 'a1'.repeat(20), txHash: hash('c'), recipientSlot: 3 };
+  for (const bad of [{ amount: '<img src=x onerror=alert(1)>' }, { amount: '1e18' }, { amount: -1 }, { depositor: 'alice' }, { depositor: ['0x' + 'a1'.repeat(20)] },
+    { txHash: '<script>' }, { txHash: hash('c') + '00' }, { recipientSlot: '<i>' }, { recipientSlot: -1 }]) {
+    const result = await request('/', { ...good, ...bad });
+    assert.equal(result.status, 400, JSON.stringify(bad));
+  }
+  assert.equal(journal.length, 0);
+  const stored = await request('/', good);
+  assert.equal(stored.status, 200);
+  assert.deepEqual(stored.value.params, { amount: '1000', depositor: good.depositor, recipientSlot: 3, txHash: good.txHash });
 });

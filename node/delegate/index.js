@@ -327,6 +327,9 @@ async function main() {
   }
   await wallet.initialize(cfg.wasmThreads);
   wallet.keygen(seed);
+  // hunt-3 H1-C3: from this daemon's OWN configuration, before any head is imported: the session
+  // then refuses a head of another chain or Rollup instead of pinning whichever it sees first.
+  wallet.setDeployment({ chainId: cfg.chainId, rollup: account.rollup });
   log.info({ event: 'KEYGEN_OK', channel: account.id, slot: account.slot });
 
   // requestCloseAsParticipant must be signed by the exact recipient committed in the signed slot

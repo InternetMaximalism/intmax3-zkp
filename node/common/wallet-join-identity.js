@@ -38,4 +38,44 @@ function assertJoinIdentity(snapshot, contribution, deploying) {
   }
   fail('SETTLEMENT_DEPLOYING', `Channel ${channel} is registering its settlement contract on L1 right now, so new members are paused until it finishes. Retry Join in a few minutes; nothing was changed.`);
 }
-module.exports = { assertJoinIdentity };
+
+// J1-05 / E3-08 (exit-address squatting). A join names the L1 address its slot is paid at
+// (`recipient`), and deposits made from that address are credited to that slot. Without proof,
+// the first caller naming an address took every deposit made from it and locked its owner out.
+// A join therefore carries an EIP-191 `personal_sign` by `recipient` over this fixed text, which
+// names the deployment (chain id, rollup), the channel and the joining channel key, so a
+// signature made for one join is good for nothing else. The page builds the same text
+// (wallet-live.html `joinProofMessage`; node/test/relay-join-proof.test.js compares the two).
+function joinProofMessage({ chainId, rollup, channel, pkG }) {
+  if (!Number.isSafeInteger(Number(chainId)) || Number(chainId) <= 0) throw new Error('join proof: chain id');
+  if (!/^0x[0-9a-fA-F]{40}$/.test(String(rollup))) throw new Error('join proof: rollup address');
+  if (!Number.isSafeInteger(Number(channel)) || Number(channel) <= 0) throw new Error('join proof: channel');
+  if (!/^0x[0-9a-fA-F]{64}$/.test(String(pkG))) throw new Error('join proof: channel key');
+  return [
+    'INTMAX3 channel join',
+    'I control this address and join the channel below with it as my exit address.',
+    'chain id: ' + Number(chainId),
+    'rollup: ' + String(rollup).toLowerCase(),
+    'channel: ' + Number(channel),
+    'channel key: ' + String(pkG).toLowerCase(),
+  ].join('\n');
+}
+// Throws 403 JOIN_PROOF_REQUIRED unless `signature` is `contribution.recipient`'s personal_sign
+// over the text for (`deployment`, `contribution.pkG`). `deployment` = { chainId, rollup, channel }
+// as THIS host knows them, never values from the request.
+function assertJoinProof(deployment, contribution, signature) {
+  const fail = (message) => { throw Object.assign(new Error(message + ' Nothing was changed.'), { status: 403, code: 'JOIN_PROOF_REQUIRED' }); };
+  const recipient = String((contribution && contribution.recipient) || '');
+  if (!/^0x[0-9a-fA-F]{40}$/.test(recipient)) fail('The join names no L1 exit address.');
+  if (typeof signature !== 'string' || !/^0x[0-9a-fA-F]{130}$/.test(signature)) {
+    fail(`Joining with exit address ${recipient} needs a wallet signature (personal_sign) by that address over the join text.`);
+  }
+  let signer;
+  try {
+    signer = require('ethers').verifyMessage(joinProofMessage({ ...deployment, pkG: contribution.pkG }), signature);
+  } catch (e) { fail(`The join signature is not valid: ${String((e && e.message) || e).split('\n')[0].slice(0, 200)}.`); }
+  if (signer.toLowerCase() !== recipient.toLowerCase()) {
+    fail(`The join signature was made by ${signer}, not by the exit address ${recipient} it names.`);
+  }
+}
+module.exports = { assertJoinIdentity, joinProofMessage, assertJoinProof };

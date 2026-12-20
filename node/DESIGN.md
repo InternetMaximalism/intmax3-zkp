@@ -121,8 +121,10 @@ Both programs build on the same modules.
   conventions as the relay (`INTMAX_CHANNEL`, `CLOSE_*`, `CLAIM_*`, `PW_RECIPIENT`,
   `POST_CLOSE_SOURCE_TX`). Co-signer only.
 - `wallet.js` — WASM session wrapper (`wallet_*`). Delegate only. Holds secrets in memory; never
-  serializes private key material. Withdrawal claims are proved and self-verified inside WASM; only
-  the public descriptor and MLE/WHIR proof cross into JavaScript.
+  serializes private key material, with one exception: the withdrawal-claim circuit does not fit
+  WASM, so `withdrawalClaim` exports a claim delegation (slot view + the slot's Regev key pair) to
+  `claim-prover.js`, which runs `channel_member prove-claim-delegation` on this host from a 0600
+  file removed when the prover exits. Only the public descriptor and MLE/WHIR proof come back.
 - `store.js` — durable JSON state per channel (cursor, tickets, pending intents, seen-nonce sets,
   alert log). Crash-safe (write-tmp-then-rename). The co-signer's authoritative channel state stays
   in `cli_state.json` (owned by the CLI); `store.js` holds only loop/orchestration metadata.
@@ -214,7 +216,9 @@ Secrets (deposit key, delegate seed, and the `account.recipient` EVM key used on
 with the repo's key-handling rules. The last is `INTMAX_DELEGATE_L1_PRIVATE_KEY`; startup rejects a
 configured key whose address differs from the signed recipient.
 
-The signing HTTP service binds `127.0.0.1` by default and caps request bodies at 1 MiB. Binding
+The signing HTTP service binds `127.0.0.1` by default and caps request bodies at 1 MiB. Every POST
+must be `Content-Type: application/json` (415 otherwise), so a browser on the signer's host cannot
+reach a signing route with a preflight-free cross-origin POST. Binding
 `cosignerHost` to any non-loopback address is fail-closed unless
 `INTMAX_COSIGNER_BEARER_TOKEN` is at least 32 characters; delegates use the same environment
 variable. A remote deployment must additionally protect that bearer in transit with TLS, a VPN,

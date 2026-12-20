@@ -29,6 +29,13 @@ function matchCosignerRoute(url) {
   return String(url || '').replace(/\?.*$/, '').match(COSIGNER_ROUTE_RE);
 }
 
+// H5-11: every POST route signs. A browser can send a cross-origin POST without a preflight only
+// with a "simple" content type (text/plain, form encodings), so requiring application/json keeps
+// a page open on the signer's host from reaching the loopback listener (the delegate daemon's rule).
+function jsonContentType(value) {
+  return /^application\/json(?:\s*;|$)/i.test(String(value || ''));
+}
+
 function isLoopbackHost(host) {
   const normalized = String(host || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
   return normalized === '127.0.0.1' || normalized === '::1' || normalized === 'localhost';
@@ -238,6 +245,11 @@ async function main() {
       req.resume();
       return;
     }
+    if (expectedMethod === 'POST' && !jsonContentType(req.headers['content-type'])) {
+      res.writeHead(415).end(JSON.stringify({ error: 'content-type must be application/json' }));
+      req.resume();
+      return;
+    }
     const declaredLength = Number(req.headers['content-length']);
     if (Number.isFinite(declaredLength) && declaredLength > httpSecurity.maxBodyBytes) {
       res.writeHead(413).end(JSON.stringify({ error: 'request body too large' }));
@@ -417,6 +429,7 @@ module.exports = {
   isLoopbackHost,
   resolveHttpSecurity,
   bearerAuthorized,
+  jsonContentType,
   propagateExistingChainSafetyHalt,
   createChainReadiness,
   startAfterInitialChainPoll,

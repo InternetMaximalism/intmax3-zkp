@@ -27,6 +27,7 @@ function harness() {
   const wc = (ch, name) => path.join(work, `ch${ch}`, name);
   const readJson = file => JSON.parse(fs.readFileSync(file, 'utf8'));
   const writeJson = (file, value) => {
+    if (cliMock.failHandoffWrite && /\.handoff\.json$/.test(file)) throw new Error('ENOSPC: handoff not written');
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, JSON.stringify(value));
   };
@@ -49,6 +50,14 @@ function harness() {
     // What the destination's signer reads on L1: is the source block posted?
     posted: false,
     creditRefusals: {}, // tx stem -> Error: a refusal of that credit that is NOT "not posted yet"
+    // The periodic sweep's one cheap L1 read (H5-06): the Rollup's posted block count.
+    RPC: 'http://rpc.invalid', rollupOf: () => `0x${'11'.repeat(20)}`, l1Block: 0, l1Reads: 0,
+    sh(bin, args) {
+      assert.deepEqual([bin, args[0], args[2]], ['cast', 'call', 'blockNumber()(uint64)']);
+      cliMock.l1Reads += 1;
+      if (cliMock.l1Block === null) throw new Error('rpc down');
+      return `${cliMock.l1Block}\n`;
+    },
     cli(ch, args, env) {
       if (args[0] === 'recover-inter-transfers') { calls.recover = (calls.recover || 0) + 1; return; }
       if (args[0] === 'cosign-inter-credit') {
@@ -56,7 +65,8 @@ function harness() {
         assert.equal(ch, 8);
         assert.ok(flushed.includes(8), 'the destination flushes its own pending work before it signs a credit');
         assert.match(args[1], /^pending_inter_credits\/[0-9a-f]{64}\.json$/);
-        assert.ok(args.includes('--source-block=1'), 'the producer receipt names the block for the L1 read');
+        assert.equal(args.some(a => a.startsWith('--source-block')), false, 'the signer reads the kit\'s own anchor block');
+        calls.creditArgs = args;
         assert.equal(env && env.INTMAX_SIGNER_PRODUCER_JOURNAL, 'journal.json');
         calls.credit += 1;
         events.push('credit');
@@ -65,6 +75,7 @@ function harness() {
         if (!cliMock.posted) {
           throw Object.assign(new Error('Command failed'), {
             status: 3,
+            ...(cliMock.pendingCause ? { stdout: `noise\n${JSON.stringify({ applied: false, pending: true, cause: cliMock.pendingCause, reason: `why ${cliMock.pendingCause}` })}\n` } : {}),
             stderr: 'inter-channel credit not applied yet (nothing signed, nothing written): CREDIT SOURCE NOT POSTED: the Rollup records no signed head for block 1',
           });
         }
@@ -111,7 +122,16 @@ function harness() {
     exports: {
       publishLater: (ch, why) => { publishCalls.push({ ch, why }); return Promise.resolve(null); },
       publishPending: () => null,
+      sourceValidityDirs: () => cliMock.validityDirs || [],
     },
+  };
+
+  // The standby shipments (same lazy require as wallet-l1 above).
+  const replicaCalls = [];
+  const replicaPath = path.resolve(__dirname, '../../api/lib/live-replica.js');
+  require.cache[replicaPath] = {
+    id: replicaPath, filename: replicaPath, loaded: true,
+    exports: { replicate: (ch, why) => { replicaCalls.push({ ch, why }); return Promise.resolve({ skipped: 'test' }); } },
   };
 
   const originalLoad = Module._load;
@@ -245,7 +265,7 @@ function harness() {
   }
 
   return {
-    work, calls, publishCalls, events, flushed, wc, writeJson, readJson, body, bodyFor, requestId, requestIdOf,
+    work, calls, publishCalls, replicaCalls, events, flushed, wc, writeJson, readJson, body, bodyFor, requestId, requestIdOf,
     invoke, receive, lib, cliMock, packagePath, handoffPath, signedButNotAdmitted,
     flushPublishedHeadState,
   };
@@ -541,4 +561,161 @@ test('a prepared operation signed by the single-command build still finishes its
   assert.equal(h.readJson(h.wc(8, 'incoming_inter_transfer_recovery.json')).producerRequestId, h.requestId);
   await h.invoke();
   assert.equal(h.calls.legacyReceive, 2, 'subsequent HTTP retry uses the completed operation');
+});
+
+// ── hunt-3 H5-01 / H5-02 / H5-06 ───────────────────────────────────────────────────────────────
+
+test('H5-01: a descriptor txHash that is not 0x + 64 hex is refused before anything is signed', async t => {
+  const h = harness(); cleanup(t, h);
+  for (const txHash of ['ab'.repeat(32), `0x${'ab'.repeat(31)}`, undefined, 7]) {
+    const r = await h.invoke(h.bodyFor('after', txHash));
+    assert.equal(r.statusCode, 400, String(txHash));
+    assert.match(r.body.error, /txHash must be 0x \+ 64 hex/);
+  }
+  assert.deepEqual([h.calls.cli, h.calls.post, h.calls.settle], [0, 0, 0]);
+  assert.equal(fs.existsSync(h.wc(7, 'inter_operation.json')), false, 'no operation was recorded');
+  // The channel is not wedged: a well-formed send goes through.
+  assert.equal((await h.invoke()).statusCode, 200);
+});
+
+test('H5-01: a handoff that cannot be written does not leave the source operation prepared', async t => {
+  const h = harness(); cleanup(t, h);
+  h.cliMock.failHandoffWrite = true;
+  const sent = await h.invoke();
+  assert.equal(sent.statusCode, 200);
+  assert.equal(h.readJson(h.wc(7, 'inter_operation.json')).status, 'completed');
+  assert.equal(h.lib.pendingInterTransfer(7), null, 'the source channel can send again');
+  assert.equal(fs.existsSync(h.handoffPath(TX)), false);
+  assert.deepEqual(h.lib.pendingInterCredits(8).map(c => c.status), ['awaiting_source'], 'the credit is kept and visible');
+  h.cliMock.failHandoffWrite = false;
+  assert.equal((await h.invoke(h.bodyFor('after-2', TX2))).statusCode, 200, 'a different transfer is not answered 409');
+});
+
+test('H5-02: the admission hook refuses a NEW debit before anything is proposed, never a retry of a signed one', async t => {
+  const h = harness(); cleanup(t, h);
+  let asked = 0;
+  const hooks = { admitNewTransfer: async (ch) => { asked += 1; assert.equal(ch, 7); return { status: 429, body: { code: 'PUBLICATION_BACKLOG' } }; } };
+  const refused = await h.lib.interChannelSend(7, h.body, hooks);
+  assert.deepEqual([refused.status, refused.body.code, asked], [429, 'PUBLICATION_BACKLOG', 1]);
+  assert.deepEqual([h.calls.cli, h.calls.post], [0, 0]);
+  assert.equal(fs.existsSync(h.wc(7, 'inter_operation.json')), false);
+  assert.equal(fs.existsSync(h.wc(7, 'inter_descriptor.json')), false);
+  // A signed-but-not-admitted transfer resumes, and a completed one is answered, without asking.
+  h.signedButNotAdmitted();
+  assert.equal((await h.lib.interChannelSend(7, h.body, hooks)).status, 200);
+  assert.equal((await h.lib.interChannelSend(7, h.body, hooks)).status, 200);
+  assert.equal(asked, 1);
+});
+
+test('H5-06: the sweep starts no CLI below the source block, reads L1 once, and backs a failed credit off', async t => {
+  const h = harness(); cleanup(t, h);
+  await h.invoke();
+  await h.invoke(h.bodyFor('after-2', TX2));
+  const creditsBefore = h.calls.credit; // the sends' own immediate attempts (not posted: exit 3)
+  assert.equal(h.readJson(h.handoffPath(TX)).attempts, 2, 'one attempt after each of the two publications');
+  // The Rollup is below the source block (1): two pending credits, ONE read, no CLI run.
+  h.cliMock.l1Block = 0;
+  let results = await h.lib.completePendingInterCredits(8, { sweep: true });
+  assert.deepEqual(results.map(r => r.status), ['awaiting_post', 'awaiting_post']);
+  assert.deepEqual([h.cliMock.l1Reads, h.calls.credit - creditsBefore], [1, 0]);
+  // An unreadable Rollup: no CLI run either.
+  h.cliMock.l1Block = null;
+  results = await h.lib.completePendingInterCredits(8, { sweep: true });
+  assert.match(results[0].reason, /could not be read/);
+  assert.equal(h.calls.credit - creditsBefore, 0);
+  // The block is there, but each credit's retry time (set by its failed attempt) is not: no CLI.
+  h.cliMock.l1Block = 1;
+  const handoff = h.readJson(h.handoffPath(TX));
+  assert.ok(handoff.nextAttemptAt > Date.now() && handoff.nextAttemptAt <= Date.now() + 60000);
+  results = await h.lib.completePendingInterCredits(8, { sweep: true });
+  assert.match(results[0].reason, /next attempt at/);
+  assert.equal(h.calls.credit - creditsBefore, 0);
+  // The delay doubles with every failed attempt and stops at one hour.
+  for (const [attempts, expected] of [[1, 60000], [2, 120000], [40, 3600000]]) {
+    h.writeJson(h.handoffPath(TX), { ...handoff, attempts, nextAttemptAt: 0 });
+    h.writeJson(h.handoffPath(TX2), { ...h.readJson(h.handoffPath(TX2)), nextAttemptAt: Date.now() + 3600000 });
+    const before = Date.now();
+    await h.lib.completePendingInterCredits(8, { sweep: true }); // source "posted" per the count, the signer still says no
+    const after = h.readJson(h.handoffPath(TX));
+    assert.equal(after.attempts, attempts + 1);
+    assert.ok(after.nextAttemptAt >= before + expected && after.nextAttemptAt <= Date.now() + expected, `attempt ${attempts}`);
+  }
+  assert.equal(h.calls.credit - creditsBefore, 3, 'only the credit that was due ran');
+  // An explicit import (the hook after a publication, POST /receive) is never delayed.
+  h.cliMock.posted = true;
+  const imported = await h.receive();
+  assert.deepEqual(imported.body.results.map(x => x.status), ['imported', 'imported']);
+});
+
+// ── hunt-3 H2-06 ───────────────────────────────────────────────────────────────────────────────
+test('H2-06: the destination\'s pending credit is shipped to its standby right after phase 1', async t => {
+  const h = harness(); cleanup(t, h);
+  await h.invoke();
+  const shipped = h.replicaCalls.map(c => `${c.ch}:${c.why}`);
+  assert.ok(shipped.includes('8:pending inter-channel credit'), shipped.join(', '));
+  assert.ok(shipped.indexOf('8:pending inter-channel credit') <= shipped.indexOf('7:inter-channel debit'));
+  // A crash-resumed send ships it too.
+  const r = harness(); cleanup(t, r);
+  r.signedButNotAdmitted();
+  await r.invoke();
+  assert.ok(r.replicaCalls.some(c => c.ch === 8 && c.why === 'pending inter-channel credit'));
+});
+
+test('H2-06: an applied credit whose handoff outlived a crash is finished, not reported package_missing, after a later credit', async t => {
+  const h = harness(); cleanup(t, h);
+  await h.invoke();
+  await h.invoke(h.bodyFor('after-2', TX2));
+  // T1: the signer applied it (package removed) and the host died before the handoff was removed.
+  const handoff1 = h.readJson(h.handoffPath(TX));
+  h.writeJson(h.handoffPath(TX), { ...handoff1, importStartedAt: Date.now() });
+  fs.rmSync(h.packagePath(TX));
+  // T2 is imported afterwards: the one-entry recovery sidecar now names T2.
+  h.cliMock.posted = true;
+  const results = (await h.receive()).body.results;
+  assert.deepEqual(results.map(x => [x.txHash, x.status]).sort(), [[TX, 'imported'], [TX2, 'imported']].sort());
+  assert.deepEqual(h.lib.pendingInterCredits(8), []);
+});
+
+test('H2-06: a package removed by hand after a refused attempt is still reported package_missing', async t => {
+  const h = harness(); cleanup(t, h);
+  await h.invoke(); // its own attempt found the block not posted (exit 3): no attempt is open
+  assert.equal(h.readJson(h.handoffPath(TX)).importStartedAt, null);
+  fs.rmSync(h.packagePath(TX));
+  const results = (await h.receive()).body.results;
+  assert.deepEqual(results.map(x => x.status), ['package_missing']);
+  assert.ok(fs.existsSync(h.handoffPath(TX)));
+});
+
+// ── subjective finality (owner decision 2026-12-19, FIX_R2 "for JS") ───────────────────────────
+test('the import shows the destination\'s signer this host\'s publication directories', async t => {
+  const h = harness(); cleanup(t, h);
+  h.cliMock.validityDirs = ['/da/wallet-validity-0xaa', '/da/wallet-validity-0xbb'];
+  await h.invoke();
+  assert.deepEqual(h.calls.creditArgs.slice(2), ['--source-validity=/da/wallet-validity-0xaa', '--source-validity=/da/wallet-validity-0xbb']);
+  // None here (a source published by another host): the command runs without the flag.
+  h.cliMock.validityDirs = [];
+  await h.receive();
+  assert.equal(h.calls.creditArgs.length, 2);
+});
+
+test('exit 3 is retried later whatever its cause; the cause is kept, and an unreadable L1 is an ERROR', async t => {
+  const h = harness(); cleanup(t, h);
+  h.writeJson(h.wc(7, 'cli_state.json'), {}); // the source is served here
+  const errors = [];
+  const original = console.error; console.error = (line) => errors.push(String(line));
+  t.after(() => { console.error = original; });
+  h.cliMock.pendingCause = 'source_not_final';
+  await h.invoke();
+  let [result] = (await h.receive()).body.results;
+  assert.deepEqual([result.status, result.cause, result.reason], ['awaiting_post', 'source_not_final', 'why source_not_final']);
+  assert.equal(h.readJson(h.handoffPath(TX)).lastCause, 'source_not_final');
+  assert.ok(h.publishCalls.some(p => p.ch === 7 && /waits for this block/.test(p.why)), 'the source\'s publication (post, then finalize) is started');
+  assert.equal(errors.some(line => /ERROR/.test(line)), false);
+  h.cliMock.pendingCause = 'l1_unreadable';
+  [result] = (await h.receive()).body.results;
+  assert.deepEqual([result.status, result.cause], ['awaiting_post', 'l1_unreadable']);
+  assert.ok(errors.some(line => /\[inter\] ERROR channel 8: credit 0xab.*cannot read L1.*why l1_unreadable/.test(line)), errors.join('|'));
+  assert.ok(fs.existsSync(h.packagePath(TX)) && fs.existsSync(h.handoffPath(TX)), 'nothing is dropped');
+  h.cliMock.pendingCause = null; h.cliMock.posted = true;
+  assert.deepEqual((await h.receive()).body.results.map(x => x.status), ['imported']);
 });

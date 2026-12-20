@@ -101,7 +101,8 @@ const MANAGER_CLAIM_ABI = [
       { name: 'amount', type: 'uint256', indexed: false },
     ],
   },
-  { type: 'function', name: 'channelId', stateMutability: 'view', inputs: [], outputs: [{ type: 'uint32' }] },
+  // `bytes4 public immutable channelId`: a uint32 fragment decodes the left-aligned word as 0.
+  { type: 'function', name: 'channelId', stateMutability: 'view', inputs: [], outputs: [{ type: 'bytes4' }] },
   { type: 'function', name: 'channelStatus', stateMutability: 'view', inputs: [], outputs: [{ type: 'uint8' }] },
   { type: 'function', name: 'finalizedCloseIntentDigest', stateMutability: 'view', inputs: [], outputs: [{ type: 'bytes32' }] },
   { type: 'function', name: 'finalizedChannelStateDigest', stateMutability: 'view', inputs: [], outputs: [{ type: 'bytes32' }] },
@@ -225,8 +226,17 @@ function boundedCanonicalBytes(value, label, maxBytes) {
   return canonicalBytes(value, label);
 }
 
+// Value equality, independent of object key order: a proof that passed through a JSON value map
+// (the claim artifact does) arrives with its keys sorted.
+function sortedJson(value) {
+  if (Array.isArray(value)) return `[${value.map(sortedJson).join(',')}]`;
+  if (value && typeof value === 'object') {
+    return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${sortedJson(value[key])}`).join(',')}}`;
+  }
+  return JSON.stringify(value);
+}
 function sameJson(left, right) {
-  return JSON.stringify(left) === JSON.stringify(right);
+  return sortedJson(left) === sortedJson(right);
 }
 
 function normalizeExt3(value, label) {

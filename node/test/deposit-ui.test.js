@@ -49,6 +49,7 @@ const EXPORTS = [
   'depositableTokens',
   'padHex', 'encodeDepositCall', 'encodeApproveCall', 'encodeAllowanceCall',
   'decodeUint256Word', 'allowanceSufficient', 'parseConfirmationProgress',
+  'MAX_ACCEPTED_DEPOSIT_FEE_WEI', 'assertAcceptedDepositFee',
 ];
 
 function loadRegion() {
@@ -394,4 +395,24 @@ test('the import request body stays exactly { recipientSlot, txHash }', () => {
       assert.ok(!c.includes(banned), 'import-deposit body must not carry ' + banned + ': ' + c);
     }
   }
+});
+
+// ── hunt-3 H5-09: a bound on the deposit fee the page pays ─────────────────────────────────────
+test('H5-09: a deposit fee above 0.01 ETH is refused with the fee shown; the bound itself is paid', () => {
+  assert.strictEqual(M.MAX_ACCEPTED_DEPOSIT_FEE_WEI, 10n ** 16n);
+  assert.strictEqual(M.assertAcceptedDepositFee(0n), 0n);
+  assert.strictEqual(M.assertAcceptedDepositFee(10n ** 15n), 10n ** 15n, 'the deployed 0.001 ETH fee');
+  assert.strictEqual(M.assertAcceptedDepositFee(10n ** 16n), 10n ** 16n);
+  assert.throws(() => M.assertAcceptedDepositFee(10n ** 16n + 1n), /deposit fee of 0\.010000000000000001 ETH, above the 0\.01 ETH this wallet accepts\. Nothing was sent/);
+  assert.throws(() => M.assertAcceptedDepositFee(10n ** 18n), /deposit fee of 1\.0 ETH/);
+  for (const bad of [null, undefined, '1', 1, -1n]) assert.throws(() => M.assertAcceptedDepositFee(bad), /not read as an amount/);
+});
+
+test('H5-09: the fee is checked before an approve and again where msg.value is built', () => {
+  const html = fs.readFileSync(HTML, 'utf8');
+  const early = html.indexOf('assertAcceptedDepositFee(await readDepositFee(walletProvider, info.rollup));');
+  const approve = html.indexOf("data: encodeApproveCall(spender, amountBase)");
+  const late = html.indexOf('const depositFee = assertAcceptedDepositFee(await readDepositFee(walletProvider, info.rollup));');
+  assert.ok(early > 0 && approve > early && late > approve, `${early} < ${approve} < ${late}`);
+  assert.strictEqual(html.split('await readDepositFee(walletProvider, info.rollup)').length - 1, 2, 'no unchecked fee read feeds a payment');
 });

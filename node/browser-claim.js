@@ -254,6 +254,24 @@ function acceptedEventMatches(args, claim) {
     && Number(args.tokenIndex) === Number(claim.tokenIndex);
 }
 
+// Public RPC providers cap the block span of one eth_getLogs call (the rehearsal proxy refuses
+// more than 2000 blocks), and the scan starts at the manager's activation block.
+const LOG_SPAN_BLOCKS = (() => {
+  const span = Number(process.env.INTMAX_LOG_SPAN_BLOCKS || 1000);
+  if (!Number.isSafeInteger(span) || span < 1) throw new Error('INTMAX_LOG_SPAN_BLOCKS must be a positive integer');
+  return span;
+})();
+async function getLogsInSpans(provider, filter) {
+  const logs = [];
+  for (let from = filter.fromBlock; from <= filter.toBlock; from += LOG_SPAN_BLOCKS) {
+    // eslint-disable-next-line no-await-in-loop
+    logs.push(...await provider.getLogs({
+      ...filter, fromBlock: from, toBlock: Math.min(filter.toBlock, from + LOG_SPAN_BLOCKS - 1),
+    }));
+  }
+  return logs;
+}
+
 class BrowserClaimCoordinator {
   constructor({ rpcUrl, authority, provider, contractFactory } = {}) {
     if (!authority || typeof authority !== 'object') throw new Error('browser claim authority is required');
@@ -449,7 +467,7 @@ class BrowserClaimCoordinator {
     const topics = MANAGER_INTERFACE.encodeFilterTopics('WithdrawalClaimAccepted', [
       claim.closeIntentDigest, claim.withdrawalNullifier, claim.memberPkG,
     ]);
-    const logs = await this.provider.getLogs({
+    const logs = await getLogsInSpans(this.provider, {
       address: this.authority.manager,
       topics,
       fromBlock: this.authority.startBlock,
@@ -486,7 +504,7 @@ class BrowserClaimCoordinator {
       claim.recipient,
       claim.tokenIndex,
     ]);
-    const logs = await this.provider.getLogs({
+    const logs = await getLogsInSpans(this.provider, {
       address: this.authority.manager,
       topics,
       fromBlock: this.authority.startBlock,
@@ -783,6 +801,7 @@ module.exports = {
   NULLIFIER_PAYOUT_FUNCTION,
   SUBMIT_WITHDRAWAL_CLAIM_SELECTOR,
   browserClaimOperationId,
+  getLogsInSpans,
   canonicalAddress,
   canonicalTokenSlot,
   validateExactTransaction,

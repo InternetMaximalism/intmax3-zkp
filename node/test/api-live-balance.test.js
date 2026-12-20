@@ -20,6 +20,9 @@ process.env.INTMAX_WORK_DIR = work;
 delete process.env.BLOCK_PRODUCER_JOURNAL;
 delete process.env.LIVE_BALANCE_ROOT;
 delete process.env.VALIDITY_SNAPSHOT;
+// H1-C1: the launcher always pins the daemon to a deployment; this suite runs as the local devnet.
+process.env.L1_CHAIN_ID = '31337';
+process.env.L1_ROLLUP = '0x' + '00'.repeat(20);
 
 const producer = require('../../api/lib/block-producer');
 
@@ -28,8 +31,15 @@ const producer = require('../../api/lib/block-producer');
 test.after(() => producer.stop());
 
 const missing = !fs.existsSync(bin);
+// A daemon built before the two deployment flags were accepted without --validity-snapshot exits
+// at argument parsing: rebuild it (the launcher never starts an unpinned daemon).
+const stale = !missing && (() => {
+  const probe = require('node:child_process').spawnSync(bin, ['--journal', path.join(work, 'probe.json'), '--supported-user-counts', '2',
+    '--l1-chain-id', '31337', '--l1-rollup', '0x' + '00'.repeat(20)], { input: '', encoding: 'utf8', timeout: 20000 });
+  return probe.status === 2 && /validity.snapshot/i.test(String(probe.stderr));
+})();
 
-test('live-balance daemon surface (real binary)', { skip: missing && 'release daemon binary not built' }, async t => {
+test('live-balance daemon surface (real binary)', { skip: (missing && 'release daemon binary not built') || (stale && 'release daemon binary predates the deployment flags without --validity-snapshot (H1-C1): rebuild it') }, async t => {
   await t.test('unknown channel fails closed before any state exists', async () => {
     await assert.rejects(producer.liveStatus(7), /live_snapshot|does not exist/);
   });

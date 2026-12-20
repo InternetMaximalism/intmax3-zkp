@@ -31,7 +31,8 @@ function writeTickets(ch, tickets) {
 }
 
 function findActiveTicket(ch, type) {
-  return readTickets(ch).find(t => t.type === type && t.status !== TERMINAL[type]);
+  // `abandoned`: a burn refused before it committed (burn-operation.js); it holds nothing.
+  return readTickets(ch).find(t => t.type === type && t.status !== TERMINAL[type] && t.status !== 'abandoned');
 }
 
 function upsertTicket(ch, ticket) {
