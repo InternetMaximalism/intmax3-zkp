@@ -18,7 +18,10 @@
 
 use std::sync::{Arc, OnceLock};
 
-use plonky2::plonk::{circuit_data::VerifierCircuitData, proof::ProofWithPublicInputs};
+use plonky2::plonk::{
+    circuit_data::{VerifierCircuitData, VerifierOnlyCircuitData},
+    proof::ProofWithPublicInputs,
+};
 use rand::SeedableRng as _;
 use rand010::Rng;
 use serde::{Deserialize, Serialize};
@@ -481,6 +484,28 @@ pub fn default_settled_tx_accumulator() -> IncrementalMerkleTree<Bytes32> {
 /// The plaintext native balance is hidden inside `balanceProof.PI.private_commitment`, so the
 /// amount-equivalence `Σ enc_balances == channel_fund == attested balance` is NOT re-checked here —
 /// it is enforced by the in-channel E-1/E-2 range ZKPs and the close `withdrawCap` (detail2 §2.4).
+/// The verifier data a cyclic Balance proof embeds in its public inputs must be the expected
+/// Balance verifier data IN FULL: the circuit digest AND the constants/sigmas cap.
+///
+/// SECURITY (Immunefi #108059): the Balance circuit verifies its previous step against the
+/// embedded verifier data and never constrains that data to be its own; the relying party does
+/// (plonky2 `check_cyclic_proof_verifier_data`). The digest only seeds the transcript, while the
+/// cap is what the previous step's openings are checked against. A comparison of the digest
+/// alone therefore accepts a real last step over a previous "proof" of a foreign circuit, whose
+/// public inputs (settle chain, private commitment) the prover chose freely.
+pub fn require_expected_balance_vd(
+    embedded: &VerifierOnlyCircuitData<C, D>,
+    expected: &VerifierOnlyCircuitData<C, D>,
+) -> WResult<()> {
+    if embedded != expected {
+        return bail(
+            "backing balance proof's embedded verifier data is not the expected balance circuit \
+             (cyclic-recursion binding failed)",
+        );
+    }
+    Ok(())
+}
+
 pub fn verify_channel_backing(
     record: &ChannelRecord,
     state: &ChannelState,
@@ -527,12 +552,7 @@ pub fn verify_channel_backing(
     // Cyclic-recursion binding: the proof's self-referential verifier data must be the EXPECTED
     // balance circuit. Without this a valid proof from a DIFFERENT circuit carrying a look-alike
     // `BalancePublicInputs` could be substituted. `circuit_digest` uniquely identifies the circuit.
-    if full.vd.circuit_digest != balance_vd.verifier_only.circuit_digest {
-        return bail(
-            "backing balance proof's embedded verifier data is not the expected balance circuit \
-             (cyclic-recursion binding failed)",
-        );
-    }
+    require_expected_balance_vd(&full.vd, &balance_vd.verifier_only)?;
     let pis = full.pis;
 
     // 2. The proof must attest THIS channel's balance, not some other channel's.
@@ -2656,6 +2676,14 @@ fn verify_send_core(
         .enc_amount
         .validate()
         .map_err(|e| WalletError(format!("channel_tx.enc_amount is invalid: {e}")))?;
+    // SECURITY (Immunefi #108002): the same screen the inter-channel gates apply to a receiver
+    // delta. A transfer encrypted with randomness `r = 0` decrypts under every key, and with
+    // `e1 = 0` it turns an empty recipient cell into one with a zero `c1`, which the withdrawal
+    // claim cannot open.
+    channel_tx
+        .enc_amount
+        .reject_key_independent()
+        .map_err(|e| WalletError(format!("channel_tx.enc_amount: {e}")))?;
     // The sender's REAL authorization over the ChannelTx digest (P3: BabyBear hash-sig, replaces
     // the SPHINCS+ sender signature). The IMPA `signing_digest` preimage is UNCHANGED — it binds
     // `prev.digest`, so the tx authorizes application at EXACTLY this anchor (detail2 §M-3).
@@ -4119,6 +4147,7 @@ pub fn verify_aggregate_manifest(
         if tx.source_channel_id != entry.source_channel_id {
             return bail("aggregate manifest: entry channel id does not match its tx");
         }
+        require_canonical_inter_channel_ciphertexts(tx)?;
         // (1) own-leaf identification + byte-identity with the verified debit.
         if entry.source_channel_id == own_channel {
             if own_seen {
@@ -4853,10 +4882,34 @@ pub use deprecated_member_set_update::{
 /// the public channel amount/token/recipient and the E-2-bound delta determine one canonical
 /// `Transfer`; that transfer determines one canonical `TxV2`; and that TxV2 determines H2.  A
 /// co-signer must never accept those objects as independent attacker-supplied values.
+/// Refuse an inter-channel tx whose ciphertexts are not canonical, before anything hashes it.
+///
+/// SECURITY (Immunefi #107669): `InterChannelTx::signing_digest`, `tx_leaf_hash` and every value
+/// derived from them call `RegevCiphertext::digest`, which asserts shape and canonicality. The
+/// tx arrives from a peer, so each gate that takes one calls this first and returns an error
+/// where the digest would abort the signer's process.
+pub fn require_canonical_inter_channel_ciphertexts(
+    inter_channel_tx: &InterChannelTx,
+) -> WResult<()> {
+    inter_channel_tx
+        .sender_delta_ct
+        .validate()
+        .map_err(|e| WalletError(format!("inter_channel_tx.sender_delta_ct is invalid: {e}")))?;
+    for (index, delta) in inter_channel_tx.receiver_deltas.iter().enumerate() {
+        delta.amount.validate().map_err(|e| {
+            WalletError(format!(
+                "inter_channel_tx.receiver_deltas[{index}] is invalid: {e}"
+            ))
+        })?;
+    }
+    Ok(())
+}
+
 pub fn canonical_inter_channel_base_transfer(
     inter_channel_tx: &InterChannelTx,
     amount: u64,
 ) -> WResult<Transfer> {
+    require_canonical_inter_channel_ciphertexts(inter_channel_tx)?;
     if inter_channel_tx.receiver_deltas.len() != 1 {
         return bail(format!(
             "F-AUX-1: expected exactly one receiver delta, got {}",
@@ -4945,6 +4998,8 @@ pub fn verify_inter_channel_descriptor_matches_debit(
     descriptor: &InterChannelTransferDescriptor,
 ) -> WResult<()> {
     let tx = &debit_payload.inter_channel_tx;
+    require_canonical_inter_channel_ciphertexts(tx)?;
+    require_canonical_inter_channel_ciphertexts(&descriptor.inter_channel_tx)?;
     if descriptor.amount != debit_payload.amount {
         return bail("descriptor amount differs from the E-2-proved debit amount");
     }
@@ -5137,6 +5192,20 @@ pub fn verify_inter_channel_send_transition_with_lookup(
     // whole record; the member_pubkeys_root recompute then transitively binds `payload.members`.
     if debit_payload.record.signing_digest() != trusted_record.signing_digest() {
         return bail("payload record is not the channel's registered (trusted) record");
+    }
+    require_canonical_inter_channel_ciphertexts(&debit_payload.inter_channel_tx)?;
+    // SECURITY (Immunefi #107897): a debit never raises a fund amount. The transition verifier
+    // compares `next + amount` with `prev` in U256 arithmetic that aborts on overflow, so a
+    // proposed fund amount near 2^256 would kill the signer's process instead of being refused.
+    if debit_payload
+        .proposed_next_state
+        .channel_fund
+        .amounts
+        .iter()
+        .zip(prev.channel_fund.amounts.iter())
+        .any(|(next, prev)| next > prev)
+    {
+        return bail("inter-channel debit: a proposed channel fund amount exceeds the current one");
     }
     // F-AUX-1: do this before the expensive E-2 verification.  The signed channel debit, base
     // Transfer commitment, TxV2 leaf and signed H2 must be one deterministically reconstructed
@@ -5453,6 +5522,7 @@ pub fn verify_inter_channel_credit_transition(
     level: RegevSecurityLevel,
 ) -> WResult<()> {
     let inter_channel_tx = &descriptor.inter_channel_tx;
+    require_canonical_inter_channel_ciphertexts(inter_channel_tx)?;
     let small_block = &inter_channel_tx.signed_small_block.message;
 
     // (3-pre) SECURITY (delegate active region): bound `recipient_slot` to B's ACTIVE region BEFORE
@@ -14003,6 +14073,148 @@ mod delegate_send_tests {
             err.to_string().contains("accumulator"),
             "rejection must name the accumulator: {err}"
         );
+    }
+
+    /// Immunefi #108059: embedded Balance verifier data with the expected circuit digest and a
+    /// different constants/sigmas cap is not the expected verifier data.
+    #[test]
+    fn embedded_balance_vd_with_the_real_digest_and_a_foreign_cap_is_refused() {
+        use plonky2::{
+            field::types::Field as _,
+            hash::{hash_types::HashOut, merkle_tree::MerkleCap},
+        };
+        let vd = |cap_word: u64| VerifierOnlyCircuitData::<C, D> {
+            constants_sigmas_cap: MerkleCap(vec![HashOut::from_partial(&[F::from_canonical_u64(
+                cap_word,
+            )])]),
+            circuit_digest: HashOut::from_partial(&[F::from_canonical_u64(7)]),
+        };
+        require_expected_balance_vd(&vd(1), &vd(1)).expect("the expected verifier data");
+        let err = require_expected_balance_vd(&vd(2), &vd(1))
+            .expect_err("same digest, foreign cap must be refused");
+        assert!(err.to_string().contains("cyclic-recursion binding failed"));
+    }
+
+    /// Immunefi #108002: an in-channel transfer whose ciphertext is key-independent (`r = 0`) is
+    /// refused by the screen itself, before the sender signature or the E-1 proof is looked at.
+    #[test]
+    fn verify_send_transition_refuses_a_key_independent_enc_amount() {
+        let mut rng = StdRng::seed_from_u64(0x108002);
+        let (record, keys, members, genesis, _w) =
+            setup_delegate_channel(&mut rng, 11, [50, 30, 20]);
+        let snapshot = ChannelSnapshot {
+            record: record.clone(),
+            state: genesis,
+            members,
+            settled_tx_accumulator: default_settled_tx_accumulator(),
+        };
+        let BuiltSend { mut payload, .. } = build_send_token_decrypted(
+            &keys[0],
+            &snapshot,
+            0,
+            1,
+            0,
+            5,
+            Bytes32::default(),
+            LEVEL,
+            &mut rng,
+        )
+        .expect("build_send");
+        verify_send_transition(&snapshot.state, &record, &payload, LEVEL, None, None)
+            .expect("the honest send verifies");
+        // `c1 = e1` with every coefficient in [-2, 2] and `c2 = Δ·m`: what `r = 0` produces.
+        let mut key_independent = RegevCiphertext::padding();
+        key_independent.c1[0] = 1;
+        key_independent.c2[0] = crate::regev::REGEV_Q / 2;
+        payload.channel_tx.enc_amount = key_independent;
+        let err = verify_send_transition(&snapshot.state, &record, &payload, LEVEL, None, None)
+            .expect_err("a key-independent enc_amount must be refused");
+        assert!(
+            err.to_string().contains("key-independent"),
+            "rejection must come from the key-independence screen: {err}"
+        );
+    }
+
+    /// Immunefi #107669 and #107897: a peer-supplied inter-channel debit with a non-canonical
+    /// ciphertext, or with a proposed fund amount near 2^256, is refused with an error. Before,
+    /// `RegevCiphertext::digest` and the U256 addition of the transition verifier aborted the
+    /// signer's process.
+    #[test]
+    fn inter_channel_send_gate_returns_errors_where_it_used_to_abort() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        let mut rng = StdRng::seed_from_u64(0x107669);
+        let (record, keys, members, genesis, _w0, _w1) =
+            setup_two_token_channel(&mut rng, 61, [50, 30, 20], [40, 25]);
+        let mut state = genesis;
+        state.channel_fund.amounts[1] = u64_to_u256(65);
+        let state = resign_two_members(state, &keys);
+        let snapshot = ChannelSnapshot {
+            record: record.clone(),
+            state,
+            members,
+            settled_tx_accumulator: default_settled_tx_accumulator(),
+        };
+        let dest_keys = MemberKeys::generate(&mut rng);
+        let dest_channel = crate::common::channel_id::ChannelId::new(99).unwrap();
+        let nullifier_root = Bytes32::from_u32_slice(&[9, 8, 7, 6, 5, 4, 3, 2]).unwrap();
+        let built = build_inter_channel_send_token_at_base_nonce_decrypted(
+            &keys[0],
+            &snapshot,
+            0,
+            dest_channel,
+            0,
+            dest_keys.regev_pk.clone(),
+            dest_keys.pk_g(),
+            Salt::default(),
+            T1_INDEX,
+            0,
+            5,
+            nullifier_root,
+            LEVEL,
+            &mut rng,
+        )
+        .expect("token-1 inter-channel send builds");
+        verify_inter_channel_send_transition(&snapshot.state, &record, &built.debit_payload, LEVEL)
+            .expect("the honest debit verifies");
+        let refusal = |payload: &InterChannelDebitPayload, what: &str| -> String {
+            match catch_unwind(AssertUnwindSafe(|| {
+                verify_inter_channel_send_transition(&snapshot.state, &record, payload, LEVEL)
+            })) {
+                Ok(Err(e)) => e.to_string(),
+                Ok(Ok(())) => panic!("{what} must be refused"),
+                Err(_) => panic!("{what} must return an error, not abort"),
+            }
+        };
+
+        let mut bad_sender_delta = built.debit_payload.clone();
+        bad_sender_delta.inter_channel_tx.sender_delta_ct.c1[0] = crate::regev::REGEV_Q;
+        let msg = refusal(&bad_sender_delta, "a non-canonical sender delta");
+        assert!(msg.contains("sender_delta_ct"), "{msg}");
+
+        let mut bad_receiver_delta = built.debit_payload.clone();
+        bad_receiver_delta.inter_channel_tx.receiver_deltas[0]
+            .amount
+            .c2[0] = crate::regev::REGEV_Q;
+        let msg = refusal(&bad_receiver_delta, "a non-canonical receiver delta");
+        assert!(msg.contains("receiver_deltas[0]"), "{msg}");
+        // The descriptor seam hashes the tx before the gate runs in the co-signer command.
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            verify_inter_channel_descriptor_matches_debit(
+                &bad_receiver_delta,
+                &built.transfer_descriptor,
+            )
+        }));
+        assert!(
+            matches!(outcome, Ok(Err(_))),
+            "the descriptor seam must refuse a non-canonical tx with an error"
+        );
+
+        let mut huge_fund = built.debit_payload.clone();
+        huge_fund.proposed_next_state.channel_fund.amounts[1] =
+            crate::ethereum_types::u256::U256::from_u32_slice(&[u32::MAX; 8]).unwrap();
+        huge_fund.proposed_next_state = huge_fund.proposed_next_state.with_computed_digest();
+        let msg = refusal(&huge_fund, "a proposed fund amount of 2^256 - 1");
+        assert!(msg.contains("exceeds the current one"), "{msg}");
     }
 }
 

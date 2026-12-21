@@ -2180,8 +2180,15 @@ contract IntmaxRollup {
         pendingTokenWithdrawals[tokenIndex][msg.sender] = pending - amount;
         emit TokenWithdrawalClaimed(msg.sender, tokenIndex, amount);
         uint256 balanceBefore = _tokenBalanceOf(token, msg.sender);
+        // SECURITY: a token that debits the sender more than it delivers leaves the recipient
+        // delta exact while custody falls below the credits still owed to others. The Rollup's
+        // own balance must fall by exactly `amount` too, or the payout rolls back.
+        uint256 custodyBefore = _tokenBalanceOf(token, address(this));
         SafeERC20Lib.safeTransfer(token, msg.sender, amount);
-        if (_tokenBalanceOf(token, msg.sender) - balanceBefore != amount) {
+        if (
+            _tokenBalanceOf(token, msg.sender) - balanceBefore != amount
+                || custodyBefore - _tokenBalanceOf(token, address(this)) != amount
+        ) {
             revert TokenWithdrawalAmountMismatch();
         }
     }

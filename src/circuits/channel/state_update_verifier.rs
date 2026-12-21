@@ -344,10 +344,16 @@ pub struct ReceiverBundleApplyUpdateWitness {
     ///
     /// NOTE (witness-only data): these live in the sender channel's `BalanceState`, which the
     /// receiver cannot read from its own state. The sender shares them off-chain alongside the
-    /// tx; they are NOT part of the signed `InterChannelTx`. They cannot be forged: the E-2
-    /// STARK binds all four ciphertexts into its transcript, so `channel_update_zkp` (which IS
-    /// in the IMIT signing digest) only verifies against the genuine pair (abstract2 §3.4
-    /// flowReceive3 re-verification).
+    /// tx; they are NOT part of the signed `InterChannelTx`. The E-2 STARK binds all four
+    /// ciphertexts into its transcript, so a GIVEN `channel_update_zkp` only verifies against
+    /// the pair it was proved for (abstract2 §3.4 flowReceive3 re-verification).
+    ///
+    /// SECURITY (Immunefi #108189): that is all this witness establishes about the source.
+    /// `source_sender_pk`, this pair and the proof itself are NOT authenticated against the
+    /// source channel here — the witness carries neither the source record nor its signed
+    /// head, so a proposer can supply its own key, pair and proof. That the transfer is a debit
+    /// the source channel signed is the co-signer's cross-channel check
+    /// (`wallet_core::verify_inter_channel_credit_transition`), which MUST run before signing.
     pub sender_before_ct: RegevCiphertext,
     pub sender_after_ct: RegevCiphertext,
     pub prev_state: ChannelState,
@@ -728,8 +734,11 @@ impl InterChannelSendUpdateWitness {
         // TM-16 obligation 5 (source-side symmetry): the descriptor's tx_hash must be the
         // token-bearing recompute over the SAME signed token_index the resolution above admitted.
         require_token_bearing_tx_hash(&self.inter_channel_tx)?;
-        if self.next_state.channel_fund.amounts[token_slot] + u64_to_u256(self.amount)
-            != self.prev_state.channel_fund.amounts[token_slot]
+        // The `>` leg comes first: the addition aborts the process on U256 overflow (#107897).
+        if self.next_state.channel_fund.amounts[token_slot]
+            > self.prev_state.channel_fund.amounts[token_slot]
+            || self.next_state.channel_fund.amounts[token_slot] + u64_to_u256(self.amount)
+                != self.prev_state.channel_fund.amounts[token_slot]
         {
             return Err(ChannelStateUpdateError::InvalidAmountRelation(
                 "channel fund must decrease by transfer amount at the resolved token position"
@@ -1028,6 +1037,17 @@ impl L1DepositImportUpdateWitness {
         verify_balance_state_common(&self.channel_record, &self.prev_state, &self.next_state)?;
         verify_next_state_signatures(&self.channel_record, &self.next_state)?;
         require_h2_zero(&self.next_state)?;
+        // SECURITY (Immunefi #107996): the depositor is an ACTIVE slot of the trusted record.
+        // A padding slot has no member (its `pk_g` is zero), so a deposit imported for it is
+        // credited to nobody; the public inputs would still name it as the depositor.
+        let active =
+            self.channel_record.member_count as usize + self.channel_record.delegate_count as usize;
+        if self.depositor_slot >= active {
+            return Err(ChannelStateUpdateError::InvalidStateLinkage(format!(
+                "depositor_slot {} is not an active participant slot (active: {active})",
+                self.depositor_slot
+            )));
+        }
         // TM-7 (three-way binding, general resolution — §N-5): the deposit's base token_index
         // must resolve via the SIGNED registry (`registry[t] == token_index && t < token_count`)
         // to the local slot whose fund grows; an unregistered token_index is REJECTED
@@ -1047,6 +1067,10 @@ impl L1DepositImportUpdateWitness {
             ));
         }
         ensure_funds_unchanged_except(&self.prev_state, &self.next_state, token_slot)?;
+        // SECURITY (Immunefi #108193): a deposit import moves one fund amount and nothing else
+        // of the fund. A rewritten `channel_fund.channel_id` or `intmax_state_root` would be
+        // signed into the head and make it, and every successor, unclosable.
+        ensure_fund_identity_unchanged(&self.prev_state, &self.next_state)?;
         // SECURITY (Immunefi #105989): the import folds the `IMTD` entry over the deposit
         // nullifier, the deposit's base token and its amount — the entry `ReceiveDepositCircuit`
         // pushes for exactly this deposit — not the bare nullifier, which a transfer's
@@ -1138,8 +1162,12 @@ impl ReceiverBundleApplyUpdateWitness {
         }
         require_h2_zero(&self.next_state)?;
         ensure_same_channel_fund(&self.prev_state, &self.next_state)?;
-        if self.prev_state.unallocated_confirmed_incoming
-            != self.next_state.unallocated_confirmed_incoming + u64_to_u256(self.amount)
+        // The `>` leg refuses a successor above its predecessor before the addition, which
+        // aborts the process on U256 overflow (Immunefi #107897 class).
+        if self.next_state.unallocated_confirmed_incoming
+            > self.prev_state.unallocated_confirmed_incoming
+            || self.prev_state.unallocated_confirmed_incoming
+                != self.next_state.unallocated_confirmed_incoming + u64_to_u256(self.amount)
         {
             return Err(ChannelStateUpdateError::InvalidAmountRelation(
                 "unallocated_confirmed_incoming must decrease by bundle amount".to_string(),
@@ -2064,7 +2092,8 @@ fn resolve_token_slot(
 /// P2 (per-token conservation): every fund position EXCEPT the registry-resolved `token_slot`
 /// must be unchanged across a transition that moves value in exactly one token (TM-2's
 /// "others unchanged" leg, applied to the fund vector).
-/// Pass-2 Regev B1 (2026-10-16): an inter-channel debit/import may move ONE fund amount; the
+/// Pass-2 Regev B1 (2026-10-16): an inter-channel debit/import or an L1 deposit import may move
+/// ONE fund amount; the
 /// fund's identity — its channel id and the finalized `intmax_state_root` it is pinned to — must
 /// be carried unchanged. Without this a sender could write an arbitrary root into the debit head;
 /// the close circuit folds that root into IMCH and L1 requires it to be finalized, so the head and
@@ -2081,8 +2110,8 @@ fn ensure_fund_identity_unchanged(
     }
     if prev_state.channel_fund.intmax_state_root != next_state.channel_fund.intmax_state_root {
         return Err(ChannelStateUpdateError::InvalidRootTransition(
-            "channel_fund.intmax_state_root must remain unchanged across an inter-channel \
-             transfer (only an L1 deposit import re-pins it)"
+            "channel_fund.intmax_state_root must remain unchanged across a transition that \
+             moves one fund amount"
                 .to_string(),
         ));
     }
@@ -3692,6 +3721,38 @@ mod tests {
         w.next_state = w.next_state.with_computed_digest();
         w.next_state.member_signatures = signatures_for(&w.channel_record);
         w.next_state = w.next_state.with_computed_digest();
+        assert!(w.verify().is_err());
+    }
+
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "run with --release")]
+    fn l1_deposit_import_rejects_rewritten_fund_identity() {
+        let resign = |mut w: L1DepositImportUpdateWitness| {
+            w.next_state = w.next_state.with_computed_digest();
+            w.next_state.member_signatures = signatures_for(&w.channel_record);
+            w.next_state = w.next_state.with_computed_digest();
+            w
+        };
+        assert!(l1_deposit_import_fixture().verify().is_ok());
+        let mut w = l1_deposit_import_fixture();
+        w.next_state.channel_fund.intmax_state_root = Bytes32::from_u32_slice(&[9; 8]).unwrap();
+        assert!(resign(w).verify().is_err());
+        let mut w = l1_deposit_import_fixture();
+        w.next_state.channel_fund.channel_id = ChannelId::new(99).unwrap();
+        assert!(resign(w).verify().is_err());
+    }
+
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "run with --release")]
+    fn l1_deposit_import_rejects_inactive_depositor_slot() {
+        let mut w = l1_deposit_import_fixture();
+        // Slot 3 is the first padding slot of the 3-member record.
+        w.depositor_slot = 3;
+        assert!(matches!(
+            w.verify(),
+            Err(ChannelStateUpdateError::InvalidStateLinkage(_))
+        ));
+        w.depositor_slot = usize::MAX;
         assert!(w.verify().is_err());
     }
 

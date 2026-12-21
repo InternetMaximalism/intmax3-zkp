@@ -1210,6 +1210,9 @@ contract ChannelSettlementManager {
         // strict TFD limb bind would reject an out-of-range count anyway, since the in-circuit
         // token_count is constrained to 1..=10 and keccak is collision-resistant).
         if (intent.tokenCount == 0 || intent.tokenCount > 10) revert TokenCountOutOfRange();
+        // An Active channel with no pending close admits no intent (see below). Refuse it before
+        // the proof is verified, so an intent overtaken by a cancel does not pay for verification.
+        if (!pendingClose.active && channelStatus == ChannelLifecycleStatus.Active) revert CloseNotRequested();
         _checkCloseProof(intent, compactProof);
 
         bytes32 closeIntentDigest = computeCloseIntentDigest(intent);
@@ -2008,8 +2011,15 @@ contract ChannelSettlementManager {
             if (!ok) revert TransferFailed();
         } else {
             uint256 balanceBefore = _tokenBalanceOf(token, payout.recipient);
+            // SECURITY: the Manager's own balance must fall by exactly `amount` too; a token that
+            // debits the sender more than it delivers would otherwise pass the recipient check
+            // and leave custody below the credits still owed to other members.
+            uint256 custodyBefore = _tokenBalanceOf(token, address(this));
             SafeERC20Lib.safeTransfer(token, payout.recipient, amount);
-            if (_tokenBalanceOf(token, payout.recipient) - balanceBefore != amount) {
+            if (
+                _tokenBalanceOf(token, payout.recipient) - balanceBefore != amount
+                    || custodyBefore - _tokenBalanceOf(token, address(this)) != amount
+            ) {
                 revert TokenPayoutAmountMismatch();
             }
         }

@@ -3252,7 +3252,7 @@ impl LiveBalanceService {
             .prove_step(&WithdrawalStepWitness::<F, C, D> {
                 prev_withdrawal_chain_proof: None,
                 single_withdrawal_proof: single_proof,
-                update_public_state: witness.update_public_state.clone(),
+                update_public_state: withdrawal_step_update(&witness.update_public_state)?,
             })
             .map_err(|e| {
                 LiveBalanceServiceError::Transition(format!("withdrawal chain proof: {e}"))
@@ -3615,7 +3615,7 @@ impl LiveBalanceService {
                     .prove_step(&WithdrawalStepWitness::<F, C, D> {
                         prev_withdrawal_chain_proof: chain_proof,
                         single_withdrawal_proof: single_proof,
-                        update_public_state: witness.update_public_state,
+                        update_public_state: withdrawal_step_update(&witness.update_public_state)?,
                     })
                     .map_err(|e| {
                         LiveBalanceServiceError::Transition(format!(
@@ -4786,6 +4786,30 @@ fn verify_balance_proof_bytes(
     Ok((balance_public_inputs(&proof, balance)?, bytes.len()))
 }
 
+/// The public-state update of the withdrawal-chain step that consumes a single-withdrawal proof.
+///
+/// SECURITY (Immunefi #108060): the single-withdrawal proof has already applied `single` — its
+/// public state is `single.new` — and the step requires its own update to START at that state.
+/// Handing the step `single` again (`old` = the state the Balance proof ends at) is refused
+/// whenever the Balance proof ends below the proof anchor, which left a settled burn and the
+/// close-funding lane unpayable. Every proof of one chain is built at one anchor, so the step
+/// stays at `single.new`.
+fn withdrawal_step_update(
+    single: &crate::circuits::balance::common::update_public_state::UpdatePublicState,
+) -> Result<
+    crate::circuits::balance::common::update_public_state::UpdatePublicState,
+    LiveBalanceServiceError,
+> {
+    crate::circuits::balance::common::update_public_state::UpdatePublicState::new(
+        single.new.clone(),
+        single.new.clone(),
+        None,
+    )
+    .map_err(|e| {
+        LiveBalanceServiceError::Transition(format!("withdrawal step public-state update: {e}"))
+    })
+}
+
 fn balance_public_inputs(
     proof: &BalanceProof,
     balance: &BalanceProcessor<F, C, D>,
@@ -4794,7 +4818,9 @@ fn balance_public_inputs(
     let inputs: Vec<u64> = proof.public_inputs.iter().map(|field| field.0).collect();
     let full = BalanceFullPublicInputs::<F, C, D>::from_u64_slice(&inputs, &vd.common.config)
         .map_err(|e| LiveBalanceServiceError::Snapshot(format!("parse balance PIs: {e}")))?;
-    if full.vd.circuit_digest != vd.verifier_only.circuit_digest {
+    // SECURITY (Immunefi #108059): the whole embedded verifier data, not its digest alone; see
+    // `wallet_core::require_expected_balance_vd`.
+    if full.vd != vd.verifier_only {
         return Err(LiveBalanceServiceError::Snapshot(
             "balance proof embeds verifier data for a different circuit".into(),
         ));
@@ -5122,6 +5148,45 @@ mod shared_circuit_tests {
             std::ptr::eq(first.close_asset_backing(), second.close_asset_backing()),
             "the CloseAssetBacking circuit is built once and shared too"
         );
+    }
+}
+
+#[cfg(test)]
+mod withdrawal_step_update_tests {
+    use super::*;
+    use crate::{
+        circuits::balance::common::update_public_state::UpdatePublicState,
+        common::{
+            public_state::PublicState,
+            trees::public_state_tree::{PublicStateMerkleProof, PublicStateTree},
+        },
+    };
+
+    /// Immunefi #108060: when the Balance proof ends below the proof anchor, the single
+    /// withdrawal's update is `old -> new` with `old != new`. The step that consumes the
+    /// single-withdrawal proof (public state `new`) must start at `new`; the single's own update
+    /// starts at `old` and is what the step refused.
+    #[test]
+    fn the_step_update_starts_where_the_single_withdrawal_ends() {
+        let old = PublicState::default();
+        let mut tree = PublicStateTree::init();
+        tree.push(old.clone());
+        let proof: PublicStateMerkleProof = tree.prove(0);
+        let new = PublicState {
+            block_number: crate::common::u63::BlockNumber::new(1).unwrap(),
+            prev_public_state_root: tree.get_root(),
+            ..PublicState::default()
+        };
+        let single = UpdatePublicState::new(new.clone(), old.clone(), Some(proof)).unwrap();
+        assert_ne!(single.old, single.new);
+
+        let step = withdrawal_step_update(&single).unwrap();
+        assert_eq!(
+            step.old, single.new,
+            "the step starts at the single's state"
+        );
+        assert_eq!(step.new, single.new, "one chain, one anchor");
+        step.verify().unwrap();
     }
 }
 

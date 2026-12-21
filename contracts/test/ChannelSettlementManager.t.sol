@@ -1257,6 +1257,15 @@ contract MockChannelRegistry is IChannelRegistry {
             manager.submitCloseIntent(intent, proof);
         }
 
+        /// Immunefi #108488: after a cancel the channel is Active with no pending close, so an
+        /// in-flight replacement can never be admitted. It must be refused before the proof is
+        /// verified (here the proof bytes are not even a proof).
+        function test_submit_close_intent_from_active_reverts_before_proof_verification() external {
+            ChannelSettlementManager.CloseIntent memory intent = _intent(1, 9, 22, 1);
+            vm.expectRevert(ChannelSettlementManager.CloseNotRequested.selector);
+            manager.submitCloseIntent(intent, hex"00");
+        }
+
         function test_submit_close_intent_grace_period_boundary() external {
             uint64 freezeNonce = manager.currentCloseFreezeNonce();
             uint64 cancellationFloor = manager.highestCancelledRevivedStateVersion();

@@ -6,7 +6,7 @@ import {ChannelSettlementManager} from "../src/ChannelSettlementManager.sol";
 import {ChannelSettlementVerifier} from "../src/ChannelSettlementVerifier.sol";
 import {IERC20} from "../src/SafeERC20.sol";
 import {CloseTestLib} from "./CloseTestLib.sol";
-import {SimpleERC20, ReentrantHookERC20, SenderFeeERC20} from "./tokens/TestTokens.sol";
+import {SimpleERC20, ReentrantHookERC20, SenderFeeERC20, SenderSurchargeERC20} from "./tokens/TestTokens.sol";
 
 /// @title Multi-token settlement adversarial suite (multitoken Phase 3, detail2 §N-6, TM-3/TM-11).
 /// @notice Per-base-token Manager accounting: the TFD binding chain (close PI → finalization →
@@ -470,6 +470,44 @@ contract MultiTokenSettlementTest is CloseSettlementBase {
         assertEq(manager.withdrawalCredits(feeIndex, alice), 200, "credit remains retryable");
         (,, uint256 payoutAmount) = manager.withdrawalPayouts(nullifier);
         assertEq(payoutAmount, 200, "nullifier-scoped payout remains live");
+        assertEq(manager.totalCreditedOut(feeIndex), 0, "no failed payout accounted");
+    }
+
+    /// Immunefi #108111: a token that debits the Manager MORE than it delivers passes the
+    /// recipient-delta check while the Manager's custody falls below the credits it still owes.
+    /// The payout must also compare the Manager's own balance delta and roll back.
+    function test_payout_senderSurcharge_revertsAndKeepsCustody() external {
+        SenderSurchargeERC20 feeToken = new SenderSurchargeERC20(1_000); // 10%
+        uint32 feeIndex = 79;
+        registry.setToken(feeIndex, IERC20(address(feeToken)));
+
+        _requestCloseAndElapseGrace();
+        uint256[10] memory amounts;
+        amounts[0] = 10;
+        amounts[1] = 200;
+        uint32[10] memory reg;
+        reg[1] = feeIndex;
+        ChannelSettlementManager.CloseIntent memory intent =
+            _intentWithTokens(1, 9, 22, 1, amounts, reg, 2);
+        manager.submitCloseIntent(intent, _closeProof(intent));
+        vm.warp(block.timestamp + CHALLENGE_PERIOD + 1);
+        manager.finalizeCloseGuarded(manager.getPendingClose().closeIntentDigest, manager.closeRequestGeneration());
+
+        bytes32 nullifier = _submitTokenClaim(
+            manager.finalizedCloseIntentDigest(), USER_A, alice, 100, 1, feeIndex
+        );
+        _materializeCloseFundingAuthorization(registry, manager, feeIndex);
+        feeToken.mint(address(registry), 200);
+        registry.creditTokenWithdrawal(feeIndex, address(manager), 200);
+        manager.pullChannelTokenFunds(feeIndex);
+
+        feeToken.setChargedSender(address(manager));
+        vm.prank(alice);
+        vm.expectRevert(ChannelSettlementManager.TokenPayoutAmountMismatch.selector);
+        manager.claimWithdrawalCredit(nullifier);
+
+        assertEq(feeToken.balanceOf(alice), 0, "payout rolled back");
+        assertEq(feeToken.balanceOf(address(manager)), 200, "custody still covers every credit");
         assertEq(manager.totalCreditedOut(feeIndex), 0, "no failed payout accounted");
     }
 
