@@ -1113,16 +1113,18 @@ pub fn proof_da_commitment(
 ///   post committed to (the Proof-DA commitment recomputed from their blob hashes equals the
 ///   recorded one) and the Rollup's pinned validity verifier accepts them. The only bytes that open
 ///   the commitment therefore verify, so no fraud proof can remove the submission;
-/// * (will finalize) for a submission whose proof's public inputs lead from the state reached so
-///   far (the finalized state, or the previous submission that finalizes) to this submission's own
-///   batch end, state root and block hash chain, and whose verifier answer is the hash of exactly
-///   those public inputs, `IntmaxRollup.finalize` accepts the same arguments; anyone who holds the
-///   bytes can attest and finalize it. The state reached advances to its batch end.
+/// * (will finalize) for a submission whose proof's public inputs lead from a state finalization
+///   can reach (the finalized state, or the batch end of an earlier submission that finalizes) to
+///   this submission's own batch end, state root and block hash chain, and whose verifier answer is
+///   the hash of exactly those public inputs, `IntmaxRollup.finalize` accepts the same arguments;
+///   anyone who holds the bytes can attest and finalize it. Its batch end becomes reachable.
+///   `finalize` is not ordered by submission id, so several such paths may exist.
 ///
-/// The source block is final for this signer when the state reached covers it. A block producer
-/// may post one proof for several consecutive submissions (one post per sub-block, all carrying
-/// the proof of the whole range); the earlier ones are then not finalized themselves but are
-/// covered when the last one is, and here they only have to be irremovable.
+/// The source block is final for this signer when EVERY reachable state below it has a
+/// submission that finalizes from it: whichever path the finalizer takes ends above the block. A
+/// block producer may post one proof for several consecutive submissions (one post per sub-block,
+/// all carrying the proof of the whole range); the earlier ones are then not finalized themselves
+/// but are covered when the last one is, and here they only have to be irremovable.
 ///
 /// SECURITY:
 /// * Every earlier unfinalized submission needs a verified proof: submissions are removed from the
@@ -1152,11 +1154,16 @@ pub fn verify_inter_channel_credit_source_final(
     if source_block_number <= finality.latest_finalized_block_number {
         return Ok(());
     }
-    let mut height = finality.latest_finalized_block_number;
-    let mut root = finality.latest_finalized_state_root;
-    let mut chain = finality.latest_finalized_block_chain;
-    let mut previous_end = height;
-    let mut not_finalizable = String::new();
+    // The states finalization can reach: the finalized state, and the batch end of every
+    // submission that `finalize` accepts from a state already in this list. `bool`: a walked
+    // submission leads on from it.
+    let mut reachable = vec![(
+        finality.latest_finalized_block_number,
+        finality.latest_finalized_state_root,
+        finality.latest_finalized_block_chain,
+        false,
+    )];
+    let mut previous_end = finality.latest_finalized_block_number;
     for submission in &finality.unfinalized {
         let id = submission.submission_id;
         let end = submission.end_block_number;
@@ -1182,6 +1189,11 @@ pub fn verify_inter_channel_credit_source_final(
                  removed",
                 submission.submitted_at_l1_block, finality.l1_block
             ));
+        }
+        // Submissions above the one holding the source block can only add ways on (a proof
+        // spanning several posts finalizes with the last of them); unverified, they add none.
+        if submission.proof.is_none() && previous_end >= source_block_number {
+            break;
         }
         let Some(proof) = submission.proof.as_ref() else {
             return bail(format!(
@@ -1213,24 +1225,10 @@ pub fn verify_inter_channel_credit_source_final(
             ));
         }
         previous_end = end;
-        // Will finalize: the public inputs `finalize` accepts for this submission from the state
-        // reached so far, and the verifier's answer is their hash as eight big-endian u32 limbs
-        // (`IntmaxRollup._mlePublicInputsMatch`).
+        // The verifier's answer is the hash of the presented public inputs as eight big-endian
+        // u32 limbs (`IntmaxRollup._mlePublicInputsMatch`): what follows judges the proof's real
+        // statement, for every walked submission.
         let pis = &proof.public_inputs;
-        if pis.initial_block_number != height
-            || pis.initial_ext_commitment != root
-            || pis.initial_block_chain != chain
-            || pis.final_block_number != end
-            || pis.final_block_chain != submission.end_block_chain
-            || pis.final_ext_commitment != submission.state_root
-        {
-            not_finalizable = format!(
-                "the validity public inputs presented for submission {id} do not lead from block \
-                 {height} (the finalized state, or the previous submission that finalizes) to \
-                 this submission's batch end {end}, state root and block hash chain"
-            );
-            continue;
-        }
         let hash = pis.hash();
         let limbs_match = proof
             .verifier_public_inputs
@@ -1240,24 +1238,51 @@ pub fn verify_inter_channel_credit_source_final(
                 *limb == u64::from(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
             });
         if !limbs_match {
-            not_finalizable = format!(
-                "the proof presented for submission {id} verifies for other public inputs than \
-                 the presented ones"
-            );
-            continue;
+            return bail(format!(
+                "CREDIT SOURCE NOT FINAL: the proof presented for submission {id} verifies for \
+                 other public inputs than the presented ones"
+            ));
         }
-        height = end;
-        root = submission.state_root;
-        chain = submission.end_block_chain;
-        if source_block_number <= height {
-            return Ok(());
+        // `finalize` accepts this submission from a reachable state when its proof ends at its
+        // own batch end, state root and block hash chain and starts at that state. A proof that
+        // ends elsewhere (one proof carried by several consecutive posts) never finalizes this
+        // submission; it only has to be irremovable.
+        let finalizes_itself = pis.final_block_number == end
+            && pis.final_block_chain == submission.end_block_chain
+            && pis.final_ext_commitment == submission.state_root;
+        if finalizes_itself {
+            if let Some(from) = reachable.iter_mut().find(|state| {
+                state.0 == pis.initial_block_number
+                    && state.1 == pis.initial_ext_commitment
+                    && state.2 == pis.initial_block_chain
+            }) {
+                from.3 = true;
+                reachable.push((
+                    end,
+                    submission.state_root,
+                    submission.end_block_chain,
+                    false,
+                ));
+            }
         }
     }
-    bail(format!(
-        "CREDIT SOURCE NOT FINAL: the unfinalized submissions this signer read and verified \
-         finalize up to block {height}, below source block {source_block_number}{}{not_finalizable}",
-        if not_finalizable.is_empty() { "" } else { ": " }
-    ))
+    // Finalization moves along these edges in ANY order the finalizer chooses (hunt-4 K1-01): the
+    // source block is final only if no reachable state below it is a dead end. One dead end is
+    // enough to strand it: finalize up to there, and the submission holding the source block can
+    // never be finalized and is removed at its deadline.
+    match reachable
+        .iter()
+        .filter(|state| state.0 < source_block_number && !state.3)
+        .map(|state| state.0)
+        .min()
+    {
+        None => Ok(()),
+        Some(dead_end) => bail(format!(
+            "CREDIT SOURCE NOT FINAL: finalization can stop at block {dead_end}, below source \
+             block {source_block_number}: no unfinalized submission this signer read and verified \
+             finalizes from that state"
+        )),
+    }
 }
 
 /// A send payload: the `ChannelTx` (with its E-1 proof + sender signature) plus the proposed next

@@ -52,7 +52,9 @@ function auth(req, res, next) {
   // transfers, publish-snapshot, head sync): they mutate, so they are never "open reads".
   // J1-07: the routers are non-strict and case-insensitive, so `/snapshot/` and `/SNAPSHOT` reach
   // the same handlers and must be matched here too.
-  const mutatingRead = /\/(snapshot|backing)\/?$/i.test(req.path);
+  // `registration-record` runs the CLI in the channel directory and `deposit/info` can allocate
+  // the channel's deposit salt in the live balance service: not open reads either.
+  const mutatingRead = /\/(snapshot|backing|registration-record|deposit\/info)\/?$/i.test(req.path);
   const isRead = (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') && !mutatingRead;
   // Read-only requests are open by default (they can still leak info — see #13/#16);
   // set INTMAX_AUTH_READS=1 to require the token on reads too.

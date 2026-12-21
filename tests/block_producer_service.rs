@@ -896,8 +896,21 @@ fn l1_reconciled_deposit_is_durable_and_replay_fenced() {
                 .expect("idempotent receipt"),
             receipt
         );
+        // The identical leaf under another request id journals nothing: the answer is the
+        // receipt of the entry that sealed it (how a channel imports a leaf of a deposit batch).
+        let untouched = service.status().expect("status");
+        assert_eq!(
+            service
+                .post_deposit("replay-under-new-id".to_string(), request.clone())
+                .expect("the sealing entry's receipt"),
+            receipt
+        );
+        assert_eq!(service.status().expect("status"), untouched);
+        // A different leaf at the consumed index is still refused.
+        let mut forged = request.clone();
+        forged.amount = U256::from(124u64);
         assert!(matches!(
-            service.post_deposit("replay-under-new-id".to_string(), request.clone()),
+            service.post_deposit("forged-replay".to_string(), forged),
             Err(BlockProducerServiceError::Producer(
                 ProductionBlockProducerError::WalletAuthorization(message)
             )) if message.contains("stale or skipped")
@@ -1540,9 +1553,9 @@ fn dust_deposits(
 
 /// Hunt-2 T1-1 variant B / E6-2 ("dust"), measured at the producer: how many keyless deposit
 /// blocks, i.e. L1 posting rounds, K one-wei deposits put in front of the next channel sub-block.
-/// One block per deposit (the pre-hunt-2 path, still used for a deposit a channel imports at once):
-/// K. One batch command: 1. The deposits, their indices and the final L1 deposit hash chain are
-/// identical on both paths; only the producer block number each leaf is folded at differs.
+/// One block per deposit (the pre-hunt-2 path): K. One batch command: 1. The deposits, their
+/// indices and the final L1 deposit hash chain are identical on both paths; only the producer block
+/// number each leaf is folded at differs.
 #[test]
 fn dust_deposits_cost_one_block_per_batch_not_one_block_per_deposit() {
     const K: u64 = 40;
@@ -1753,6 +1766,92 @@ fn deposit_batch_reconciles_every_leaf_and_is_all_or_nothing() {
     let replayed = BlockProducerService::open(&journal, &[2]).expect("semantic batch replay");
     assert_eq!(replayed.status().expect("status"), durable);
     assert_eq!(replayed.status().expect("status").block_number, 3);
+}
+
+/// Hunt-4 K4-05: a channel's own deposit is sealed inside a deposit batch like any other, and
+/// its import asks for the leaf afterwards. The lookup answers with the batch entry's receipt and
+/// journals nothing; the receipt authenticates exactly the leaves that entry sealed.
+#[test]
+fn a_batched_deposit_leaf_is_answered_with_the_receipt_of_its_batch_entry() {
+    let directory = TestDirectory::new("deposit-batch-leaf");
+    let journal = directory.journal();
+    let mut service = BlockProducerService::open(&journal, &[2]).expect("service");
+    let requests = dust_deposits(0, 3, Bytes32::default());
+    let batch = service
+        .post_deposit_batch("batch-0".to_string(), requests.clone())
+        .expect("one block for three deposits");
+    let single = dust_deposits(3, 1, requests[2].expected_deposit_hash_chain);
+    let alone = service
+        .post_deposit("single-3".to_string(), single[0].clone())
+        .expect("a dedicated block");
+    let durable = service.status().expect("status");
+    assert_eq!(durable.block_number, 2);
+
+    for leaf in &requests {
+        // The import's own command, under its own request id.
+        let answered = service
+            .post_deposit(format!("import-{}", leaf.deposit_index), leaf.clone())
+            .expect("an already sealed leaf");
+        assert_eq!(answered, batch);
+        assert_eq!(
+            service
+                .receipt_for_deposit(&batch.request_id, leaf)
+                .expect("lookup"),
+            Some(batch.clone())
+        );
+        // The batch entry is not the dedicated block, and the reverse.
+        assert!(matches!(
+            service.receipt_for_deposit(&alone.request_id, leaf),
+            Err(BlockProducerServiceError::Conflict(_))
+        ));
+    }
+    assert_eq!(
+        service.status().expect("status"),
+        durable,
+        "nothing journaled"
+    );
+    assert!(service.is_deposit_batch(&batch.request_id).expect("kind"));
+    assert!(!service.is_deposit_batch(&alone.request_id).expect("kind"));
+    assert!(!service.is_deposit_batch("unknown").expect("kind"));
+    assert_eq!(
+        service
+            .receipt_for_deposit(&alone.request_id, &single[0])
+            .expect("lookup"),
+        Some(alone.clone())
+    );
+    assert_eq!(
+        service
+            .receipt_for_deposit("unknown", &requests[0])
+            .expect("lookup"),
+        None
+    );
+    // A leaf the batch did not seal: a changed field at a sealed index, and a later deposit.
+    let mut forged = requests[1].clone();
+    forged.amount = U256::from(2u64);
+    assert!(matches!(
+        service.receipt_for_deposit(&batch.request_id, &forged),
+        Err(BlockProducerServiceError::Conflict(_))
+    ));
+    assert!(matches!(
+        service.receipt_for_deposit(&batch.request_id, &single[0]),
+        Err(BlockProducerServiceError::Conflict(_))
+    ));
+    assert!(matches!(
+        service.post_deposit("forged-leaf".to_string(), forged),
+        Err(BlockProducerServiceError::Producer(
+            ProductionBlockProducerError::WalletAuthorization(message)
+        )) if message.contains("stale or skipped")
+    ));
+    // The lookup survives a restart (it reads the replayed journal).
+    drop(service);
+    let mut replayed = BlockProducerService::open(&journal, &[2]).expect("replay");
+    assert_eq!(
+        replayed
+            .post_deposit("import-after-restart".to_string(), requests[1].clone())
+            .expect("an already sealed leaf"),
+        batch
+    );
+    assert_eq!(replayed.status().expect("status"), durable);
 }
 
 /// The same state named for another deployment and N-of-N re-signed by the same keys: what a

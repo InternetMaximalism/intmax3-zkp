@@ -662,6 +662,9 @@ impl ValidityProverService {
                         && error.to_string().contains(STABLE_HEAD_RETRY) =>
                 {
                     attempt += 1;
+                    // An immediate re-read meets the same disagreement when the members of an
+                    // RPC pool report different finalized heads; give them time to converge.
+                    std::thread::sleep(std::time::Duration::from_millis(500));
                 }
                 result => return result,
             }

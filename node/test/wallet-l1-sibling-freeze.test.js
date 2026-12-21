@@ -32,7 +32,7 @@ const candidateId = n => '0x' + String(n).padStart(2, '0').repeat(32);
 // `order`: the channels of the two journaled signed blocks 5 and 6, in journal order. The stubbed
 // producer behaves like the daemon after hunt-2: one candidate per signed block, the next one
 // provable only after the previous one is acknowledged.
-function runner({ l1, timers, order, thawUntil = 9_999_999_999 }) {
+function runner({ l1, timers, order, thawUntil = 9_999_999_999, posted = 4 }) {
   const spans = order.map((channelId, i) => ({
     receipt: { candidateId: candidateId(i + 1), initialBlockNumber: 4 + i, finalBlockNumber: 5 + i },
     subBlocks: [{ channelId }],
@@ -51,6 +51,7 @@ function runner({ l1, timers, order, thawUntil = 9_999_999_999 }) {
     sh(bin, args) {
       if (bin === 'cast' && args[0] === 'call') {
         if (args[2].startsWith('closeThawUntil')) return String(thawUntil) + '\n';
+        if (args[2].startsWith('blockNumber')) return String(posted) + '\n';
         const answers = l1[Number(args[3])] || {};
         if (args[2].startsWith('recordPost')) {
           if (answers.frozen && answers.postRefused) throw Object.assign(new Error('cast call failed'), { stderr: 'execution reverted, data: "0x13d6fe1a"' });
@@ -158,6 +159,19 @@ test('T1-1 remaining limit: a sibling L1 REFUSES, journaled AHEAD of the victim,
   l1[SIBLING].frozen = 0;
   timers.shift().fn();
   await settle();
+  assert.deepEqual(r.published, [SIBLING, VICTIM]);
+  assert.equal(r.finalized(), 6);
+  assert.equal(r.withheld(), null);
+});
+
+// Rehearsal 2026-12-20: the publisher stopped after block 5 was posted and finalized on L1 and
+// before the producer was told; then the block's channel exited. The pending candidate holds no
+// sub-block L1 would take again, so it is finished (acknowledged) and the next block is published.
+test('a candidate already on L1 is finished even though its channel has exited since', async () => {
+  const timers = [];
+  const l1 = { [SIBLING]: { manager: MANAGER_Y, frozen: 1, exited: '0x' + 'ab'.repeat(32) }, [VICTIM]: { manager: MANAGER_B, frozen: 0 } };
+  const r = runner({ l1, timers, order: [SIBLING, VICTIM], posted: 5 });
+  await r.run();
   assert.deepEqual(r.published, [SIBLING, VICTIM]);
   assert.equal(r.finalized(), 6);
   assert.equal(r.withheld(), null);

@@ -2061,7 +2061,8 @@ impl LiveBalanceService {
             request,
             deposit_salt,
         })?;
-        if let Some(receipt) = self.idempotent_result(&producer_receipt.request_id, fingerprint)? {
+        let applied_key = applied_deposit_key(producer, producer_receipt, request)?;
+        if let Some(receipt) = self.idempotent_result(&applied_key, fingerprint)? {
             verify_deposit_receipt(producer, producer_receipt, request)?;
             return Ok(receipt);
         }
@@ -2073,7 +2074,18 @@ impl LiveBalanceService {
             ));
         }
         verify_deposit_receipt(producer, producer_receipt, request)?;
-        self.require_new_producer_generation(producer_receipt)?;
+        // A deposit block is journaled before the channel signs its import, and the channel may
+        // apply newer blocks in between (a credit, a debit). Refusing the older block would leave
+        // the deposit uncreditable until the channel closes, at the choice of whoever delays the
+        // import. Same rule as a credit: one journal entry is applied once, and the Balance
+        // proof's deposit nullifier refuses a second import of the same deposit. A deposit batch
+        // entry seals several leaves, possibly several of this channel: there the unit applied
+        // once is the (entry, deposit index) pair that `applied_key` names.
+        self.require_unapplied_producer_block(
+            producer,
+            producer_receipt,
+            applied_key != producer_receipt.request_id,
+        )?;
 
         let expected_receiver =
             calculate_recipient_from_user_id(self.disk.channel_id, deposit_salt);
@@ -2150,7 +2162,7 @@ impl LiveBalanceService {
         candidate.signed_head_exit_kit = None;
         let result = make_receipt(&candidate, producer_receipt, &self.circuits.balance)?;
         candidate.applied.push(AppliedTransition {
-            request_id: producer_receipt.request_id.clone(),
+            request_id: applied_key,
             request_fingerprint: fingerprint,
             producer_receipt: producer_receipt.clone(),
             result: result.clone(),
@@ -2172,11 +2184,12 @@ impl LiveBalanceService {
         // Crash recovery may replay this command after phase 2 already cleared the one-time salt.
         // The producer journal authenticates the exact request; an already-applied entry with the
         // same exact receipt is therefore safe to return without reconstructing the retired salt.
+        let applied_key = applied_deposit_key(producer, producer_receipt, request)?;
         if let Some(applied) = self
             .disk
             .applied
             .iter()
-            .find(|entry| entry.request_id == producer_receipt.request_id)
+            .find(|entry| entry.request_id == applied_key)
         {
             verify_deposit_receipt(producer, producer_receipt, request)?;
             if applied.producer_receipt != *producer_receipt {
@@ -2792,7 +2805,7 @@ impl LiveBalanceService {
             debit_payload,
             descriptor,
         )?;
-        self.require_unapplied_producer_block(producer, producer_receipt)?;
+        self.require_unapplied_producer_block(producer, producer_receipt, false)?;
         if source_artifact.producer_receipt != *producer_receipt
             || source_artifact
                 .source_backing
@@ -3052,6 +3065,29 @@ impl LiveBalanceService {
         descriptor: &InterChannelTransferDescriptor,
         withdrawal_prover: Address,
     ) -> Result<BurnWithdrawalProof, LiveBalanceServiceError> {
+        self.prove_burn_withdrawal_at(
+            producer,
+            &producer.current_anchor()?,
+            producer_request_id,
+            descriptor,
+            withdrawal_prover,
+        )
+    }
+
+    /// [`Self::prove_burn_withdrawal`] anchored at `proof_anchor`, an authenticated journal
+    /// anchor that need not be the head. L1 pays a withdrawal only against a root that ends a
+    /// finalized validity batch; a payout that can only be proved at the moving head is refused
+    /// for as long as other channels keep adding blocks. The anchor must include the burn's own
+    /// block and the state this channel's Balance proof already ends at; the proof cannot be
+    /// built for an earlier one, and it is refused before any proving.
+    pub fn prove_burn_withdrawal_at(
+        &self,
+        producer: &BlockProducerService,
+        proof_anchor: &BlockProducerAnchor,
+        producer_request_id: &str,
+        descriptor: &InterChannelTransferDescriptor,
+        withdrawal_prover: Address,
+    ) -> Result<BurnWithdrawalProof, LiveBalanceServiceError> {
         self.ensure_healthy()?;
         let entry = self
             .disk
@@ -3147,8 +3183,31 @@ impl LiveBalanceService {
         let tx_merkle_proof = tx_tree.prove(self.disk.channel_id.as_u64());
         let tx_v2_merkle_proof = canonical_tx_v2_tree.prove(self.disk.channel_id.as_u64());
 
-        let proof_anchor = producer.current_anchor()?;
-        let generator = self.generator(producer)?;
+        let balance_pis = balance_public_inputs(
+            &decode_balance_proof(&self.disk, &self.circuits.balance)?,
+            &self.circuits.balance,
+        )?;
+        if proof_anchor.generation < entry.producer_receipt.generation
+            || proof_anchor.block_number < balance_pis.public_state.block_number.as_u64()
+        {
+            return Err(LiveBalanceServiceError::InvalidRequest(format!(
+                "producer anchor generation {} block {} is before the burn (generation {}) or \
+                 before the block this channel's Balance proof ends at ({})",
+                proof_anchor.generation,
+                proof_anchor.block_number,
+                entry.producer_receipt.generation,
+                balance_pis.public_state.block_number.as_u64()
+            )));
+        }
+        let proof_anchor = proof_anchor.clone();
+        let historical;
+        let proof_producer = if proof_anchor == producer.current_anchor()? {
+            producer.producer()?
+        } else {
+            historical = producer.producer_at_anchor(&proof_anchor)?;
+            &historical
+        };
+        let generator = self.generator_from_producer(proof_producer)?;
         let single_withdrawal_data = SingleWithdrawalData {
             tx_tree_root,
             tx,
@@ -3212,9 +3271,7 @@ impl LiveBalanceService {
             ));
         }
 
-        let ext_public_state = producer
-            .producer()
-            .map_err(|e| LiveBalanceServiceError::ProducerReconciliation(e.to_string()))?
+        let ext_public_state = proof_producer
             .witness_handle()
             .map_err(|e| LiveBalanceServiceError::ProducerReconciliation(e.to_string()))?
             .borrow()
@@ -3262,10 +3319,30 @@ impl LiveBalanceService {
         descriptor: &InterChannelTransferDescriptor,
         withdrawal_prover: Address,
     ) -> Result<PartialWithdrawalProofArtifacts, LiveBalanceServiceError> {
+        self.burn_payout_artifacts_at(
+            producer,
+            &producer.current_anchor()?,
+            producer_request_id,
+            descriptor,
+            withdrawal_prover,
+        )
+    }
+
+    /// [`Self::burn_payout_artifacts`] anchored at `proof_anchor`; see
+    /// [`Self::prove_burn_withdrawal_at`].
+    pub fn burn_payout_artifacts_at(
+        &self,
+        producer: &BlockProducerService,
+        proof_anchor: &BlockProducerAnchor,
+        producer_request_id: &str,
+        descriptor: &InterChannelTransferDescriptor,
+        withdrawal_prover: Address,
+    ) -> Result<PartialWithdrawalProofArtifacts, LiveBalanceServiceError> {
         use std::time::Instant;
         let t_all = Instant::now();
-        let proved = self.prove_burn_withdrawal(
+        let proved = self.prove_burn_withdrawal_at(
             producer,
+            proof_anchor,
             producer_request_id,
             descriptor,
             withdrawal_prover,
@@ -3856,17 +3933,23 @@ impl LiveBalanceService {
     /// import of the same transfer. A producer rollback stays refused: the newest entry this
     /// service applied must still be the journal's entry at that generation, which fixes the
     /// whole journal prefix the supplied (already journal-authenticated) receipt lives in.
+    ///
+    /// `deposit_batch_leaf`: the receipt is a deposit batch entry and the caller applies ONE of
+    /// its leaves under that leaf's own key (`applied_deposit_key`, already found unapplied by
+    /// `idempotent_result`). Other leaves of the same entry may then be applied already; any
+    /// other use of the generation is still refused.
     fn require_unapplied_producer_block(
         &self,
         producer: &BlockProducerService,
         receipt: &BlockProducerReceipt,
+        deposit_batch_leaf: bool,
     ) -> Result<(), LiveBalanceServiceError> {
-        if self
-            .disk
-            .applied
-            .iter()
-            .any(|entry| entry.producer_receipt.generation == receipt.generation)
-        {
+        if self.disk.applied.iter().any(|entry| {
+            entry.producer_receipt.generation == receipt.generation
+                && !(deposit_batch_leaf
+                    && entry.producer_receipt == *receipt
+                    && is_deposit_leaf_key(&entry.request_id, &receipt.request_id))
+        }) {
             return Err(LiveBalanceServiceError::ProducerReconciliation(format!(
                 "producer receipt generation {} was already applied by another request",
                 receipt.generation
@@ -3878,10 +3961,10 @@ impl LiveBalanceService {
             .iter()
             .max_by_key(|entry| entry.producer_receipt.generation)
         {
-            let canonical = producer.receipt(&newest.request_id)?.ok_or_else(|| {
+            let journal_id = &newest.producer_receipt.request_id;
+            let canonical = producer.receipt(journal_id)?.ok_or_else(|| {
                 LiveBalanceServiceError::ProducerReconciliation(format!(
-                    "applied producer request {:?} is absent from the journal (rollback)",
-                    newest.request_id
+                    "applied producer request {journal_id:?} is absent from the journal (rollback)"
                 ))
             })?;
             verify_exact_receipt(producer, &newest.producer_receipt, &canonical)?;
@@ -3965,6 +4048,39 @@ fn build_circuits() -> (SpendCircuit<F, C, D>, BalanceProcessor<F, C, D>) {
     let spend = SpendCircuit::<F, C, D>::new();
     let balance = BalanceProcessor::<F, C, D>::new(&spend.data.verifier_data());
     (spend, balance)
+}
+
+/// Separator of a deposit-leaf applied key. It is not a producer request-id character
+/// (`validate_request_id`), so a leaf key never equals the request id of a journal entry.
+const DEPOSIT_LEAF_KEY_SEPARATOR: &str = "#deposit:";
+
+/// Key under which one received L1 deposit is recorded in `applied`.
+///
+/// A dedicated deposit block (`postDeposit`) seals one leaf, and its key is the journal entry's
+/// request id, as in every snapshot written before deposit batches were importable. A deposit
+/// batch entry seals several leaves, possibly several of this channel, so the key also names the
+/// leaf: `<request id>#deposit:<deposit index>`. Either way one (journal entry, deposit index)
+/// pair has exactly one key, and a key is applied at most once.
+fn applied_deposit_key(
+    producer: &BlockProducerService,
+    receipt: &BlockProducerReceipt,
+    request: &ProductionDepositRequest,
+) -> Result<String, LiveBalanceServiceError> {
+    Ok(if producer.is_deposit_batch(&receipt.request_id)? {
+        format!(
+            "{}{DEPOSIT_LEAF_KEY_SEPARATOR}{}",
+            receipt.request_id, request.deposit_index
+        )
+    } else {
+        receipt.request_id.clone()
+    })
+}
+
+/// Whether `key` is the applied key of one leaf of the deposit batch entry `journal_request_id`.
+fn is_deposit_leaf_key(key: &str, journal_request_id: &str) -> bool {
+    key.strip_prefix(journal_request_id)
+        .and_then(|rest| rest.strip_prefix(DEPOSIT_LEAF_KEY_SEPARATOR))
+        .is_some_and(|index| index.parse::<u64>().is_ok_and(|n| n.to_string() == index))
 }
 
 fn verify_deposit_receipt(
@@ -4435,16 +4551,26 @@ fn verify_snapshot_semantics(
     let mut newest_producer_generation = 0u64;
     let mut previous_balance_generation = 0u64;
     let mut seen_ids = std::collections::HashSet::new();
-    let mut seen_generations = std::collections::HashSet::new();
+    let mut seen_generations = std::collections::HashMap::new();
     for entry in &disk.applied {
-        // Every entry names a distinct journal entry. An own send must be newer than every
-        // earlier entry; a receive may name an older block, because a credit is imported after
-        // this channel moved on (`require_unapplied_producer_block`).
+        // Every entry names a distinct journal entry, except the leaves of one deposit batch
+        // entry: each of those is its own entry here, keyed by (journal entry, deposit index)
+        // (`applied_deposit_key`), and they share that journal entry's exact receipt. An own send
+        // must be newer than every earlier entry; a receive may name an older block, because a
+        // credit is imported after this channel moved on (`require_unapplied_producer_block`).
         let block_ordered = entry.send_material.is_some();
-        if entry.request_id != entry.producer_receipt.request_id
+        let batch_leaf = !block_ordered
+            && is_deposit_leaf_key(&entry.request_id, &entry.producer_receipt.request_id);
+        let generation_reused = seen_generations
+            .insert(
+                entry.producer_receipt.generation,
+                batch_leaf.then_some(&entry.producer_receipt),
+            )
+            .is_some_and(|earlier| !batch_leaf || earlier != Some(&entry.producer_receipt));
+        if (entry.request_id != entry.producer_receipt.request_id && !batch_leaf)
             || !seen_ids.insert(entry.request_id.as_str())
             || entry.producer_receipt.generation == 0
-            || !seen_generations.insert(entry.producer_receipt.generation)
+            || generation_reused
             || (block_ordered && entry.producer_receipt.generation <= newest_producer_generation)
             || entry.result.producer_generation != entry.producer_receipt.generation
             || entry.result.producer_entry_hash != entry.producer_receipt.entry_hash
@@ -4602,10 +4728,10 @@ fn verify_snapshot_semantics(
             ));
         }
         if let Some(producer) = producer {
-            let canonical = producer.receipt(&last.request_id)?.ok_or_else(|| {
+            let journal_id = &last.producer_receipt.request_id;
+            let canonical = producer.receipt(journal_id)?.ok_or_else(|| {
                 LiveBalanceServiceError::ProducerReconciliation(format!(
-                    "processed producer request {:?} is absent after journal replay",
-                    last.request_id
+                    "processed producer request {journal_id:?} is absent after journal replay"
                 ))
             })?;
             verify_exact_receipt(producer, &last.producer_receipt, &canonical)?;

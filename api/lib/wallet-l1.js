@@ -159,7 +159,14 @@ function frozenChannelsInCandidate(ch, posting) {
   const rollup = cli.rollupOf(ch);
   const blocksByChannel = new Map();
   const first = Number(posting.receipt.initialBlockNumber || 0) + 1;
+  // A sub-block L1 already holds is never posted again, so no `recordPost` can refuse it: a
+  // candidate that reached L1 before its channel exited, but whose acknowledgement was lost (the
+  // publisher stopped between the L1 transactions and the acknowledge), only has to be finished.
+  // Refusing it here halted the block producer for every channel (rehearsal 2026-12-20).
+  const posted = Number(cli.sh('cast', ['call', rollup, 'blockNumber()(uint64)', '--rpc-url', cli.RPC]).trim().split(/\s+/)[0]);
+  if (!Number.isSafeInteger(posted)) throw new Error('rollup blockNumber() is unreadable');
   posting.subBlocks.forEach((sub, index) => {
+    if (first + index <= posted) return;
     const id = Number(sub.channelId);
     // Channel id 0 is the keyless deposit / registration block: `recordPost` ignores it.
     if (id === 0) return;

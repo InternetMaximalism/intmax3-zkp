@@ -126,6 +126,20 @@ function sign(bundle) {
     .digest('hex');
 }
 
+// Header-only peer check, tested by the receiver BEFORE it reads the body: a bundle may be up to
+// 1 GB, and a caller that does not hold the cluster secret must not get that much buffered and
+// parsed. It names no content (the bundle signature above does) and is valid for MAX_SKEW_MS.
+function gateHeader(now = Date.now()) {
+  return `${now}.${crypto.createHmac('sha256', SECRET).update(`live-replica-gate|${now}`).digest('hex')}`;
+}
+function gateOpen(header, now = Date.now()) {
+  const [timestamp, mac] = String(header || '').split('.');
+  if (!SECRET || !/^\d{1,16}$/.test(timestamp) || Math.abs(now - Number(timestamp)) > MAX_SKEW_MS) return false;
+  const expected = Buffer.from(gateHeader(Number(timestamp)).split('.')[1], 'utf8');
+  const given = Buffer.from(String(mac || ''), 'utf8');
+  return given.length === expected.length && crypto.timingSafeEqual(given, expected);
+}
+
 // Ship channel `ch` to every peer. `sync` waits for the peers and resolves with the acknowledgement
 // list ({ acked, failed }); without it the shipment runs in the background and only logs. With
 // the cluster configured but no INTMAX_CLUSTER_SECRET, nothing is shipped and that is logged once
@@ -152,7 +166,8 @@ function replicate(ch, why, { sync = false } = {}) {
       try {
         const r = await fetch(String(peer.url).replace(/\/$/, '') + '/api/cluster/live-replica', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'x-intmax-replica-signature': signature },
+          headers: { 'Content-Type': 'application/json', 'x-intmax-replica-signature': signature,
+            'x-intmax-replica-gate': gateHeader() },
           body,
         });
         const text = await r.text();
@@ -236,6 +251,11 @@ function receive(bundle, signature) {
   if (previous && Number(previous.journalGeneration) > generation) {
     throw status(409, `replica journal generation ${generation} is behind the held ${previous.journalGeneration}`);
   }
+  // A captured bundle stays valid for MAX_SKEW_MS: an older one of the same generation must not
+  // put older snapshot and sidecars back over the newer replica.
+  if (previous && Number(previous.sentAt) > Number(bundle.sentAt)) {
+    throw status(409, `replica bundle sent at ${bundle.sentAt} is older than the held one (${previous.sentAt})`);
+  }
   for (const [rel, bytes] of Object.entries(files)) writePrivate(path.join(dir, ...rel.split('/')), bytes);
   const manifest = {
     from: bundle.from, channel: ch, receivedAt: Date.now(), sentAt: bundle.sentAt,
@@ -308,7 +328,7 @@ function promote(ch, fromKey) {
 
 function status(code, message) { const e = new Error(message); e.status = code; return e; }
 
-module.exports = { configure, configured, enabled, replicate, ensureReplicated, receive, held, promote, hostKey, REPLICA_ROOT };
+module.exports = { configure, configured, enabled, replicate, ensureReplicated, receive, gateHeader, gateOpen, held, promote, hostKey, REPLICA_ROOT };
 
 if (require.main === module) {
   const [cmd, ch, key] = process.argv.slice(2);

@@ -41,6 +41,14 @@ function isLoopbackHost(host) {
   return normalized === '127.0.0.1' || normalized === '::1' || normalized === 'localhost';
 }
 
+// Without a bearer token the listener is loopback-only and trusts whoever can reach it. A web
+// page whose name is re-pointed at 127.0.0.1 (DNS rebinding) reaches it too, as a same-origin
+// request, so the name the client used must itself be a loopback name.
+function loopbackRequest(req) {
+  const named = String(req.headers.host || '').trim().toLowerCase();
+  return isLoopbackHost(named.startsWith('[') ? named.replace(/\]:\d+$/, ']') : named.replace(/:\d+$/, ''));
+}
+
 function resolveHttpSecurity(cfg, env = process.env) {
   const host = cfg.cosignerHost || '127.0.0.1';
   const bearerToken = env.INTMAX_COSIGNER_BEARER_TOKEN || '';
@@ -237,6 +245,11 @@ async function main() {
     const expectedMethod = m[2] === 'snapshot' ? 'GET' : 'POST';
     if (req.method !== expectedMethod) {
       res.writeHead(405, { allow: expectedMethod }).end(JSON.stringify({ error: 'method not allowed' }));
+      req.resume();
+      return;
+    }
+    if (!httpSecurity.bearerToken && !loopbackRequest(req)) {
+      res.writeHead(403).end(JSON.stringify({ error: 'forbidden host' }));
       req.resume();
       return;
     }

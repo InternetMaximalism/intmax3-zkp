@@ -41,7 +41,9 @@ authenticated `/close/claim` proxy can reach the native prover without reusing t
 bearer.
 
 `DELEGATE_SEED_HEX` is mandatory for the daemon and must be retained in an operator secret store:
-it deterministically restores the same Falcon/Regev identity after restart. It is never written to
+it deterministically restores the same Falcon/Regev identity after restart. The identity is derived
+from the seed AND the configured chain id, rollup and channel id (one key pair per channel of a
+deployment), so the slot must have been joined with that derived identity. It is never written to
 the node store or snapshot vault. Losing it makes the signed delegate slot unspendable; exposing it
 gives control of that slot. Browser localStorage seed persistence remains testnet-only.
 

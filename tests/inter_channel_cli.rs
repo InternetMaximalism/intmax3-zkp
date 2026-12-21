@@ -2109,6 +2109,49 @@ fn inter_credit_cli_signs_nothing_when_the_rollup_cannot_be_read() {
         state_before
     );
 
+    // A readable Rollup on which the source block is posted with this head but not finalized,
+    // 40 blocks above the finalized state, and no validity proof presented. Nothing is signed.
+    // hunt-4 K1-02: every read names the L1 block by its hash (the stub refuses any other read).
+    // hunt-4 K1-03: without a presented proof the per-block walk of the unfinalized range is
+    // not started; the block number comes from an untrusted package.
+    let mut view = RollupView {
+        chain_id: DEVNET_CHAIN_ID,
+        l1_block_number: 500,
+        rollup: "0x0000000000000000000000000000000000000043".into(),
+        posted: (40, [0x11; 32]),
+        ..RollupView::default()
+    };
+    view.posted_head_digests.insert(1, word(a_head.digest));
+    let stub = RollupRpcStub::spawn(view);
+    let path = path_with_cast();
+    let (status, log) = run_status(
+        &ch_b,
+        B_ID,
+        &["cosign-inter-credit", package_arg, "--source-block=1"],
+        &[("RPC", &stub.url), ("PATH", &path)],
+    );
+    let served = stub.take_served();
+    assert_eq!(status, Some(3), "{log}\n{served:?}");
+    assert!(
+        log.contains("\"cause\":\"source_not_final\""),
+        "{log}\n{served:?}"
+    );
+    assert!(
+        served.iter().any(|read| read == "postedHeadDigest(1)")
+            && !served.iter().any(|read| read.starts_with("REFUSED")),
+        "the Rollup was read, every read at the head block's hash: {served:?}"
+    );
+    assert!(
+        !served
+            .iter()
+            .any(|read| read.starts_with("blockHashChainAt(")),
+        "no walk of the unfinalized blocks without a presented proof: {served:?}"
+    );
+    assert_eq!(
+        std::fs::read(ch_b.join("cli_state.json")).unwrap(),
+        state_before
+    );
+
     // A package addressed to another channel is refused outright by the wrong channel.
     let a_before = std::fs::read(ch_a.join("cli_state.json")).unwrap();
     let (status, log) = run_status(

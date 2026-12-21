@@ -74,6 +74,8 @@ function createCluster(opts) {
     }
   }
 
+  const bareUrl = (u) => String(u).replace(/\/$/, '');
+  const leaderUrl = hosts.map((h) => bareUrl(h.url)).sort()[0];
   const rounds = {};   // rounds[ch][nextDigest] = round
   const halted = {};   // halted[ch] = { nextDigest, since, missing, closedAt? }
 
@@ -243,6 +245,17 @@ function createCluster(opts) {
       err.halted = true;
       throw err;
     }
+    // One coordinator per round. A signer's anti-equivocation ledger is per host and binds the
+    // host for ever to the first successor of a head it signs: two rounds for two successors of
+    // one head, started at two hosts (or twice here), can leave the hosts bound to different
+    // successors, and then no successor of that head ever collects N-of-N. So only the leader
+    // (lowest URL) starts rounds, and only one unfinished successor per head.
+    if (bareUrl(self.url) !== leaderUrl) {
+      return (await post(leaderUrl, '/api/cluster/cosign', { channel: ch, payload, from: self.url })).state;
+    }
+    const sibling = Object.values(rounds[ch] || {}).find((o) => !o.completed
+      && o.prevDigest === prevOf(payload) && o.nextDigest !== digestOf(payload));
+    if (sibling) throw new Error(`channel ${ch}: another successor of this head is being signed (${sibling.nextDigest}); retry`);
     const r = openRound(ch, payload);
     const done = new Promise((resolve, reject) => r.waiters.push({ resolve, reject }));
     done.catch(() => {}); // the caller gets the rejection below; never an unhandled one
@@ -256,6 +269,11 @@ function createCluster(opts) {
       throw e;
     }
     return done;
+  }
+
+  // Peer entry: a wallet's proposal that reached a host other than the leader.
+  async function onCosign({ channel, payload }) {
+    return { state: await cosign(Number(channel), payload) };
   }
 
   // Peer entry: a proposal from another host.
@@ -359,7 +377,7 @@ function createCluster(opts) {
   function stopWatchdog() { if (watchdog) { clock.clearTimeout(watchdog); watchdog = null; } }
 
   return {
-    cosign, onPropose, onSignature, onMissing, onHalt,
+    cosign, onCosign, onPropose, onSignature, onMissing, onHalt,
     halted: haltInfo, status, watch, tick, startWatchdog, stopWatchdog,
     hosts: () => hosts.map((h) => ({ url: h.url, slots: [...(h.slots || [])] })),
     constants: { warnMs, haltMs, closeMs, MAX_SIG_CLUSTER },

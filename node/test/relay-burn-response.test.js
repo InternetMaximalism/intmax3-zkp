@@ -61,8 +61,9 @@ test('a slim debit on a superseded head is a stale anchor, not a relay failure',
     let thrown;
     try { context.fullDebitPayload(7, { anchorDigest: '0xold', proposedDigest: '0xnext' }); } catch (e) { thrown = e; }
     assert.ok(thrown && thrown.staleAnchor, 'the route answers 409 (sendRouteError maps staleAnchor)');
-    assert.deepEqual(fs.readdirSync(path.join(dir, 'slim_debits')).filter(n => !n.endsWith('.slim.json')), [],
-      'no inflated payload is cached for a stale debit');
+    // K4-09: nor does the refused request body stay on disk (the route is open).
+    assert.deepEqual(fs.readdirSync(path.join(dir, 'slim_debits')), [],
+      'no inflated payload is cached for a stale debit, and nothing of the refused request is kept');
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 

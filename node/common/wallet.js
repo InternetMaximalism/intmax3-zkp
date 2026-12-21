@@ -8,6 +8,7 @@ const MAX_SLOT_INDEX = (1 << 20) - 1;
 // The WASM module is LAZY-loaded so this file imports without the build present (pure-logic unit
 // tests do not need it). If the module is missing, methods throw a clear, actionable error.
 
+const crypto = require('crypto');
 const path = require('path');
 const { proveClaimDelegationSync } = require('../claim-prover');
 
@@ -43,6 +44,20 @@ function requiredBaseNonce(value, operation) {
     throw new Error(`a current uint32 base nonce is required for ${operation} (an exact numeric integer)`);
   }
   return value;
+}
+
+// One stored seed, one key pair per (chain, rollup, channel): a delegated Regev secret key
+// (claim delegation) must not decrypt the same owner's slot in another channel or redeployment.
+// Same derivation as the wallet page (`channelKeySeed` in hosting/wallet/wallet-live.html).
+function channelKeySeed(seedHex, { chainId, rollup, channel } = {}) {
+  const seed = String(seedHex).replace(/^0x/, '').toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(seed) || !Number.isSafeInteger(Number(chainId)) || Number(chainId) <= 0
+      || !/^0x[0-9a-fA-F]{40}$/.test(String(rollup)) || !Number.isSafeInteger(channel) || channel < 0) {
+    throw new Error('channelKeySeed needs a 32-byte hex seed and { chainId, rollup, channel }');
+  }
+  return crypto.createHash('sha256').update(
+    ['intmax3-channel-key-v1', seed, Number(chainId), String(rollup).toLowerCase(), channel].join('|'),
+  ).digest('hex');
 }
 
 class Wallet {
@@ -106,10 +121,12 @@ class Wallet {
     return w.wallet_set_deployment(this.deployment.chainId, this.deployment.rollup);
   }
 
-  // Identity / session
-  keygen(seedHex) {
+  // Identity / session. With `scope` ({ chainId, rollup, channel }) the key pair is the one of
+  // that channel of that deployment (`channelKeySeed`), as in the wallet page.
+  keygen(seedHex, scope) {
     const w = this._load();
-    const identity = JSON.parse(seedHex ? w.wallet_keygen_seeded(seedHex) : w.wallet_keygen());
+    const keySeed = seedHex && scope ? channelKeySeed(seedHex, scope) : seedHex;
+    const identity = JSON.parse(keySeed ? w.wallet_keygen_seeded(keySeed) : w.wallet_keygen());
     this.hasSession = true;
     if (this.deployment) this._bindDeployment();
     return identity;
@@ -215,4 +232,4 @@ class Wallet {
   }
 }
 
-module.exports = { Wallet };
+module.exports = { Wallet, channelKeySeed };

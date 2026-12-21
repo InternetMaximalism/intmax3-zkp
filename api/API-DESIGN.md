@@ -170,9 +170,10 @@ Client-side computation. No server endpoint needed — the client calls WASM dir
 
 **Current status:**
 - CLI: `init` — implemented
-- Relay: `POST /api/init` — implemented. Off the devnet the body also carries `joinProof`: an
-  EIP-191 `personal_sign` by the contribution's `recipient` over the join text
-  (`joinProofMessage` in node/common/wallet-join-identity.js: chain id, rollup, channel, `pkG`);
+- Relay: `POST /api/init` — implemented. Off the devnet the body also carries `joinProof`:
+  `{ signature, issued }`, an EIP-191 `personal_sign` by the contribution's `recipient` over the
+  join text (`joinProofMessage` in node/common/wallet-join-identity.js: chain id, rollup, channel,
+  `pkG`, exit address, site host, issue time in unix seconds; refused when older than 10 minutes);
   without it the relay answers 403 `JOIN_PROOF_REQUIRED` and writes nothing
   (`INTMAX_JOIN_PROOF=0|1` overrides the default). The proof is not passed to the CLI.
 - WASM: client calls `importChannel` after receiving the snapshot

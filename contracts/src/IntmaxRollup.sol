@@ -75,6 +75,7 @@ contract IntmaxRollup {
     error CommitmentMismatch();
     /// @dev `finalize`: no submission with this id was ever posted.
     error SubmissionNotFound();
+    error TimedOutNotFirstInLine();
     error AlreadyFinalized();
     /// @dev `fullVerify` 1: the proof's final height moves `latestFinalizedBlockNumber` BACKWARDS.
     error FinalizedHeightRegression();
@@ -697,6 +698,10 @@ contract IntmaxRollup {
     ///         Updated by finalize().
     uint64 public latestFinalizedBlockNumber;
 
+    /// @dev L1 block of the last successful `finalize`: since then the submission that starts at
+    ///      `latestFinalizedBlockNumber + 1` has been first in line. Shares the slot above.
+    uint64 internal _lastFinalizeL1Block;
+
     // -----------------------------------------------------------------------
     // Fraud/Stake configuration
     // -----------------------------------------------------------------------
@@ -746,8 +751,6 @@ contract IntmaxRollup {
     uint256 private constant FRAUD_REWARD_PERCENT = 90;
     uint256 private constant FRAUD_TREASURY_PERCENT = 10;
 
-    /// @notice Submissions not finalized within this many Eth blocks after posting
-    ///         can be removed unconditionally via fraudProof (no proof needed).
     /// @dev `_mleVerdict` outcomes — see `_mleVerdict` for why three failure modes are kept apart.
     uint8 private constant MLE_INVALID = 0; // verifier reverted InvalidMleProof (only fraud evidence)
     uint8 private constant MLE_VALID = 1; // verifier RETURNED true
@@ -775,6 +778,10 @@ contract IntmaxRollup {
     ///      change; the parent full-transaction resource gate must be rerun with the 2^24 cap.
     uint256 private constant MIN_MLE_VERIFY_GAS = 8_000_000;
 
+    /// @dev Counted in L1 blocks, not seconds: 12 hours at 12-second blocks. On a chain with
+    ///      faster blocks the window is shorter in time (2 hours at 2 seconds) while every close
+    ///      timer stays in seconds, and a first-in-line producer that cannot land its `finalize`
+    ///      inside it forfeits even for a valid proof. Deploy on 12-second L1 blocks only.
     uint256 private constant FINALIZE_DEADLINE_BLOCKS = 5 * 60 * 12;
     address public immutable fraudTreasury;
 
@@ -1868,6 +1875,7 @@ contract IntmaxRollup {
         latestFinalizedStateRoot = stateRoot;
         isFinalizedStateRoot[stateRoot] = true; // permanent; enables withdrawals against any finalized root
         latestFinalizedBlockNumber = validityPIs.finalBlockNumber;
+        _lastFinalizeL1Block = uint64(block.number);
 
         emit Finalized(submissionId, stateRoot);
         // The proof covers every block up to this batch's end, so every earlier post of the
@@ -1895,9 +1903,10 @@ contract IntmaxRollup {
     ///      commitment includes the Eth block number at posting time.
     ///   2. Fraud proofs CANNOT target submissions at or before the latest
     ///      finalized intmax block (reverts with SubmissionBeforeFinalizedBlock).
-    ///   3. Submissions not finalized within FINALIZE_DEADLINE_BLOCKS (3600 Eth
-    ///      blocks, ~12 hours) after posting are removed unconditionally — no ZKP
-    ///      verification required.
+    ///   3. The first submission in line, once it has been first in line and posted for
+    ///      more than FINALIZE_DEADLINE_BLOCKS (3600 Eth blocks, ~12 hours), is removed
+    ///      without ZKP verification, whether or not its proof is valid, and its producer
+    ///      forfeits `baseStake + postStake`. A later submission is removed only with it.
     ///   4. On successful fraud proof, the target submission AND all subsequent
     ///      submissions are deleted and their blocks rolled back.
     ///
@@ -1929,23 +1938,34 @@ contract IntmaxRollup {
         // removed without a proof (empty `proofBytes`). It never evaluates the proof, so a
         // submission nobody can evaluate is still removable. A fraud proof supplied after the
         // deadline is still verified first, and a proven fraud forfeits the bond.
-        bool timedOut = block.number > uint256(sub.submittedAtBlock) + FINALIZE_DEADLINE_BLOCKS;
+        // SECURITY: the deadline runs from the later of the post and the last `finalize`, i.e.
+        // from the block the first in line became first in line (only that one is removable
+        // without a proof, see below). A post behind another batch cannot finalize before that
+        // batch does; with a clock running from the post, the producer in front would finalize
+        // its own batch at the deadline and remove an honest follower, taking its stake, in the
+        // same transaction.
+        uint256 clockStart = sub.submittedAtBlock;
+        if (clockStart < _lastFinalizeL1Block) clockStart = _lastFinalizeL1Block;
+        bool timedOut = block.number > clockStart + FINALIZE_DEADLINE_BLOCKS;
         bool confirmed;
         if (!timedOut || proofBytes.length != 0) {
             confirmed = _verifyFraud(submissionId, stateRoot, validityPIs, proofBytes);
         }
         if (!confirmed && !timedOut) return false;
+        // SECURITY (hunt-4 K2-2): a removal without a proven fraud takes the FIRST submission in
+        // line only (everything above it is truncated with it). Otherwise a producer parks a
+        // valid post below an unconvictable one, removes the upper one at the deadline for free
+        // and finalizes the parked one: a finalization halt at no cost.
+        if (!confirmed && meta.startBlockNumber != latestFinalizedBlockNumber + 1) revert TimedOutNotFirstInLine();
 
-        // SECURITY: a timed-out submission that was FIRST in line waited for nothing below it,
-        // so its own producer left it unfinalized; it forfeits `baseStake + postStake` (capped at
+        // SECURITY: a timed-out submission was FIRST in line for the whole deadline and waited
+        // for nothing below it, so its own producer left it unfinalized; it forfeits `baseStake + postStake` (capped at
         // the bond) to the treasury. Without this a producer could halt finalization for the
         // whole deadline with a post nobody can convict (a blob that is not a proof of the
         // batch), again and again, at no cost. The remover gets no share, so removing one's own
-        // post recovers nothing. A timed-out submission behind another one, and every post
-        // truncated with the target, forfeit nothing: they may only have waited. Pull-payment.
-        address timedOutFirstInLine = (!confirmed && meta.startBlockNumber == latestFinalizedBlockNumber + 1)
-            ? sub.submitter
-            : address(0);
+        // post recovers nothing. Every post truncated with the target forfeits nothing: it may
+        // only have waited. Pull-payment.
+        address timedOutFirstInLine = confirmed ? address(0) : sub.submitter;
         _truncateSubmissions(submissionId, msg.sender, confirmed);
         if (timedOutFirstInLine != address(0)) {
             uint256 taken = _forfeitBond(bonds[timedOutFirstInLine], baseStake + postStake);

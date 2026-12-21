@@ -365,13 +365,21 @@ contract CloseFundingMaterializer {
         if (m.closeFundingMaterializer() != address(this)) revert ManagerMaterializerMismatch();
         address incumbent = managerOfChannel[channelId];
         if (incumbent != address(0) && incumbent != manager) revert ManagerAlreadyBound(channelId);
-        // The FIRST manager can be introduced only at a canonical global head: no block is
-        // pending, so the floor fixed below is never above a head a later rollback returns to.
-        // Later bindings need no such head (requiring it let a block producer that always has
-        // one block pending keep every new channel without an exit lane): they only read that
-        // fixed floor, which is at or below the finalized height, and the journal already holds
-        // the channel's pending posts and rolls them back exactly.
-        if (!_journalStarted && rollup.blockNumber() != rollup.latestFinalizedBlockNumber()) {
+        // The FIRST manager of a Rollup that already took deposits can be introduced only at a
+        // canonical global head: no block is pending, so the floor fixed below is never above a
+        // head a later rollback returns to. Nothing else needs such a head, and requiring it let
+        // a block producer that always has one block pending keep a channel without an exit
+        // lane, or (first binding: `IntmaxRollup.deposit` opens only after it) a whole Rollup
+        // without deposits:
+        //   * a Rollup with no deposit fixes no floor at all (below), and a post made before this
+        //     binding is not journaled, so `rollbackPost` leaves it alone;
+        //   * later bindings only read the fixed floor, which is at or below the finalized
+        //     height, and the journal already holds the channel's pending posts and rolls them
+        //     back exactly.
+        if (
+            !_journalStarted && rollup.depositCount() != 0
+                && rollup.blockNumber() != rollup.latestFinalizedBlockNumber()
+        ) {
             revert BindWithUnfinalizedHead();
         }
         if (incumbent == address(0)) {

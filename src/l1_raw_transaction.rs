@@ -215,7 +215,7 @@ pub fn sign_call(
         "eth_feeHistory",
         &json!(["0xa", "latest", [20.0]]),
     )?)?;
-    require_fees_within_cap(&fees, max_fee_per_gas_cap()?)?;
+    let fees = require_fees_within_cap(&fees, max_fee_per_gas_cap()?)?;
     let to_bytes: [u8; 20] = decode_hex(&to)?
         .try_into()
         .map_err(|_| "target is not 20 bytes".to_string())?;
@@ -354,21 +354,31 @@ pub fn max_fee_per_gas_cap() -> Result<Option<u128>, String> {
 }
 
 /// SECURITY: the fees come from ONE RPC's `eth_feeHistory` answer and the signer pays up to
-/// `gas limit * maxFeePerGas` for what it signs. Nothing above the cap is signed. The priority
-/// fee is covered by the same bound (a transaction pays at most `maxFeePerGas` per gas), and a
-/// priority fee above the fee cap is refused as malformed.
-pub fn require_fees_within_cap(fees: &Fees, cap: Option<u128>) -> Result<(), String> {
+/// `gas limit * maxFeePerGas` for what it signs. Nothing above the cap is signed: an estimate
+/// above the cap is lowered to it (the priority fee with it), because the calls signed here are
+/// bound to L1 deadlines (the answer to a stale close, a late claim) and a refusal lets the
+/// deadline pass while the next block is still affordable. Only a next base fee above the cap is
+/// refused: a transaction capped below it cannot be included. A priority fee above the fee cap
+/// is refused as malformed.
+pub fn require_fees_within_cap(fees: &Fees, cap: Option<u128>) -> Result<Fees, String> {
     if fees.max_priority_fee_per_gas > fees.max_fee_per_gas {
         return Err("the estimated priority fee exceeds the estimated fee cap".into());
     }
-    match cap {
-        Some(cap) if fees.max_fee_per_gas > cap => Err(format!(
-            "the RPC's fee estimate ({} wei per gas, priority {}) is above the {cap} wei cap; \
-             nothing signed (set {MAX_FEE_PER_GAS_ENV} to raise the cap, 0 to lift it)",
-            fees.max_fee_per_gas, fees.max_priority_fee_per_gas
-        )),
-        _ => Ok(()),
+    let Some(cap) = cap.filter(|cap| fees.max_fee_per_gas > *cap) else {
+        return Ok(*fees);
+    };
+    // `estimate_fees`: maxFeePerGas = 2 * next base fee + priority fee.
+    let next_base_fee = (fees.max_fee_per_gas - fees.max_priority_fee_per_gas) / 2;
+    if next_base_fee > cap {
+        return Err(format!(
+            "the next base fee ({next_base_fee} wei per gas) is above the {cap} wei cap; \
+             nothing signed (set {MAX_FEE_PER_GAS_ENV} to raise the cap, 0 to lift it)"
+        ));
     }
+    Ok(Fees {
+        max_priority_fee_per_gas: fees.max_priority_fee_per_gas.min(cap),
+        max_fee_per_gas: cap,
+    })
 }
 
 /// cast's (alloy's default) EIP-1559 fee estimate from an `eth_feeHistory(10, latest, [20])`
@@ -629,21 +639,54 @@ mod tests {
         );
     }
 
-    /// A fee estimate above the cap is refused before anything is signed; an ordinary one (a
-    /// local devnet's few wei, tens of gwei on a public chain) passes the default cap.
+    /// Nothing above the cap is signed. An estimate above it is lowered to the cap while the next
+    /// base fee is still payable under it (hunt-4 K5-04: a refusal there only lets an L1 deadline
+    /// pass); a next base fee above the cap is refused. An ordinary estimate (a local devnet's
+    /// few wei, tens of gwei on a public chain) is signed unchanged.
     #[test]
-    fn fee_estimate_above_the_cap_is_refused() {
+    fn fee_estimate_above_the_cap_is_lowered_to_it_or_refused() {
         let fees = |max_fee_per_gas: u128| Fees {
             max_priority_fee_per_gas: 1,
             max_fee_per_gas,
         };
         let cap = Some(DEFAULT_MAX_FEE_PER_GAS_WEI);
-        require_fees_within_cap(&fees(15), cap).unwrap();
-        require_fees_within_cap(&fees(60_000_000_000), cap).unwrap();
-        require_fees_within_cap(&fees(DEFAULT_MAX_FEE_PER_GAS_WEI), cap).unwrap();
-        let refusal = require_fees_within_cap(&fees(DEFAULT_MAX_FEE_PER_GAS_WEI + 1), cap);
+        for ordinary in [15, 60_000_000_000, DEFAULT_MAX_FEE_PER_GAS_WEI] {
+            assert_eq!(
+                require_fees_within_cap(&fees(ordinary), cap).unwrap(),
+                fees(ordinary)
+            );
+        }
+        // Next base fee 300 gwei (below the cap), estimate 2 * 300 + 1 gwei: signed at the cap.
+        let busy = Fees {
+            max_priority_fee_per_gas: 1_000_000_000,
+            max_fee_per_gas: 601_000_000_000,
+        };
+        assert_eq!(
+            require_fees_within_cap(&busy, cap).unwrap(),
+            Fees {
+                max_priority_fee_per_gas: 1_000_000_000,
+                max_fee_per_gas: DEFAULT_MAX_FEE_PER_GAS_WEI,
+            }
+        );
+        // A priority fee an RPC reports above the cap is lowered with it.
+        let tipped = Fees {
+            max_priority_fee_per_gas: 2 * DEFAULT_MAX_FEE_PER_GAS_WEI,
+            max_fee_per_gas: 2 * DEFAULT_MAX_FEE_PER_GAS_WEI + 2,
+        };
+        assert_eq!(
+            require_fees_within_cap(&tipped, cap).unwrap(),
+            Fees {
+                max_priority_fee_per_gas: DEFAULT_MAX_FEE_PER_GAS_WEI,
+                max_fee_per_gas: DEFAULT_MAX_FEE_PER_GAS_WEI,
+            }
+        );
+        // Next base fee above the cap: not includable under it, nothing signed.
+        let refusal = require_fees_within_cap(&fees(2 * DEFAULT_MAX_FEE_PER_GAS_WEI + 3), cap);
         assert!(refusal.unwrap_err().contains("nothing signed"));
-        require_fees_within_cap(&fees(u128::MAX), None).unwrap();
+        assert_eq!(
+            require_fees_within_cap(&fees(u128::MAX), None).unwrap(),
+            fees(u128::MAX)
+        );
         let inverted = Fees {
             max_priority_fee_per_gas: 9,
             max_fee_per_gas: 8,

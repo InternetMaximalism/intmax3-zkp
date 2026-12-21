@@ -241,6 +241,20 @@ test('browser payout is nullifier-scoped even when another aggregate claim credi
   assert.equal(MANAGER_INTERFACE.getFunction('claimWithdrawalCredit(uint32,uint256)'), null);
 });
 
+test('an acceptance under another memberPkG is still this claim (the proof leaves memberPkG free)', async () => {
+  const env = fakeEnvironment();
+  const prepared = await env.coordinator.prepare(env.artifact, env.descriptor.token_slot);
+  env.state.used = true;
+  env.state.logs = [installAccepted(env, { ...prepared.claim, memberPkG: `0x${'5a'.repeat(32)}` })];
+  const durable = (await env.coordinator.readContext()).durable;
+  const accepted = await env.coordinator.findAccepted(prepared.claim, durable);
+  assert.equal(accepted.txHash, `0x${'aa'.repeat(32)}`);
+  assert.equal((await env.coordinator.nextPayout(prepared)).kind, 'payout');
+  // The proof-bound fields still identify it.
+  env.state.logs = [installAccepted(env, { ...prepared.claim, amount: String(BigInt(prepared.claim.amount) + 1n) })];
+  await assert.rejects(() => env.coordinator.findAccepted(prepared.claim, durable), /no unique exact finalized acceptance/);
+});
+
 test('finalized payout reconciliation requires recipient signer, exact calldata, manager event and amount', async () => {
   const env = fakeEnvironment();
   const prepared = await env.coordinator.prepare(env.artifact, env.descriptor.token_slot);
@@ -720,17 +734,27 @@ test('relay rejects caller authority and journals an idempotent proof handoff at
     const journalFile = path.join(directory, 'browser_claim_journal.json');
     assert.equal(fs.statSync(journalFile).mode & 0o777, 0o600);
 
-    // A regenerated zero-knowledge proof may have different public proof bytes while proving the
-    // same nullifier/claim. Retry must return the first exact calldata, not strand the operation or
-    // silently replace the transaction the durable journal pinned.
+    // A regenerated zero-knowledge proof has different proof bytes (and may name another
+    // memberPkG, which the proof leaves free) for the same nullifier/claim. While no transaction
+    // is bound, the retry gets the calldata of the proof it presented: the wallet signs only the
+    // bytes of the proof it holds.
     prepared.transaction.data = '0x5678';
     prepared.submitDataHash = `0x${'09'.repeat(32)}`;
+    prepared.claim.memberPkG = `0x${'0f'.repeat(32)}`;
     const second = fakeResponse();
     await app.routes.get('POST /api/browser-claim/prepare')({ body: { artifact: {}, tokenSlot: 0 } }, second);
     assert.equal(second.statusCode, 200);
-    assert.equal(second.body.transaction.data, '0x1234');
+    assert.equal(second.body.transaction.data, '0x5678');
+    assert.equal(second.body.claim.memberPkG, `0x${'0f'.repeat(32)}`);
     let journal = JSON.parse(fs.readFileSync(journalFile, 'utf8'));
     assert.deepEqual(Object.keys(journal.operations), [operationId]);
+    assert.equal(journal.operations[operationId].submitDataHash, `0x${'09'.repeat(32)}`);
+    // Any proof-bound field that differs is still a collision.
+    const collidingAmount = fakeResponse();
+    prepared.claim.amount = '10';
+    await app.routes.get('POST /api/browser-claim/prepare')({ body: { artifact: {}, tokenSlot: 0 } }, collidingAmount);
+    assert.equal(collidingAmount.statusCode, 409);
+    prepared.claim.amount = '9';
     assert.equal(
       journal.operations[operationId].authority.closeFundingMaterializer,
       MATERIALIZER.toLowerCase(),
@@ -837,7 +861,7 @@ test('relay proves a delegated claim once, only for the finalized close, and ser
       return res;
     };
     const settle = () => new Promise((resolve) => setImmediate(resolve));
-    const delegation = { format: 1, regevSk: [1, -1], tokenSlot: 0, finalized };
+    const delegation = { format: 1, regevSk: [1, -1], tokenSlot: 0, view: { slot: 4 }, finalized };
 
     const foreign = await post('delegate-proof', {
       delegation: { ...delegation, finalized: { ...finalized, closeIntentDigest: `0x${'09'.repeat(32)}` } },
@@ -845,17 +869,27 @@ test('relay proves a delegated claim once, only for the finalized close, and ser
     assert.equal(foreign.statusCode, 409);
     assert.match(foreign.body.error, /not this channel's finalized close/);
     assert.equal((await post('delegate-proof', { delegation, manager: MANAGER })).statusCode, 400);
+    assert.equal((await post('delegate-proof', { delegation: { ...delegation, view: {} } })).statusCode, 400);
     assert.equal((await post('delegate-proof-status', { jobId: `0x${'00'.repeat(32)}` })).statusCode, 404);
 
     const started = await post('delegate-proof', { delegation });
     assert.equal(started.statusCode, 200);
     assert.equal(started.body.status, 'proving');
     assert.match(started.body.jobId, /^0x[0-9a-f]{64}$/);
-    assert.equal(JSON.stringify(started.body).includes('regevSk'), false);
+    assert.deepEqual(Object.keys(started.body).sort(), ['jobId', 'status']);
     const failing = await post('delegate-proof', { delegation: { ...delegation, tokenSlot: 1 } });
     await post('delegate-proof', { delegation });
+    // One unfinished proof per slot and token: a variant of the same claim does not queue.
+    const variant = await post('delegate-proof', { delegation: { ...delegation, regevSk: [1, 1] } });
+    assert.equal(variant.statusCode, 409);
     await settle();
     assert.equal(proved.length, 1, 'one proof at a time, and a repeated delegation starts none');
+    // A short waiting line: the fifth slot waiting behind the running proof is turned away.
+    const waiting = [];
+    for (let slot = 10; slot < 16; slot++) {
+      waiting.push((await post('delegate-proof', { delegation: { ...delegation, view: { slot } } })).statusCode);
+    }
+    assert.deepEqual(waiting, [200, 200, 200, 503, 503, 503]);
 
     release();
     await settle();
@@ -863,12 +897,24 @@ test('relay proves a delegated claim once, only for the finalized close, and ser
     assert.deepEqual(done.body, { jobId: started.body.jobId, status: 'done', artifact: { claim: { amount: '9' }, mleProof: {} } });
     const repeated = await post('delegate-proof', { delegation });
     assert.deepEqual(repeated.body, done.body, 'a repeated delegation is answered with the finished artifact');
+    // The finished claim is not proved again, whatever bytes ask for it.
+    const again = await post('delegate-proof', { delegation: { ...delegation, regevSk: [1, 1] } });
+    assert.deepEqual(again.body, done.body);
     assert.equal(proved.length, 2);
     release();
     await settle();
     const failed = await post('delegate-proof-status', { jobId: failing.body.jobId });
     assert.equal(failed.body.status, 'failed');
     assert.equal(failed.body.error, 'nothing to claim');
+    // Junk never evicts a finished artifact: failed jobs make room first.
+    for (let i = 0; i < 3; i++) { release(); await settle(); }
+    for (let round = 0; round < 12; round++) {
+      for (let slot = 100; slot < 104; slot++) {
+        await post('delegate-proof', { delegation: { ...delegation, tokenSlot: 1, view: { slot: slot + 10 * round } } });
+      }
+      for (let i = 0; i < 4; i++) { release(); await settle(); }
+    }
+    assert.equal((await post('delegate-proof-status', { jobId: started.body.jobId })).body.status, 'done');
   } finally {
     fs.rmSync(directory, { recursive: true, force: true });
   }
@@ -1170,6 +1216,19 @@ test('shipped browser gates reject relay recipient/token/manager substitution an
     () => gates.validateBrowserClaimAction({ ...payout, transaction: { ...payout.transaction, data: '0x8cc7e172' + word(0) + word(9) } }),
     /exact local encoding/,
   );
+  // memberPkG is free in the proof: a relay record that differs only there is the same claim.
+  const sibling = { ...payout, claim: { ...payout.claim, memberPkG: `0x${'5a'.repeat(32)}` } };
+  assert.equal(gates.validateBrowserClaimPinnedRecord(sibling, context, pin), sibling);
+  const acceptedSibling = { ...prepared, status: 'accepted', transaction: undefined, claim: sibling.claim };
+  assert.equal(gates.validateBrowserClaimPrepared(acceptedSibling, context, artifact, tokenSlot, RECIPIENT), acceptedSibling);
+  assert.throws(
+    () => gates.validateBrowserClaimPrepared({
+      ...prepared,
+      claim: sibling.claim,
+      transaction: { ...prepared.transaction, data: submitData.slice(0, 74) + '5a'.repeat(32) + submitData.slice(138) },
+    }, context, artifact, tokenSlot, RECIPIENT),
+    /calldata changed member key/,
+  );
   assert.match(html, /call\('claimDelegation'/);
   assert.doesNotMatch(html, /call\('withdrawalClaim'/);
   assert.match(html, /\/api\/browser-claim\/delegate-proof'/);
@@ -1207,4 +1266,144 @@ test('shipped browser gates reject relay recipient/token/manager substitution an
     /simulated proof revert/,
   );
   assert.deepEqual(walletRequests, ['eth_call']);
+});
+
+// The page's claim loop, run against a scripted relay.
+function claimLoopPage(script) {
+  const html = fs.readFileSync(path.join(__dirname, '../../hosting/wallet/wallet-live.html'), 'utf8');
+  const begin = html.indexOf('async function reconcileBrowserClaim');
+  const end = html.indexOf("$('btnFwClaim').onclick", begin);
+  const calls = [];
+  const sent = [];
+  const store = {};
+  const ctx = {
+    HEX32_RE: /^0x[0-9a-fA-F]{64}$/,
+    isPlainObject: (value) => !!value && typeof value === 'object' && !Array.isArray(value),
+    structuredClone,
+    setTimeout: (fn) => setImmediate(fn),
+    log: () => {},
+    walletAccount: RECIPIENT,
+    call: async () => '{}',
+    claimApi: async (pathname, body) => {
+      calls.push(pathname.replace('/api/browser-claim/', ''));
+      return script(pathname.replace('/api/browser-claim/', ''), body, sent);
+    },
+    readLocalClaim: () => (store.local ? { ...store.local } : null),
+    saveLocalClaim: (_digest, _slot, patch) => { store.local = { ...(store.local || {}), ...patch }; },
+    validateBrowserClaimPinnedRecord: (value) => value,
+    validateBrowserClaimPrepared: (value) => value,
+    validateBrowserClaimAction: (value) => value,
+    sendExactBrowserClaimTransaction: async (transaction) => {
+      sent.push(transaction.data);
+      return `0x${String(sent.length).padStart(64, '0')}`;
+    },
+  };
+  vm.createContext(ctx);
+  vm.runInContext(html.slice(begin, end), ctx);
+  return { claim: ctx.claimOneBrowserBalance, calls, sent, store };
+}
+
+test('a reverted funding transaction (pull front-run) sends the page back to /next, not into a dead poll', async () => {
+  const record = { operationId: `0x${'ab'.repeat(32)}`, authority: {}, claim: { recipient: RECIPIENT } };
+  let nextCalls = 0;
+  const page = claimLoopPage((route, body) => {
+    if (route === 'delegate-proof') return { status: 'done', artifact: {} };
+    if (route === 'prepare') return { ...record, status: 'accepted' };
+    if (route === 'next') {
+      nextCalls += 1;
+      const kind = nextCalls === 1 ? 'funding' : 'payout';
+      return { ...record, status: 'action-ready', action: { kind, txHash: null }, transaction: { data: kind } };
+    }
+    if (route === 'reconcile-action') {
+      // The first (funding) transaction reverted: the relay released its hash.
+      return body.txHash.endsWith('1')
+        ? { ...record, status: 'action-ready', action: { kind: 'funding', txHash: null } }
+        : { ...record, status: 'paid' };
+    }
+    throw new Error(`unexpected ${route}`);
+  });
+  const context = { finalized: { closeIntentDigest: `0x${'01'.repeat(32)}` } };
+  const paid = await page.claim(context, {}, { tokenSlot: 0 });
+  assert.equal(paid.status, 'paid');
+  assert.deepEqual(page.sent, ['funding', 'payout']);
+  assert.deepEqual(page.calls, ['delegate-proof', 'prepare', 'next', 'reconcile-action', 'next', 'reconcile-action']);
+});
+
+test('a resumed claim forgets a reverted action hash and a reverted submit hash', async () => {
+  const record = { operationId: `0x${'ab'.repeat(32)}`, authority: {}, claim: { recipient: RECIPIENT } };
+  const dead = `0x${'dd'.repeat(32)}`;
+  const page = claimLoopPage((route, body) => {
+    if (route === 'status') return { ...record, status: 'action-pending', action: { kind: 'funding', txHash: dead } };
+    if (route === 'reconcile-action' && body.txHash === dead) {
+      return { ...record, status: 'action-ready', action: { kind: 'funding', txHash: null } };
+    }
+    if (route === 'next') return { ...record, status: 'action-ready', action: { kind: 'payout', txHash: null }, transaction: { data: 'payout' } };
+    if (route === 'reconcile-action') return { ...record, status: 'paid' };
+    throw new Error(`unexpected ${route}`);
+  });
+  page.store.local = { ...record, actionTxHash: dead, actionKind: 'funding' };
+  const context = { finalized: { closeIntentDigest: `0x${'01'.repeat(32)}` } };
+  assert.equal((await page.claim(context, {}, { tokenSlot: 0 })).status, 'paid');
+  assert.deepEqual(page.calls, ['status', 'reconcile-action', 'next', 'reconcile-action'], 'no second proof, no dead poll');
+  assert.deepEqual(page.sent, ['payout']);
+
+  const submit = claimLoopPage((route) => {
+    if (route === 'delegate-proof') return { status: 'done', artifact: {} };
+    if (route === 'prepare') return { ...record, status: 'prepared', submitTxHash: null, transaction: { data: 'submit' } };
+    if (route === 'reconcile-submit') return { ...record, status: 'prepared', submitTxHash: null };
+    throw new Error(`unexpected ${route}`);
+  });
+  await assert.rejects(() => submit.claim(context, {}, { tokenSlot: 0 }), /reverted; retry the claim/);
+  assert.equal(submit.store.local.submitTxHash, null);
+});
+
+test('the claim key leaves the page only after the wallet\'s own provider shows the manager Closed at that state', async () => {
+  const html = fs.readFileSync(path.join(__dirname, '../../hosting/wallet/wallet-live.html'), 'utf8');
+  const begin = html.indexOf('async function assertClaimCloseOnL1');
+  const end = html.indexOf('async function ensureFinalizedClaimSnapshot', begin);
+  const word = (n) => `0x${n.toString(16).padStart(64, '0')}`;
+  const finalized = {
+    closeIntentDigest: `0x${'01'.repeat(32)}`,
+    finalChannelStateDigest: `0x${'02'.repeat(32)}`,
+    finalBalanceStateH1: `0x${'03'.repeat(32)}`,
+  };
+  const context = { authority: { manager: MANAGER }, finalized };
+  const check = (answers) => {
+    const asked = [];
+    const ctx = {
+      HEX32_RE: /^0x[0-9a-fA-F]{64}$/,
+      ensureChain: async () => {},
+      walletProvider: {
+        async request({ method, params }) {
+          assert.equal(method, 'eth_call');
+          assert.equal(params[0].to, MANAGER);
+          asked.push(params[0].data);
+          return answers[params[0].data];
+        },
+      },
+    };
+    vm.createContext(ctx);
+    vm.runInContext(html.slice(begin, end), ctx);
+    return ctx.assertClaimCloseOnL1(context, { chainId: 1 }).then(() => asked);
+  };
+  const closed = {
+    '0x0bc5db6a': word(2),
+    '0x998363a7': finalized.closeIntentDigest,
+    '0x003cd8f9': finalized.finalChannelStateDigest,
+    '0x81405673': finalized.finalBalanceStateH1,
+  };
+  assert.equal((await check(closed)).length, 4);
+  // A live channel (status Active, nothing finalized) that the relay calls Closed.
+  await assert.rejects(() => check({ ...closed, '0x0bc5db6a': word(0) }), /claim key is not sent/);
+  await assert.rejects(() => check({ ...closed, '0x003cd8f9': word(0) }), /claim key is not sent/);
+  await assert.rejects(() => check({ ...closed, '0x81405673': `0x${'09'.repeat(32)}` }), /claim key is not sent/);
+  await assert.rejects(() => check({ ...closed, '0x998363a7': '0x' }), /claim key is not sent/);
+  // Selectors are the Manager's getters, and the check runs before any delegation is exported.
+  for (const [name, selector] of [
+    ['channelStatus', '0x0bc5db6a'], ['finalizedCloseIntentDigest', '0x998363a7'],
+    ['finalizedChannelStateDigest', '0x003cd8f9'], ['finalizedBalanceStateH1', '0x81405673'],
+  ]) assert.equal(MANAGER_INTERFACE.getFunction(name).selector, selector);
+  const handler = html.slice(html.indexOf("$('btnFwClaim').onclick"));
+  assert.ok(handler.indexOf('assertClaimCloseOnL1(') > 0);
+  assert.ok(handler.indexOf('assertClaimCloseOnL1(') < handler.indexOf('claimOneBrowserBalance('));
 });

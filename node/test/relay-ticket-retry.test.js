@@ -120,3 +120,19 @@ test('H5-03/H5-04: the page picks the connected account\'s ticket',()=>{
  assert.match(page,/mine\.status === 'claim_pending' && mine\.params && mine\.params\.claim\s*\? \{ claim: mine\.params\.claim \}/);
  assert.match(page,/await ensureWallet\(\);[^\n]*\n\s*const pendingDeposit = ticketOfType\('deposit'\);/);
 });
+
+test('K4-09: the wait for an unknown payout hash does not hold the channel lock', async () => {
+  let locked = false; const waitedUnderLock = [];
+  const pendingPayout = { id: 'p', type: 'partial_withdrawal', status: 'claim_pending', params: { claim: {} }, steps: {} };
+  const request = route('/api/pw-claim-confirm', '// ─── Ticket endpoints', {
+    readTickets: () => [pendingPayout], readHistory: () => [], upsertTicket: () => {}, RPC: 'rpc',
+    withLock: async (_ch, fn) => { locked = true; try { return await fn(); } finally { locked = false; } },
+    setTimeout: (fn) => { waitedUnderLock.push(locked); setImmediate(fn); },
+    require: (name) => (/api\/lib\/cli$/.test(name) ? { sh: () => 'null' } : assert.fail('unexpected require ' + name)),
+  });
+  const result = await request({ txHash: '0x' + 'cd'.repeat(32) });
+  assert.equal(result.status, 409);
+  assert.match(result.value.error, /not mined yet/);
+  assert.equal(waitedUnderLock.length, 12);
+  assert.ok(waitedUnderLock.every((held) => held === false), 'every 5 s wait ran outside the lock');
+});

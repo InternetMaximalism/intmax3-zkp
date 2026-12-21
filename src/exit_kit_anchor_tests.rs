@@ -53,8 +53,8 @@ use crate::{
         ChannelSnapshot, ExitKitAnchor, ExitKitL1View, MemberInfo, MemberKeys, add_signature,
         anchor_exit_kit_root, assemble_genesis_state_backed, attach_small_block_signatures,
         build_burn_send_token_at_base_nonce_decrypted, build_inter_channel_credit,
-        build_inter_channel_send_token_at_base_nonce_decrypted, build_record,
-        default_settled_tx_accumulator, sign_state, verify_debit_exit_kit_funding,
+        build_inter_channel_send_token_at_base_nonce_decrypted, build_l1_deposit_import,
+        build_record, default_settled_tx_accumulator, sign_state, verify_debit_exit_kit_funding,
         verify_inter_channel_credit_transition, verify_inter_channel_send_transition,
         verify_snapshot,
     },
@@ -1015,4 +1015,217 @@ fn run() {
         fake_producer,
     ));
     let _ = fs::remove_dir_all(&dir);
+}
+
+// ───────────────────────── hunt-4 K4-05: own-channel deposits in a batch block ─────────────────
+// A dust flood to a channel's public deposit recipient used to cost one producer block per
+// deposit. Own-channel deposits are now sealed in the same batch block as any other run, and the
+// channel imports its leaves of that ONE journal entry one at a time. This drives the real proofs:
+// two leaves of one entry are each received exactly once, each with its own applied record.
+//
+// Run:
+//   cargo test --release --lib batch_block_deposits -- --test-threads=1 --nocapture
+#[test]
+fn batch_block_deposits_of_one_channel_are_each_received_exactly_once() {
+    std::thread::Builder::new()
+        .name("batch-block-deposits".into())
+        .stack_size(64 * 1024 * 1024)
+        .spawn(run_batch_block_deposits)
+        .expect("spawn large-stack prover thread")
+        .join()
+        .expect("batch-block deposit thread");
+}
+
+fn run_batch_block_deposits() {
+    const FIRST: u64 = 100;
+    const SECOND: u64 = 7;
+    let started = Instant::now();
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let dir: PathBuf =
+        std::env::temp_dir().join(format!("hunt4-k4-05-{}-{unique}", std::process::id()));
+    fs::create_dir(&dir).expect("scratch dir");
+    let journal = dir.join("journal.json");
+    let balance = dir.join("r.balance");
+    let r_id = ChannelId::new(R as u64).expect("R id");
+    let mut rng = StdRng::seed_from_u64(0x4405_0005);
+
+    let mut producer = BlockProducerService::open(&journal, &[2]).expect("producer");
+    let mut live = LiveBalanceService::initialize(&balance, r_id, Salt::default())
+        .expect("initialize live balance");
+
+    // One run of three L1 deposits: #0 and #2 to channel R's recipient, #1 to a stranger.
+    let deposit_salt = salt(11);
+    let recipient = calculate_recipient_from_user_id(r_id, deposit_salt);
+    let leaf = |index: u64, recipient: Bytes32, amount: u64| Deposit {
+        deposit_index: U63::new(index).expect("index"),
+        depositor: addr(0xD3),
+        recipient,
+        token_index: 0,
+        amount: U256::from(amount),
+        // Every leaf of a batch gets the batch block's number.
+        block_number: BlockNumber::new(1).expect("block"),
+        aux_data: Bytes32::default(),
+    };
+    let leaves = [
+        leaf(0, recipient, FIRST),
+        leaf(1, fresh_root(0x5354), 1),
+        leaf(2, recipient, SECOND),
+    ];
+    let mut chain = Bytes32::default();
+    let requests: Vec<ProductionDepositRequest> = leaves
+        .iter()
+        .map(|deposit| {
+            chain = deposit.hash_with_prev_hash(chain);
+            ProductionDepositRequest {
+                deposit_index: deposit.deposit_index.as_u64(),
+                depositor: deposit.depositor,
+                recipient: deposit.recipient,
+                token_index: deposit.token_index,
+                amount: deposit.amount,
+                aux_data: deposit.aux_data,
+                expected_deposit_hash_chain: chain,
+            }
+        })
+        .collect();
+    let receipt = producer
+        .post_deposit_batch("l1:deposits:0-2".into(), requests.clone())
+        .expect("one block for the run");
+    assert_eq!(receipt.block_number, 1);
+    // The import's own command for an already sealed leaf: the batch entry's receipt.
+    assert_eq!(
+        producer
+            .post_deposit("l1:deposit:2".into(), requests[2].clone())
+            .expect("sealed leaf lookup"),
+        receipt
+    );
+
+    // Leaf #0: the genesis backing deposit.
+    let first = live
+        .receive_deposit_unbound(&producer, &receipt, &requests[0], deposit_salt)
+        .expect("receive leaf #0");
+    assert_eq!(first.balance_generation, 1);
+    // One import at a time: leaf #2 waits for the N-of-N bind of leaf #0.
+    assert!(matches!(
+        live.receive_deposit_unbound(&producer, &receipt, &requests[2], deposit_salt),
+        Err(LiveBalanceServiceError::InvalidRequest(_))
+    ));
+    let keys: Vec<MemberKeys> = (0..2).map(|_| MemberKeys::generate(&mut rng)).collect();
+    let members: Vec<MemberInfo> = keys
+        .iter()
+        .enumerate()
+        .map(|(slot, keys)| member_info(slot, keys))
+        .collect();
+    let record = build_record(R, &members, 0, 0).expect("record");
+    let (ct0, _) = encrypt_amount(&mut rng, &keys[0].regev_pk, FIRST).expect("encrypt slot 0");
+    let (ct1, _) = encrypt_amount(&mut rng, &keys[1].regev_pk, 0).expect("encrypt slot 1");
+    let regev_digests: Vec<Bytes32> = keys
+        .iter()
+        .map(|keys| Bytes32::from(keys.regev_pk.poseidon_digest()))
+        .collect();
+    let first_chain = settled_tx_chain_push(Bytes32::default(), settled_deposit_entry(&leaves[0]));
+    let genesis = assemble_genesis_state_backed(
+        crate::common::channel::devnet_deployment(),
+        &record,
+        &[ct0, ct1],
+        &regev_digests,
+        &[addr(1), addr(2)],
+        FIRST,
+        first_chain,
+        receipt.extended_state_commitment,
+    )
+    .expect("backed genesis");
+    let genesis_snapshot = ChannelSnapshot {
+        record: record.clone(),
+        state: sign_all(genesis, &keys),
+        members: members.clone(),
+        settled_tx_accumulator: default_settled_tx_accumulator(),
+    };
+    live.bind_signed_snapshot(&producer, &genesis_snapshot)
+        .expect("bind genesis");
+    // The journal moves on, so the batch entry is no longer its head when leaf #2 is imported.
+    producer
+        .register("register:41".into(), genesis_snapshot.clone())
+        .expect("register R");
+    step(started, "K4-05: leaf #0 received and bound");
+
+    // Leaf #2 of the SAME journal entry: its own Balance step and its own applied record.
+    let second = live
+        .receive_deposit_unbound(&producer, &receipt, &requests[2], deposit_salt)
+        .expect("receive leaf #2 of the same batch entry");
+    assert_eq!(second.balance_generation, 2);
+    assert_eq!(second.producer_generation, first.producer_generation);
+    assert_eq!(second.producer_request_id, receipt.request_id);
+    assert_eq!(
+        second.settled_tx_chain,
+        settled_tx_chain_push(first_chain, settled_deposit_entry(&leaves[2])),
+        "both leaves are on the settled chain, in index order"
+    );
+    // A replay of either leaf returns its durable result and applies nothing.
+    for (request, result) in [(&requests[0], &first), (&requests[2], &second)] {
+        assert_eq!(
+            &live
+                .receive_deposit_unbound(&producer, &receipt, request, deposit_salt)
+                .expect("idempotent replay"),
+            result
+        );
+    }
+    // The same (entry, deposit index) with other content is refused, not applied again.
+    assert!(matches!(
+        live.receive_deposit_unbound(&producer, &receipt, &requests[2], salt(12)),
+        Err(LiveBalanceServiceError::InvalidRequest(_))
+    ));
+    let status = live.status().expect("status");
+    assert_eq!(status.balance_generation, 2);
+    assert_eq!(status.applied_transition_count, 2);
+    assert!(status.awaiting_channel_binding);
+
+    // The N-of-N import head of leaf #2 binds, with its signer-independent exit kit.
+    let (delta, _) = encrypt_amount(&mut rng, &keys[0].regev_pk, SECOND).expect("encrypt delta");
+    let built = build_l1_deposit_import(&keys[0], &genesis_snapshot, &leaves[2], 0, &delta, LEVEL)
+        .expect("build the import of leaf #2");
+    let import_snapshot = ChannelSnapshot {
+        record: record.clone(),
+        state: sign_all(built.import_state, &keys),
+        members: members.clone(),
+        settled_tx_accumulator: built.settled_tx_accumulator,
+    };
+    live.bind_signed_snapshot(&producer, &import_snapshot)
+        .expect("bind the import head of leaf #2");
+    live.channel_backing_artifact()
+        .expect("the import head has its exit kit");
+    step(started, "K4-05: leaf #2 received and bound");
+
+    // Bound again, so the next refusals are about the leaves themselves. The stranger's leaf of
+    // the same entry is not this channel's; replays still apply nothing.
+    assert!(matches!(
+        live.receive_deposit_unbound(&producer, &receipt, &requests[1], deposit_salt),
+        Err(LiveBalanceServiceError::InvalidRequest(_))
+    ));
+    assert_eq!(
+        live.receive_deposit_unbound(&producer, &receipt, &requests[2], deposit_salt)
+            .expect("idempotent replay after the bind"),
+        second
+    );
+    // A receipt that is not the batch entry's cannot stand in for it.
+    let mut other = receipt.clone();
+    other.request_id = "register:41".into();
+    assert!(
+        live.receive_deposit_unbound(&producer, &other, &requests[2], deposit_salt)
+            .is_err()
+    );
+    assert_eq!(live.status().expect("status").applied_transition_count, 2);
+
+    // The snapshot with two applied records of one journal generation loads again.
+    drop(live);
+    let reopened = LiveBalanceService::open(&balance, &producer).expect("reopen");
+    let status = reopened.status().expect("status");
+    assert_eq!(status.balance_generation, 2);
+    assert_eq!(status.applied_transition_count, 2);
+    assert!(!status.awaiting_channel_binding);
+    drop(reopened);
+    fs::remove_dir_all(&dir).expect("remove scratch dir");
+    step(started, "K4-05: done");
 }

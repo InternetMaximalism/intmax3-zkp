@@ -1508,7 +1508,8 @@ contract ChannelSettlementManager {
         //         the cancel lane is always open for at least half a challenge period.
         //    (T3) ONE CANCEL PER CLOSE (#104992). A close that was cancelled once cannot be
         //         cancelled again when it is pending in a later era. If the thaw let a block post,
-        //         that close can never be pending again (its backing predates the post). If nothing
+        //         that close can be pending again only as a stale one (admission needs an attested
+        //         backing, not a current one): it cannot finalize while that block stands. If nothing
         //         posted, the first cancel proved a newer signed head exists and bought the whole
         //         thaw for its block; a second cancel of the same close buys nothing new and only
         //         costs the closer another challenge period — once per signed version before this
@@ -1530,8 +1531,9 @@ contract ChannelSettlementManager {
         //      - Newest head not backable (pending block): any close the freeze admits is on an
         //        older head. Anyone holding the newest head cancels it after the (T2) delay — the
         //        attacker doing so herself has the same effect — and (T1) gives the producer
-        //        `CLOSE_THAW_SECS` to post. The old head is then unclosable for good and the first
-        //        case applies.
+        //        `CLOSE_THAW_SECS` to post. The old head can then no longer finalize (it is still
+        //        admitted as a stale intent, which the newest head replaces) and the first case
+        //        applies.
         //      - Pending block never posts (the accepted fallback: such payments roll back): the
         //        member closes on its newest backable head; (T3) lets that close be cancelled
         //        once, so it finalizes in the second era at the latest.
@@ -1539,6 +1541,11 @@ contract ChannelSettlementManager {
         //    close that is at least (T2) old and was never cancelled (T3), and a strictly newer
         //    revived version each time (A1). An attacker cannot manufacture those against a member
         //    who answers a stale first intent with its head.
+        //    NOT EXCLUDED: the pending close need not be current. A co-signer holding an old head
+        //    with an old attested backing can open an era on it although it could never finalize,
+        //    and cancel it with the newest signed head: that raises the A1 floor to the newest
+        //    version at no risk of settling. Honest members then have no cancel left (the A1
+        //    residual above); their remedy stays replacement, which needs no cancel.
         //
         //    ASSUMPTIONS, stated because they are load-bearing: (i) the block producer posts a
         //    withheld block within `CLOSE_THAW_SECS` of the cancel — if it does not, the close

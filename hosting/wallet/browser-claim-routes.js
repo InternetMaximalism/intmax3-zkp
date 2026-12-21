@@ -226,8 +226,14 @@ function pinnedPart(prepared) {
   };
 }
 
+// `claim.memberPkG` is left out: the proof does not bind it, so two valid proofs of one claim
+// may differ in it, and a record pinned to the first would refuse the slot owner's own proof.
 function samePinnedRecord(record, prepared) {
-  return sameJson(pinnedPart(record), pinnedPart(prepared));
+  const pinned = (value) => {
+    const part = pinnedPart(value);
+    return { ...part, claim: { ...part.claim, memberPkG: null } };
+  };
+  return sameJson(pinned(record), pinned(prepared));
 }
 
 function installBrowserClaimRoutes(app, {
@@ -381,6 +387,15 @@ function installBrowserClaimRoutes(app, {
     }
     if (prior && prior.status === 'accepted' && prepared.status !== 'accepted') {
       throw workflowError(409, 'durable finalized claim acceptance disappeared from the RPC view');
+    }
+    // No transaction is bound to a `prepared` record yet, so a later valid proof of the same
+    // claim (proofs are randomized) replaces the stored calldata: the caller can only sign the
+    // bytes of the proof it holds.
+    if (prior && prior.status === 'prepared' && !prior.submitTxHash) {
+      Object.assign(prior, pinnedPart(prepared), {
+        submitDataHash: prepared.submitDataHash,
+        transaction: prepared.transaction,
+      });
     }
     const record = prior || {
       schemaVersion: JOURNAL_SCHEMA,
@@ -570,15 +585,37 @@ function installBrowserClaimRoutes(app, {
   // Delegated claim proving. A wallet cannot build the plonky2 claim circuit, so it sends the
   // claim delegation it exported (its slot view of the closed state and the slot's Regev key
   // pair) and polls for the public artifact, which it checks and submits itself through
-  // `prepare`. The delegation is held in memory only while its proof runs, one proof at a time.
+  // `prepare`. The delegation is held in memory only while its proof waits or runs.
+  //
+  // The route is open (a claimant has no account here), so what a caller can make this host do
+  // is bounded: one proof at a time, a short waiting line, one unfinished proof per slot and
+  // token, and a finished artifact is served again instead of being proved again. Only failed
+  // jobs, then the oldest finished ones, make room for new ones.
+  const MAX_PROOF_JOBS = 32;
+  const MAX_WAITING_PROOFS = 4;
   const proofJobs = new Map();
   let proofQueue = Promise.resolve();
+  const unfinished = () => [...proofJobs.values()].filter((job) => job.status === 'proving').length;
+  function makeRoom() {
+    for (const status of ['failed', 'done']) {
+      for (const [id, job] of proofJobs) {
+        if (proofJobs.size < MAX_PROOF_JOBS) return;
+        if (job.status === status) proofJobs.delete(id);
+      }
+    }
+  }
+  const publicJob = (jobId, { claimant: _claimant, ...job }) => ({ jobId, ...job });
 
   app.post('/api/browser-claim/delegate-proof', handle(async (req, res) => {
     const ch = reqChannel(req);
     const { delegation } = strictBody(req.body, ['delegation']);
     if (!delegation || typeof delegation !== 'object' || Array.isArray(delegation)) {
       throw workflowError(400, 'delegation must be a JSON object');
+    }
+    const slot = delegation.view && delegation.view.slot;
+    const tokenSlot = delegation.tokenSlot;
+    if (!Number.isSafeInteger(slot) || slot < 0 || !Number.isSafeInteger(tokenSlot) || tokenSlot < 0) {
+      throw workflowError(400, 'delegation names no slot or token slot');
     }
     const context = await coordinatorFactory(await trustedAuthority(ch)).readContext();
     const named = delegation.finalized || {};
@@ -588,13 +625,16 @@ function installBrowserClaimRoutes(app, {
       }
     }
     const jobId = `0x${crypto.createHash('sha256').update(canonicalJson(delegation)).digest('hex')}`;
+    const claimant = `${ch}:${String(context.finalized.closeIntentDigest).toLowerCase()}:${slot}:${tokenSlot}`;
     if (!proofJobs.has(jobId)) {
-      for (const [id, job] of proofJobs) {
-        if (proofJobs.size < 32) break;
-        if (job.status !== 'proving') proofJobs.delete(id);
-      }
-      if (proofJobs.size >= 32) throw workflowError(503, 'the claim prover queue is full; retry later');
-      const job = { status: 'proving' };
+      const same = [...proofJobs].find(([, job]) => job.claimant === claimant && job.status !== 'failed');
+      // A finished proof of this slot and token is the same public claim: serve it.
+      if (same && same[1].status === 'done') return res.json(publicJob(same[0], same[1]));
+      if (same) throw workflowError(409, 'a claim proof for this slot and token is already running; retry when it ends');
+      if (unfinished() > MAX_WAITING_PROOFS) throw workflowError(503, 'the claim prover is busy; retry later');
+      makeRoom();
+      if (proofJobs.size >= MAX_PROOF_JOBS) throw workflowError(503, 'the claim prover is busy; retry later');
+      const job = { status: 'proving', claimant };
       proofJobs.set(jobId, job);
       const run = () => Promise.resolve().then(() => claimProver(delegation)).then(
         (artifact) => { job.status = 'done'; job.artifact = artifact; },
@@ -602,14 +642,14 @@ function installBrowserClaimRoutes(app, {
       );
       proofQueue = proofQueue.then(run, run);
     }
-    res.json({ jobId, ...proofJobs.get(jobId) });
+    res.json(publicJob(jobId, proofJobs.get(jobId)));
   }));
 
   app.post('/api/browser-claim/delegate-proof-status', handle(async (req, res) => {
     const { jobId } = strictBody(req.body, ['jobId']);
     const job = proofJobs.get(String(jobId));
     if (!job) throw workflowError(404, 'unknown claim proof job');
-    res.json({ jobId, ...job });
+    res.json(publicJob(String(jobId), job));
   }));
 
   return { trustedAuthority };

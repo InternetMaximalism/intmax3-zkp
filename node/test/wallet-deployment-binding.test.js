@@ -131,3 +131,39 @@ test('every shipped caller of the node wallet configures its deployment', () => 
     assert.match(text, /wallet\.setDeployment\(\{/, file);
   }
 });
+
+// K3-7 / K4-10: the key a claim delegation hands to a prover is the key of ONE channel of ONE
+// deployment, in the page and in the Node wrapper alike.
+test('one stored seed gives a different key seed per chain, rollup and channel; page and Node agree', async () => {
+  const { channelKeySeed } = require('../common/wallet');
+  const slice = (name) => {
+    const start = html.indexOf(`async function ${name}(`);
+    return html.slice(start, html.indexOf('\n}\n', start) + 3);
+  };
+  const pageSeed = (seed, channel, deployment) => {
+    const ctx = { crypto: globalThis.crypto, TextEncoder, fetchDeploymentInfo: async () => deployment };
+    vm.createContext(ctx);
+    vm.runInContext(`${slice('sha256Hex')}${slice('channelKeySeed')}`, ctx);
+    return ctx.channelKeySeed(seed, channel);
+  };
+  const seed = `0x${'AB'.repeat(32)}`;
+  const here = { chainId: 11155111, rollup: ROLLUP };
+  const base = await pageSeed(seed, 7, here);
+  assert.match(base, /^[0-9a-f]{64}$/);
+  assert.notEqual(base, seed.slice(2).toLowerCase());
+  assert.equal(base, channelKeySeed(seed, { ...here, channel: 7 }));
+  assert.equal(base, channelKeySeed(seed.toLowerCase().slice(2), { chainId: '11155111', rollup: ROLLUP.toUpperCase().replace('0X', '0x'), channel: 7 }));
+  const others = [
+    await pageSeed(seed, 8, here),
+    await pageSeed(seed, 7, { ...here, chainId: 1 }),
+    await pageSeed(seed, 7, { ...here, rollup: `0x${'9'.repeat(40)}` }),
+    await pageSeed(`0x${'AC'.repeat(32)}`, 7, here),
+  ];
+  assert.equal(new Set([base, ...others]).size, 5);
+  assert.throws(() => channelKeySeed(seed, { chainId: 1, rollup: ROLLUP }), /channelKeySeed needs/);
+  // Every keygen of the page and of the delegate daemon goes through the derivation.
+  assert.equal((html.match(/call\('keygenSeeded'/g) || []).length, 2);
+  assert.equal((html.match(/call\('keygenSeeded', \{ seed: (await channelKeySeed\(seed, channel\)|keySeed) \}\)/g) || []).length, 2);
+  const daemon = fs.readFileSync(path.join(__dirname, '../delegate/index.js'), 'utf8');
+  assert.match(daemon, /wallet\.keygen\(seed, \{ chainId: cfg\.chainId, rollup: account\.rollup, channel: account\.id \}\)/);
+});

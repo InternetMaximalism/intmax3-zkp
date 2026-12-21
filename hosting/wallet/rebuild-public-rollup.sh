@@ -54,6 +54,12 @@ mkdir -p "$STATE"
 # config generators and the relay binaries) and a different build stops here. A rebuild after a
 # hotfix needs a new REBUILD_ARCHIVE name (and so a new rollup).
 same_build() { # <file in $STATE> <identity text>
+  # An identity that could not be computed (a missing tool or file leaves it empty; no revision
+  # gives "unknown") is equal for any two builds: it identifies nothing, so it stops the run.
+  if [ -z "$2" ] || [ "$2" = unknown ]; then
+    log "cannot identify this build ($1 is empty or unknown); refusing to reuse or start $STATE"
+    exit 1
+  fi
   if [ -f "$STATE/$1" ]; then
     if [ "$(cat "$STATE/$1")" != "$2" ]; then
       log "$STATE was started by another build ($1 differs); its configs and verifiers are not this build's."

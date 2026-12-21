@@ -102,12 +102,15 @@ async function join(user) {
   const t0 = Date.now();
   // J1-05: off the devnet a join carries the exit address's personal_sign over the join text
   // (anvil signs for its unlocked dev accounts, as a browser wallet does for the user).
-  const joinProof = await once('join-proof-' + user, async () => {
+  // The proof names this site and its time and expires after ten minutes: made with the join.
+  await once('join-' + user, async () => {
     const { joinProofMessage } = require('../../../node/common/wallet-join-identity');
-    const message = joinProofMessage({ chainId: Number(cast('chain-id')), rollup: (await api(u.ch, '/api/deployment')).rollup, channel: u.ch, pkG: contribution.pkG });
-    return JSON.parse(cast('rpc', 'personal_sign', '0x' + Buffer.from(message, 'utf8').toString('hex'), u.address));
+    const issued = Math.floor(Date.now() / 1000);
+    const message = joinProofMessage({ chainId: Number(cast('chain-id')), rollup: (await api(u.ch, '/api/deployment')).rollup, channel: u.ch, pkG: contribution.pkG,
+      recipient: u.address, site: new URL(base).host, issued });
+    const signature = JSON.parse(cast('rpc', 'personal_sign', '0x' + Buffer.from(message, 'utf8').toString('hex'), u.address));
+    return api(u.ch, '/api/init', { ...contribution, joinProof: { signature, issued } });
   });
-  await once('join-' + user, () => api(u.ch, '/api/init', { ...contribution, joinProof }));
   const report = await load(user);
   log(`join ${user} -> ch${u.ch} slot ${report.slot} (${((Date.now() - t0) / 1000).toFixed(1)}s)`);
   return report;

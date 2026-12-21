@@ -253,12 +253,14 @@ const RPC = process.env.RPC || 'http://127.0.0.1:8545';
 // pw-finalize sign with every co-signer key of a SHARED channel and spend the host's L1 funds.
 // They exist for the local devnet demo only: anywhere else they answer 501 before any lock or
 // signature (the main relay's rule, wallet-relay.js `requireCapability`). The chain id is read
-// from the RPC, never from a label; an unreadable RPC keeps the routes closed.
+// from the RPC, never from a label; an unreadable RPC keeps the routes closed. An operator who
+// set L1_CHAIN_ID to another chain keeps them closed whatever the RPC answers.
 let rpcIsDevnet = null;
 function requireDevnet(res, what) {
   if (rpcIsDevnet === null) {
     try {
-      rpcIsDevnet = Number(require('child_process').execFileSync('cast', ['chain-id', '--rpc-url', RPC], { encoding: 'utf8', stdio: 'pipe', timeout: 30000 }).trim()) === 31337;
+      rpcIsDevnet = Number(require('child_process').execFileSync('cast', ['chain-id', '--rpc-url', RPC], { encoding: 'utf8', stdio: 'pipe', timeout: 30000 }).trim()) === 31337
+        && ['', '31337'].includes(process.env.L1_CHAIN_ID || '');
     } catch (e) { /* unreadable: answered 501 now, read again on the next request */ }
   }
   if (rpcIsDevnet) return true;
@@ -556,14 +558,26 @@ installBrowserClaimRoutes(app, { reqChannel, wc, rollupOf, cli, rpc: RPC });
 app.get('/api/health', (req, res) => res.json({ ok: true, channels: CHANNELS }));
 app.get('/api/channels', (req, res) => res.json({ channels: CHANNELS }));
 
+// J1-05 here as on the main relay: off the devnet a join carries the exit address's own signature
+// (`joinProof`, node/common/wallet-join-identity.js); without it the first caller naming an
+// address would take every deposit made from it. The chain id is read from the RPC.
+let joinChainId = null;
 app.post('/api/init', (req, res) => {
   const ch = reqChannel(req);
   withLock(ch, async () => {
+    const { joinProof, ...contribution } = req.body || {};
+    if (joinChainId === null) {
+      joinChainId = Number(require('child_process').execFileSync('cast', ['chain-id', '--rpc-url', RPC], { encoding: 'utf8', stdio: 'pipe', timeout: 30000 }).trim());
+    }
+    if (joinChainId !== 31337) {
+      require('../../node/common/wallet-join-identity').assertJoinProof({ chainId: joinChainId, rollup: rollupOf(ch), channel: ch,
+        site: process.env.RELAY_PUBLIC_HOST || req.get('host') }, contribution, joinProof);
+    }
     fs.mkdirSync(chDir(ch), { recursive: true });
-    fs.writeFileSync(wc(ch, 'contribution.json'), JSON.stringify(req.body));
+    fs.writeFileSync(wc(ch, 'contribution.json'), JSON.stringify(contribution));
     await cli(ch, ['init', 'contribution.json', 'channel_snapshot.json']);
     res.json(JSON.parse(fs.readFileSync(wc(ch, 'channel_snapshot.json'), 'utf8')));
-  }).catch((e) => { console.error(e.stderr ? String(e.stderr) : (e.message||e)); res.status(500).json({ error: String(e.stderr || e.message || e) }); });
+  }).catch((e) => { console.error(e.stderr ? String(e.stderr) : (e.message||e)); res.status(e.status || 500).json({ error: String(e.stderr || e.message || e), ...(e.code ? { code: e.code } : {}) }); });
 });
 
 // ---- SLIM DOWNLINK: state deltas for /api/snapshot ------------------------------------------

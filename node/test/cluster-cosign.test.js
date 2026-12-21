@@ -39,7 +39,7 @@ function makeClock() {
 const settle = () => new Promise((r) => setImmediate(r));
 
 // ---- in-memory N-host fabric -------------------------------------------------------------------
-function makeFabric({ hosts, memberCount, clock, drops = new Set(), signDelay = {}, refuse = null }) {
+function makeFabric({ hosts, memberCount, clock, drops = new Set(), signDelay = {}, refuse = null, ledgers = null }) {
   const registry = new Map();
   const merges = [];      // { url, ch, slots }
   const closes = [];      // { url, ch }
@@ -61,6 +61,14 @@ function makeFabric({ hosts, memberCount, clock, drops = new Set(), signDelay = 
         if (signDelay[h.url]) await signDelay[h.url]();
         const d = payload.proposedNextState.digest;
         if (refuse && refuse(d)) throw new Error('SIGNER-INDEPENDENT EXIT REQUIRED: head is KIT-PENDING');
+        // The signer's anti-equivocation ledger (channel_member cosign-partial): per host, and a
+        // host stays bound to the first successor of a head it signed.
+        if (ledgers) {
+          const ledger = ledgers[h.url] = ledgers[h.url] || {};
+          const prev = payload.proposedNextState.prevDigest;
+          if (ledger[prev] && ledger[prev] !== d) throw new Error('ANTI-EQUIVOCATION REFUSAL');
+          ledger[prev] = d;
+        }
         return { prevDigest: payload.proposedNextState.prevDigest, nextDigest: d, signatures: h.slots.map((s) => sig(s, d)) };
       },
       merge: async (ch, payload, signatures) => {
@@ -82,6 +90,7 @@ function makeFabric({ hosts, memberCount, clock, drops = new Set(), signDelay = 
         case '/api/cluster/signature': return cluster.onSignature(body);
         case '/api/cluster/missing': return cluster.onMissing(body);
         case '/api/cluster/halt': return cluster.onHalt(body);
+        case '/api/cluster/cosign': return cluster.onCosign(body);
         default: throw new Error(`unknown route ${path}`);
       }
     };
@@ -270,4 +279,38 @@ test('H5-11: a CLOSE WARNING is answered with held signatures only at a configur
   assert.deepStrictEqual(stranger.supplied, [1]);
   await h1.onMissing({ channel: 7, nextDigest: '0xd9', missing: [1], from: 'http://h0' });
   assert.deepStrictEqual(sent, [{ url: 'http://h0', path: '/api/cluster/signature', slots: [1] }]);
+});
+
+test('K4-01: two successors of one head proposed at two hosts never bind the hosts to different successors', async () => {
+  for (const order of [[0, 1], [1, 0]]) {
+    const clock = makeClock();
+    const ledgers = {};
+    const f = makeFabric({ hosts: hostsN(2), memberCount: 2, clock, ledgers });
+    const proposals = [payload('0xp1', '0xhead'), payload('0xp2', '0xhead')];
+    const results = await Promise.allSettled(order.map((host, i) => f.clusters[host].cosign(7, proposals[i])));
+    await settle();
+    // Every host signed at most one successor of the head, and the same one.
+    const bound = new Set(Object.values(ledgers).map((ledger) => ledger['0xhead']));
+    assert.strictEqual(bound.size, 1, `hosts are bound to ${JSON.stringify(ledgers)}`);
+    assert.deepStrictEqual(results.map((r) => r.status).sort(), ['fulfilled', 'rejected']);
+    assert.match(results.find((r) => r.status === 'rejected').reason.message, /another successor of this head/);
+    // The channel is alive: nothing halts, and the next head is signable from either host.
+    await clock.advance(HALT + 1);
+    for (const c of f.clusters) assert.strictEqual(c.halted(7), null);
+    const [winner] = [...bound];
+    const next = await f.clusters[1].cosign(7, payload('0xp3', winner));
+    assert.deepStrictEqual(next.signed, [0, 1]);
+  }
+});
+
+test('K4-01: two successors of one head at the same host: one is signed by every host, the other refused', async () => {
+  const clock = makeClock();
+  const ledgers = {};
+  const f = makeFabric({ hosts: hostsN(3), memberCount: 3, clock, ledgers });
+  const results = await Promise.allSettled([
+    f.clusters[0].cosign(7, payload('0xp1', '0xhead')), f.clusters[0].cosign(7, payload('0xp2', '0xhead')),
+  ]);
+  await settle();
+  assert.deepStrictEqual(results.map((r) => r.status), ['fulfilled', 'rejected']);
+  assert.deepStrictEqual(Object.values(ledgers).map((ledger) => ledger['0xhead']), ['0xp1', '0xp1', '0xp1']);
 });

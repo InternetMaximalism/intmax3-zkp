@@ -302,6 +302,8 @@ function fullDebitPayload(ch, debitPayload) {
     // Built on a head the channel has since left: the wallet must rebuild from its new view (409,
     // like a stale /api/cosign anchor), not a relay failure.
     if (/anchor is not the channel head/.test(fullCliError(e))) e.staleAnchor = true;
+    // The route is open: a payload that does not inflate leaves nothing on disk.
+    for (const leftover of [slimFile, outFile]) fs.rmSync(wc(ch, leftover), { force: true });
     throw e;
   }
   fs.renameSync(wc(ch, outFile), file);
@@ -742,8 +744,13 @@ function activeSlotCount(ch) {
 const app = express();
 // Replica bundles carry the sealed live snapshot (up to hundreds of MB): parsed with their own
 // limit, registered BEFORE the general JSON parser so its 64 MB cap does not reject them.
-app.post('/api/cluster/live-replica', express.json({ limit: '1gb' }), (req, res) => {
+// The body is read only for a peer: without the cluster, or without the header MAC under the
+// cluster secret, the request is answered before the 1 GB parser sees a byte of it.
+app.post('/api/cluster/live-replica', (req, res, next) => {
   if (!cluster) return res.status(404).json({ error: 'cluster co-signing is not enabled on this relay' });
+  if (!liveReplica.gateOpen(req.get('x-intmax-replica-gate'))) return res.status(403).json({ error: 'not a cluster peer' });
+  next();
+}, express.json({ limit: '1gb' }), (req, res) => {
   try { res.json(liveReplica.receive(req.body, req.get('x-intmax-replica-signature'))); }
   catch (e) { res.status(e.status || 500).json({ error: String(e.message || e) }); }
 });
@@ -808,6 +815,7 @@ const clusterRoute = (handler) => (req, res) => {
     (e) => { console.error(e.stderr ? String(e.stderr) : (e.message || e)); res.status(e.halted ? 503 : 500).json({ error: String(e.stderr || e.message || e) }); },
   );
 };
+app.post('/api/cluster/cosign', clusterRoute((b) => cluster.onCosign(b)));
 app.post('/api/cluster/propose', clusterRoute((b) => cluster.onPropose(b)));
 app.post('/api/cluster/signature', clusterRoute((b) => cluster.onSignature(b)));
 app.post('/api/cluster/missing', clusterRoute((b) => cluster.onMissing(b)));
@@ -856,7 +864,9 @@ async function adoptJoinedRecord(ch, snapshot) {
 
 // J1-05: a join must prove control of the L1 exit address it names (`joinProof`: a personal_sign
 // by `recipient`, node/common/wallet-join-identity.js). Required off the devnet; INTMAX_JOIN_PROOF
-// =0 / =1 overrides the default in either direction.
+// =0 / =1 overrides the default in either direction. The signed text names the site the wallet
+// page was served from: RELAY_PUBLIC_HOST (host[:port]) pins it; unset, the request's own Host
+// header is used, which a direct caller chooses, so a public deployment should set it.
 const joinProofRequired = () => (process.env.INTMAX_JOIN_PROOF === '0' || process.env.INTMAX_JOIN_PROOF === '1'
   ? process.env.INTMAX_JOIN_PROOF === '1' : !isDevnet());
 app.post('/api/init', (req, res) => {
@@ -865,7 +875,8 @@ app.post('/api/init', (req, res) => {
     // The proof travels beside the contribution and is never handed to the CLI.
     const { joinProof, ...contribution } = req.body || {};
     if (joinProofRequired()) {
-      require('../../node/common/wallet-join-identity').assertJoinProof({ chainId: relayChainId(), rollup: rollupOf(ch), channel: ch }, contribution, joinProof);
+      require('../../node/common/wallet-join-identity').assertJoinProof({ chainId: relayChainId(), rollup: rollupOf(ch), channel: ch,
+        site: process.env.RELAY_PUBLIC_HOST || req.get('host') }, contribution, joinProof);
     }
     fs.mkdirSync(chDir(ch), { recursive: true });
     const stateFile = wc(ch, 'cli_state.json');
@@ -1975,7 +1986,7 @@ app.post('/api/late-deposit/prepare', (req, res) => {
     writePrivateJsonAtomic(file, { channel: ch, manager, materializer, closeIntentDigest, finalBalanceStateH1,
       finalizedSettledTxChain, startCommitment: start.commitment, preparedAt: Date.now(), ...out });
     return { statement, startCommitment: start.commitment, startSource: out.startSource,
-      fromRetainedPreReceiveGeneration: out.fromRetainedPreReceiveGeneration, file,
+      fromRetainedPreReceiveGeneration: out.fromRetainedPreReceiveGeneration, file: path.basename(file),
       alreadyClaimed: context.nullifierUsed(statement.depositNullifier),
       next: `POST /api/late-deposit/claim?channel=${ch} { "nullifier": "${statement.depositNullifier}" }` };
   })().then((out) => res.json(out)).catch((e) => sendRouteError(res, e));
@@ -1997,15 +2008,28 @@ function sendMaterializerProofCall(materializer, manager, signature, proofBytes)
 }
 // J1-06: these routes are unauthenticated and pay L1 gas with the relay's key. Their "already
 // done" reads are made at the FINALIZED block, so until a sent transaction is finalized (minutes)
-// every repeat of the request sent it again. A send that did not revert is not repeated before
-// LATE_RESEND_MS (15 min; INTMAX_LATE_RESEND_MS) have passed: 409, nothing sent.
+// every repeat of the request sent it again. A send is not repeated before LATE_RESEND_MS
+// (15 min; INTMAX_LATE_RESEND_MS) have passed, whether it succeeded or reverted (a reverted send
+// cost gas too, and a caller can make one revert): 409, nothing sent. The number of prepared
+// claims is the caller's choice (one per dust deposit), so all relay-paid late sends together
+// are also capped per hour (INTMAX_LATE_SENDS_PER_HOUR, default 20): 429, nothing sent.
 const LATE_RESEND_MS = Math.max(0, parseInt(process.env.INTMAX_LATE_RESEND_MS || '', 10) || 15 * 60 * 1000);
+const LATE_SENDS_PER_HOUR = Math.max(1, parseInt(process.env.INTMAX_LATE_SENDS_PER_HOUR || '', 10) || 20);
+const lateSendTimes = [];
 function refuseRecentLateSend(sent, what) {
-  const age = sent && sent.status !== '0x0' ? Date.now() - Number(sent.sentAt) : NaN;
-  if (!(age >= 0 && age < LATE_RESEND_MS)) return;
-  throw Object.assign(new Error(`${what} was sent ${Math.round(age / 1000)} s ago (transaction ${sent.txHash || 'unknown'}); `
-    + `it is not sent again before it had ${Math.round(LATE_RESEND_MS / 1000)} s to finalize. Nothing was sent.`),
-    { status: 409, code: 'LATE_CALL_RECENTLY_SENT' });
+  const age = sent ? Date.now() - Number(sent.sentAt) : NaN;
+  if (age >= 0 && age < LATE_RESEND_MS) {
+    throw Object.assign(new Error(`${what} was sent ${Math.round(age / 1000)} s ago (transaction ${sent.txHash || 'unknown'}); `
+      + `it is not sent again before it had ${Math.round(LATE_RESEND_MS / 1000)} s to finalize. Nothing was sent.`),
+      { status: 409, code: 'LATE_CALL_RECENTLY_SENT' });
+  }
+  while (lateSendTimes.length && Date.now() - lateSendTimes[0] >= 3600_000) lateSendTimes.shift();
+  if (lateSendTimes.length >= LATE_SENDS_PER_HOUR) {
+    throw Object.assign(new Error(`this host already paid for ${LATE_SENDS_PER_HOUR} late-claim transactions in the last hour; `
+      + `retry later, or send the claim yourself (the L1 call is permissionless). Nothing was sent.`),
+      { status: 429, code: 'LATE_CALL_BUDGET' });
+  }
+  lateSendTimes.push(Date.now());
 }
 app.post('/api/late-deposit/claim', (req, res) => {
   let ch;
@@ -2158,7 +2182,7 @@ app.post('/api/late-incoming/prepare', (req, res) => {
     writePrivateJsonAtomic(file, { channel: ch, manager, materializer, closeIntentDigest, finalBalanceStateH1,
       finalizedSettledTxChain, startCommitment: start.commitment, recipientHead,
       ...(registered ? { registeredMemberSetCommitment: registered } : {}), preparedAt: Date.now(), prepared: out.prepared });
-    return { statement, recipientHead, startCommitment: start.commitment, file,
+    return { statement, recipientHead, startCommitment: start.commitment, file: path.basename(file),
       ...(out.prepared.signedHeadMemberSet ? { signedHeadMemberSet: out.prepared.signedHeadMemberSet } : {}),
       alreadyClaimed: context.nullifierUsed(statement.receiveNullifier),
       next: `POST /api/late-incoming/claim?channel=${ch} { "nullifier": "${statement.receiveNullifier}" }` };
@@ -2258,10 +2282,26 @@ app.post('/api/pw-finalize', (req, res) => {
 // The receiver pulls the credited amount through MetaMask; verify that exact mined call.
 app.post('/api/pw-claim-confirm', (req, res) => {
   const ch = reqChannel(req);
-  withLock(ch, async () => {
+  const hash = String(req.body && req.body.txHash || '');
+  const awaitsPull = t => t.type === 'partial_withdrawal' && t.status === 'claim_pending' && t.params.claim;
+  const sh = (...args) => require('../../api/lib/cli').sh(...args);
+  const rpc = (method, arg) => JSON.parse(sh('cast', ['rpc', method, arg, '--rpc-url', RPC]));
+  // The wallet reports the pull mined from ITS node; this relay's load-balanced RPC can answer from
+  // a backend a block or two behind (Sepolia, 2026-11-26: the confirm came back "not mined yet"
+  // for a pull already in block 12218788). Wait for this RPC to see it before refusing. The wait
+  // runs BEFORE the channel lock is taken: the route is open, and a caller naming any unknown
+  // hash would otherwise hold the lock (every send of the channel waits) for a minute a request.
+  (async () => {
+    if (!/^0x[0-9a-fA-F]{64}$/.test(hash) || !readTickets(ch).some(awaitsPull)) return null;
+    let receipt = rpc('eth_getTransactionReceipt', hash);
+    for (let attempt = 0; !receipt && attempt < 12; attempt++) {
+      await new Promise(resolve => setTimeout(resolve, 5000));
+      receipt = rpc('eth_getTransactionReceipt', hash);
+    }
+    return receipt;
+  })().then(receipt => withLock(ch, async () => {
     // H5-03: several settled payouts may await their recipients; the pull names its own below.
-    const pending = readTickets(ch).filter(t => t.type === 'partial_withdrawal' && t.status === 'claim_pending' && t.params.claim);
-    const hash = String(req.body && req.body.txHash || '');
+    const pending = readTickets(ch).filter(awaitsPull);
     // A successful confirmation can lose its response. A retry must return that same completion,
     // even if a subsequent withdrawal has started, without modifying the new ticket.
     const done = readTickets(ch).concat(readHistory(ch)).find(t => t.type === 'partial_withdrawal'
@@ -2270,16 +2310,6 @@ app.post('/api/pw-claim-confirm', (req, res) => {
     if (done && /^0x[0-9a-fA-F]{64}$/.test(hash)) return res.json({ok:true});
     if (!pending.length) throw new Error('no pending wallet payout');
     if (!/^0x[0-9a-fA-F]{64}$/.test(hash)) throw new Error('invalid payout transaction hash');
-    const { sh } = require('../../api/lib/cli');
-    const rpc = (method, arg) => JSON.parse(sh('cast', ['rpc', method, arg, '--rpc-url', RPC]));
-    // The wallet reports the pull mined from ITS node; this relay's load-balanced RPC can answer from
-    // a backend a block or two behind (Sepolia, 2026-11-26: the confirm came back "not mined yet"
-    // for a pull already in block 12218788). Wait for this RPC to see it before refusing.
-    let receipt = rpc('eth_getTransactionReceipt', hash);
-    for (let attempt = 0; !receipt && attempt < 12; attempt++) {
-      await new Promise(resolve => setTimeout(resolve, 5000));
-      receipt = rpc('eth_getTransactionReceipt', hash);
-    }
     if (!receipt) throw new Error('wallet payout is not mined yet');
     const tx = rpc('eth_getTransactionByHash', hash);
     const block = JSON.parse(sh('cast', ['rpc', 'eth_getBlockByNumber', receipt.blockNumber, 'false', '--rpc-url', RPC]));
@@ -2291,7 +2321,7 @@ app.post('/api/pw-claim-confirm', (req, res) => {
     if (!ticket) throw mismatch;
     ticket.status = 'settle_done'; ticket.steps.claim = { completedAt: Date.now(), txHash: hash }; upsertTicket(ch, ticket);
     res.json({ ok: true });
-  }).catch(e => res.status(409).json({ error: e.message }));
+  })).catch(e => res.status(409).json({ error: e.message }));
 });
 
 // ─── Ticket endpoints ────────────────────────────────────────────────────────────────────────

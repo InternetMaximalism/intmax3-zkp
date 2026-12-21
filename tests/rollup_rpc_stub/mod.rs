@@ -91,6 +91,13 @@ fn slot_add(base: Word, offset: u8) -> Word {
 }
 
 impl RollupView {
+    /// The hash of the L1 head block. The binary names the block of every read by this hash; a
+    /// read at a block number, or at another hash, is refused (two answers "at block N" from a
+    /// load-balanced RPC may describe two forks).
+    pub fn l1_block_hash(&self) -> Word {
+        keccak(&word_of(self.l1_block_number))
+    }
+
     /// Record the checkpoint the Rollup writes for a pair of cumulative pending chains (every
     /// `deposit`, every `registerChannel` and the constructor write one): the mapping value at
     /// `keccak256(keccak256(depositChain ‖ regChain) ‖ uint256(slot))` holds the pair and a
@@ -269,6 +276,22 @@ fn answer_one(
             .and_then(|value| value.as_str())
             .unwrap_or_default()
     };
+    if method == "eth_getBlockByNumber" && text(0) == "latest" {
+        return serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": {
+            "number": format!("0x{:x}", view.l1_block_number),
+            "hash": hex_word(&view.l1_block_hash()),
+        } });
+    }
+    let pinned = |index: usize| {
+        let named = param(index)
+            .and_then(|block| block.get("blockHash"))
+            .and_then(|hash| hash.as_str());
+        if named == Some(hex_word(&view.l1_block_hash()).as_str()) {
+            Ok(())
+        } else {
+            Err("the read does not name the head block by its hash".to_string())
+        }
+    };
     let result: Result<String, String> = match method {
         "eth_chainId" => Ok(format!("0x{:x}", view.chain_id)),
         "eth_blockNumber" => Ok(format!("0x{:x}", view.l1_block_number)),
@@ -281,11 +304,13 @@ fn answer_one(
             let field = |name: &str| call.get(name).and_then(|value| value.as_str());
             let to = field("to").unwrap_or_default();
             let data = field("input").or_else(|| field("data")).unwrap_or_default();
-            eth_call(view, to, data, served)
+            pinned(1).and_then(|()| eth_call(view, to, data, served))
         }
         "eth_getStorageAt" => {
             if !text(0).eq_ignore_ascii_case(&view.rollup) {
                 Err(format!("no contract at {}", text(0)))
+            } else if let Err(error) = pinned(2) {
+                Err(error)
             } else {
                 parse_word(text(1))
                     .map(|slot| {

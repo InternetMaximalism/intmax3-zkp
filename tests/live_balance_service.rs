@@ -1743,6 +1743,18 @@ fn run_out_of_order_credit() {
     );
     let channel_id = genesis.record.channel_id;
 
+    // An L1 deposit to the destination is journaled first and imported LAST (its import was
+    // delayed): by then every block the destination applied is newer than the deposit's block.
+    let late_deposit_salt = test_salt(9100);
+    let (late_deposit, late_deposit_request, late_deposit_receipt) = post_deposit_block(
+        &mut producer,
+        channel_id,
+        late_deposit_salt,
+        2,
+        4,
+        &mut l1_chain,
+    );
+
     // Phase 1 of two transfers: both source blocks are journaled, nothing is imported yet.
     let (first, first_receipt, first_artifact, source_after_first) = settled_inter_send(
         &mut producer,
@@ -1785,7 +1797,7 @@ fn run_out_of_order_credit() {
     // ... and then an L1 deposit, whose dedicated block is newer than both source blocks.
     let deposit_salt = test_salt(9000);
     let (deposit, deposit_request, deposit_receipt) =
-        post_deposit_block(&mut producer, channel_id, deposit_salt, 2, 9, &mut l1_chain);
+        post_deposit_block(&mut producer, channel_id, deposit_salt, 3, 9, &mut l1_chain);
     assert!(deposit_receipt.generation > second_receipt.generation);
     live.receive_deposit_unbound(&producer, &deposit_receipt, &deposit_request, deposit_salt)
         .expect("receive the deposit");
@@ -1864,13 +1876,151 @@ fn run_out_of_order_credit() {
         "an applied source block is never credited again"
     );
 
+    // The deposit journaled before everything above: its block is older than every applied one,
+    // and it is still received, exactly once (hunt-4 K5-03).
+    assert!(late_deposit_receipt.generation < first_receipt.generation);
+    let late_received = live
+        .receive_deposit_unbound(
+            &producer,
+            &late_deposit_receipt,
+            &late_deposit_request,
+            late_deposit_salt,
+        )
+        .expect("a deposit of an older, not yet applied block is received");
+    assert_eq!(
+        late_received.producer_generation,
+        late_deposit_receipt.generation
+    );
+    let (late_delta, _) = encrypt_amount(&mut rng, &keys[1].regev_pk, 4).expect("encrypt delta");
+    let late_import =
+        build_l1_deposit_import(&keys[0], &after_first, &late_deposit, 1, &late_delta, LEVEL)
+            .expect("build the late deposit import");
+    let after_late_deposit = ChannelSnapshot {
+        record: after_first.record.clone(),
+        state: sign_all(late_import.import_state, &keys),
+        members: after_first.members.clone(),
+        settled_tx_accumulator: late_import.settled_tx_accumulator,
+    };
+    live.bind_signed_snapshot(&producer, &after_late_deposit)
+        .expect("bind the late deposit import");
+    assert_eq!(
+        live.receive_deposit_unbound(
+            &producer,
+            &late_deposit_receipt,
+            &late_deposit_request,
+            late_deposit_salt,
+        )
+        .expect("idempotent replay"),
+        late_received
+    );
+
     drop(live);
     let live = LiveBalanceService::open(directory.0.join("52.balance"), &producer)
-        .expect("a journal with an out-of-order credit reopens");
+        .expect("a journal with an out-of-order credit and deposit reopens");
     assert_eq!(
         live.status().expect("status").signed_head_digest,
-        Some(after_first.state.digest)
+        Some(after_late_deposit.state.digest)
     );
+}
+
+/// L1 pays a burn only against a root that ends a finalized validity batch. A payout that can be
+/// proved only at the moving producer head waits for as long as other channels keep adding blocks
+/// (hunt-4 K5-02), so the proof is also available at an older authenticated anchor that includes
+/// the burn: here the burn's own block, after another channel's block moved the head.
+#[test]
+fn a_burn_payout_is_provable_at_an_anchor_behind_the_producer_head() {
+    std::thread::Builder::new()
+        .name("burn-payout-behind-head".into())
+        .stack_size(64 * 1024 * 1024)
+        .spawn(run_burn_payout_behind_head)
+        .expect("spawn large-stack prover thread")
+        .join()
+        .expect("burn payout behind head thread");
+}
+
+fn run_burn_payout_behind_head() {
+    let directory = TestDirectory::new();
+    let mut rng = StdRng::seed_from_u64(0x0B52_0402);
+    let mut l1_chain = Bytes32::default();
+    let mut producer = BlockProducerService::open(directory.producer(), &[2]).expect("producer");
+    let (mut live, keys, snapshot) = funded_channel(
+        &mut producer,
+        &directory,
+        71,
+        0,
+        100,
+        &mut l1_chain,
+        &mut rng,
+    );
+    let before_burn = producer.current_anchor().expect("anchor before the burn");
+    let mut burn = build_burn(&keys, &snapshot, 0, 3, 1, &mut rng);
+    burn.debit_payload.proposed_next_state =
+        sign_all(burn.debit_payload.proposed_next_state.clone(), &keys);
+    let state = burn.debit_payload.proposed_next_state.clone();
+    let receipt = producer
+        .post_inter_channel(
+            "burn:71:0".into(),
+            state.clone(),
+            burn.debit_payload.clone(),
+            burn.transfer_descriptor.clone(),
+        )
+        .expect("durable burn block");
+    live.settle_inter_channel(
+        &producer,
+        &receipt,
+        &state,
+        &burn.debit_payload,
+        &burn.transfer_descriptor,
+    )
+    .expect("settle the burn");
+    let burn_anchor = producer
+        .anchor_at_generation(receipt.generation)
+        .expect("journal")
+        .expect("burn anchor");
+
+    // Another channel's block: the head is no longer the burn's block.
+    post_deposit_block(
+        &mut producer,
+        ChannelId::new(72).expect("channel id"),
+        test_salt(7200),
+        1,
+        5,
+        &mut l1_chain,
+    );
+    assert_ne!(producer.current_anchor().expect("head"), burn_anchor);
+
+    let prover = Address::from_u32_slice(&[0x50415955u32; 5]).expect("prover address");
+    let proved = live
+        .prove_burn_withdrawal_at(
+            &producer,
+            &burn_anchor,
+            "burn:71:0",
+            &burn.transfer_descriptor,
+            prover,
+        )
+        .expect("the payout is proved at the burn's own block, behind the head");
+    assert_eq!(proved.proof_anchor, burn_anchor);
+    assert_eq!(
+        proved.withdrawal.amount,
+        canonical_inter_channel_base_transfer(
+            &burn.transfer_descriptor.inter_channel_tx,
+            burn.transfer_descriptor.amount,
+        )
+        .expect("canonical burn transfer")
+        .amount
+    );
+
+    // An anchor that does not include the burn is refused before any proving.
+    assert!(matches!(
+        live.prove_burn_withdrawal_at(
+            &producer,
+            &before_burn,
+            "burn:71:0",
+            &burn.transfer_descriptor,
+            prover,
+        ),
+        Err(LiveBalanceServiceError::InvalidRequest(message)) if message.contains("before the burn")
+    ));
 }
 
 /// The exit kit of a head that imported an L1 deposit is anchored at the keyless deposit block,

@@ -34,6 +34,19 @@ test('the first run records the build; the same build resumes; another build sto
   assert.equal(run(state, 'build.revision', 'rev-2').status, 1);
 });
 
+// K4-13: an identity that could not be computed is equal for every build.
+test('an empty or unknown build identity stops the run and records nothing', (t) => {
+  const state = fs.mkdtempSync(path.join(os.tmpdir(), 'rebuild-state-'));
+  t.after(() => fs.rmSync(state, { recursive: true, force: true }));
+  for (const identity of ['', 'unknown']) {
+    const r = run(state, 'build.sha256', identity);
+    assert.equal(r.status, 1, identity);
+    assert.doesNotMatch(r.stdout, /CONTINUED/);
+    assert.match(r.stdout, /cannot identify this build/);
+  }
+  assert.deepEqual(fs.readdirSync(state), []);
+});
+
 test('the script checks the revision before any step and the binaries before any deploy', () => {
   const revision = script.indexOf('same_build build.revision'), archive = script.indexOf('if [ ! -d "$A" ]; then');
   const binaries = script.indexOf('same_build build.sha256'), relayBuild = script.indexOf('--bin channel_member --bin block_producer_service');

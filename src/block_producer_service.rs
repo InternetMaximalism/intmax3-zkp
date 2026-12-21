@@ -1113,6 +1113,13 @@ impl BlockProducerService {
         if let Some(receipt) = self.idempotent_receipt(&request_id, fingerprint)? {
             return Ok(receipt);
         }
+        // The exact leaf is already journaled under another request (inside a deposit batch, or
+        // alone): answer with the receipt of the entry that sealed it. Nothing is journaled, and
+        // the receipt names that entry, so a channel imports a batched deposit with the same
+        // command it uses for a dedicated block.
+        if let Some(entry) = self.entry_sealing_deposit(&deposit) {
+            return Ok(BlockProducerReceipt::from_entry(entry));
+        }
         let timestamp = self.next_timestamp()?;
         self.apply_and_persist(
             request_id,
@@ -1121,14 +1128,29 @@ impl BlockProducerService {
         )
     }
 
+    /// The journal entry whose block sealed exactly this L1 deposit request (every field,
+    /// including the index and the L1 `depositHashChain` after it), alone or inside a batch.
+    fn entry_sealing_deposit(
+        &self,
+        deposit: &ProductionDepositRequest,
+    ) -> Option<&ProductionJournalEntry> {
+        self.disk
+            .entries
+            .iter()
+            .rev()
+            .find(|entry| action_seals_deposit(&entry.action, deposit))
+    }
+
     /// Journal a run of consecutive L1 deposits as ONE keyless block.
     ///
     /// SECURITY (hunt-2 "dust"): the same reconciliation as [`Self::post_deposit`], per deposit
     /// (next index, L1 `depositHashChain` after that exact leaf), so a batch can neither skip nor
     /// reorder nor invent a deposit; it only decides how many L1 deposits share one producer
-    /// block, which no signed state and no L1 rule fixes. Meant for deposits no channel of this
-    /// producer imports at once: a channel that imports its own deposit still gets a dedicated
-    /// block, whose number its pre-sign exit kit names.
+    /// block, which no signed state and no L1 rule fixes. The run may hold deposits of any
+    /// recipient: a channel imports its own leaf of the batch afterwards, one leaf at a time, with
+    /// the batch entry's receipt ([`Self::post_deposit`] of an already sealed leaf returns it and
+    /// [`Self::receipt_for_deposit`] authenticates it). The leaf's block number, which the
+    /// import's `Deposit` and pre-sign exit kit name, is the batch block's.
     pub fn post_deposit_batch(
         &mut self,
         request_id: String,
@@ -1586,14 +1608,43 @@ impl BlockProducerService {
         Ok(producer)
     }
 
-    /// Authenticate a deposit receipt against both its request id and canonical request body.
+    /// Authenticate a deposit receipt against both its request id and canonical request body:
+    /// the journal entry `request_id` must have sealed exactly this leaf, as its one deposit or
+    /// as one deposit of its batch.
     pub fn receipt_for_deposit(
         &self,
         request_id: &str,
         deposit: &ProductionDepositRequest,
     ) -> Result<Option<BlockProducerReceipt>, BlockProducerServiceError> {
         self.ensure_healthy()?;
-        self.idempotent_receipt(request_id, request_fingerprint("postDeposit", deposit)?)
+        let Some(entry) = self
+            .disk
+            .entries
+            .iter()
+            .find(|entry| entry.request_id == request_id)
+        else {
+            return Ok(None);
+        };
+        if !action_seals_deposit(&entry.action, deposit) {
+            return Err(BlockProducerServiceError::Conflict(format!(
+                "request id {request_id:?} was already used for different content"
+            )));
+        }
+        Ok(Some(BlockProducerReceipt::from_entry(entry)))
+    }
+
+    /// Whether journal entry `request_id` is a deposit batch, i.e. one block that may seal
+    /// several deposits of one channel. A downstream service that applies deposits one leaf at
+    /// a time needs this to key what it applied by (entry, deposit index) instead of by entry.
+    pub fn is_deposit_batch(&self, request_id: &str) -> Result<bool, BlockProducerServiceError> {
+        self.ensure_healthy()?;
+        Ok(self.disk.entries.iter().any(|entry| {
+            entry.request_id == request_id
+                && matches!(
+                    entry.action,
+                    ProductionJournalAction::PostDepositBatch { .. }
+                )
+        }))
     }
 
     /// Authenticate an inter-channel receipt against the exact signed state and descriptor that
@@ -2016,6 +2067,19 @@ struct PostFingerprint<'a> {
 struct CloseFundingFingerprint<'a> {
     signed_state: &'a ChannelState,
     plan: &'a CloseFundingPlan,
+}
+
+fn action_seals_deposit(
+    action: &ProductionJournalAction,
+    deposit: &ProductionDepositRequest,
+) -> bool {
+    match action {
+        ProductionJournalAction::PostDeposit {
+            deposit: sealed, ..
+        } => sealed == deposit,
+        ProductionJournalAction::PostDepositBatch { deposits, .. } => deposits.contains(deposit),
+        _ => false,
+    }
 }
 
 fn apply_action(

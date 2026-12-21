@@ -38,6 +38,14 @@ function isLoopbackHost(host) {
   return normalized === '127.0.0.1' || normalized === '::1' || normalized === 'localhost';
 }
 
+// Without a bearer token the listener is loopback-only and trusts whoever can reach it. A web
+// page whose name is re-pointed at 127.0.0.1 (DNS rebinding) reaches it too, as a same-origin
+// request, so the name the client used must itself be a loopback name.
+function loopbackRequest(req) {
+  const named = String(req.headers.host || '').trim().toLowerCase();
+  return isLoopbackHost(named.startsWith('[') ? named.replace(/\]:\d+$/, ']') : named.replace(/:\d+$/, ''));
+}
+
 function resolveHttpSecurity(cfg, env = process.env) {
   const host = cfg.delegateHost || '127.0.0.1';
   const bearerToken = env.INTMAX_DELEGATE_BEARER_TOKEN || '';
@@ -185,6 +193,11 @@ function createDelegateHttpHandler({ runtime, store, account, httpSecurity, logg
       req.resume();
       return;
     }
+    if (!httpSecurity.bearerToken && !loopbackRequest(req)) {
+      writeJson(res, 403, { error: 'forbidden host' });
+      req.resume();
+      return;
+    }
     if (!bearerAuthorized(req.headers.authorization, httpSecurity.bearerToken)) {
       writeJson(res, 401, { error: 'unauthorized' });
       req.resume();
@@ -326,7 +339,7 @@ async function main() {
     throw new Error('WASM wallet unavailable: refusing to start a delegate that cannot verify or prove');
   }
   await wallet.initialize(cfg.wasmThreads);
-  wallet.keygen(seed);
+  wallet.keygen(seed, { chainId: cfg.chainId, rollup: account.rollup, channel: account.id });
   // hunt-3 H1-C3: from this daemon's OWN configuration, before any head is imported: the session
   // then refuses a head of another chain or Rollup instead of pinning whichever it sees first.
   wallet.setDeployment({ chainId: cfg.chainId, rollup: account.rollup });

@@ -201,13 +201,33 @@ contract Hunt3FreezeWindowLockoutTest is AuditFixCFMPostDuringFreezeTest {
         assertEq(mat.frozenGeneration(Y), 1, "the exit lane works");
     }
 
-    /// The FIRST binding (the one that may fix the history floor) still needs a canonical head.
-    function test_C6_firstBindingStillNeedsACanonicalHead() external {
+    /// Hunt-4 K2-3: the FIRST binding of a Rollup that never took a deposit fixes no history
+    /// floor, so it needs no canonical head either. A producer that keeps one block pending can
+    /// therefore not hold the install back, and with it every deposit (`DepositsNotOpen`).
+    function test_K2_3_firstBindingWithAPendingBlock_opensDeposits() external {
         _freshRollupAndSatellite();
-        _postOnly(Y, ROOT_Y);
+        _postOnly(Y, ROOT_Y); // posted before the satellite exists: not journaled
+        assertGt(rollup.blockNumber(), rollup.latestFinalizedBlockNumber());
         ChannelSettlementManager m = _registerChannelAndManager(Y);
-        vm.expectRevert(CloseFundingMaterializer.BindWithUnfinalizedHead.selector);
         rollup.registerSettlementManager(address(m));
+        assertEq(rollup.channelExitMaterializer(), address(mat), "installed although a block is pending");
+        assertEq(mat.unjournaledHistoryFloor(), 0, "no deposit, no floor");
+        assertEq(mat.lastPostedBlock(Y), 0);
+
+        address depositor = makeAddr("depositor");
+        vm.deal(depositor, 1 ether);
+        vm.prank(depositor);
+        rollup.deposit{value: 1}(keccak256("recipient"), 0, 1, bytes32(0));
+        assertEq(rollup.totalEscrowed(), 1, "deposits are open");
+
+        // The pending pre-install post times out and is removed: the journal never held it.
+        vm.roll(vm.getBlockNumber() + 3601);
+        IntmaxRollup.ValidityPublicInputs memory none;
+        assertTrue(rollup.fraudProof(rollup.nextSubmissionId() - 1, bytes32(0), none, ""));
+        assertEq(mat.lastPostedBlock(Y), 0);
+        vm.prank(alice);
+        m.requestClose(0, 0);
+        assertEq(mat.frozenGeneration(Y), 1, "the exit lane works");
     }
 
     // ------------------------------------------------------------------ C2: deposit before the first Manager

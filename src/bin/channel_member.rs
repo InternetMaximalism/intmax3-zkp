@@ -5354,10 +5354,17 @@ fn pending_chains_checkpoint_slot(
 
 /// The signer's own read of the Rollup, every answer taken at ONE L1 block (the head when the
 /// view was opened) so that the answers describe one state.
+///
+/// SECURITY: the block is named by its HASH, not its number. Behind a load-balanced RPC, or
+/// across a reorg during the read, two answers "at block N" can come from two forks and describe
+/// a state no chain ever had; a node that does not hold the named block answers with an error,
+/// and the caller refuses.
 struct CastExitKitL1View {
     rpc: String,
     rollup: String,
+    /// `0x` + the 32-byte hash of the view's L1 block.
     block: String,
+    block_number: u64,
     checkpoints_slot: std::cell::Cell<Option<u64>>,
 }
 
@@ -5372,14 +5379,23 @@ impl CastExitKitL1View {
                  {chain_id}"
             ));
         }
-        let block = parse_u64_word(
-            &cast_read(&["block-number", "--rpc-url", rpc])?,
-            "L1 block number",
+        let head = intmax3_zkp::l1_raw_transaction::rpc_call(
+            rpc,
+            "eth_getBlockByNumber",
+            &serde_json::json!(["latest", false]),
         )?;
+        let field = |name: &str| {
+            head.get(name)
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| format!("the RPC's latest block has no {name}"))
+        };
+        let block_number = parse_u64_word(field("number")?, "L1 block number")?;
+        let block = parse_bytes32_word(field("hash")?, "L1 block hash")?.to_hex();
         Ok(Self {
             rpc: rpc.to_string(),
             rollup: rollup.to_hex(),
-            block: format!("0x{block:x}"),
+            block,
+            block_number,
             checkpoints_slot: std::cell::Cell::new(None),
         })
     }
@@ -7225,14 +7241,35 @@ fn durable_head_kit_balance_proof(
     let bytes = from_receipt.or_else(|| {
         exit_kit_envelope_for(envelopes, head).map(|envelope| envelope.bytes.clone())
     })?;
-    verified_signer_exit_kit_receipt_at(cli, &bytes, false, directory).unwrap_or_else(|error| {
-        die(format!(
-            "[close] the exit kit retained for head {} failed verification: {error}",
-            head.digest
-        ))
-    });
     let envelope = parse_public_close_backing_envelope(&bytes)
-        .unwrap_or_else(|error| die(format!("[close] reparse the head's exit kit: {error}")));
+        .unwrap_or_else(|error| die(format!("[close] parse the head's exit kit: {error}")));
+    // The retained envelope is the N-of-N one (`install-exit-kit`) or, when nothing installed it
+    // since the head was signed, the PRE-SIGN one this signer verified before signing (hunt-4
+    // K5-01: its head is the unsigned proposal). Both carry the same Balance and backing proofs
+    // under the same pinned verifier data; only the head's authority differs, and the head that
+    // is closed is the durable N-of-N head, bound to this proof by the statement key below.
+    if let Err(signed) = verified_signer_exit_kit_receipt_at(cli, &bytes, false, directory) {
+        let proposed =
+            signer_exit_kit_context_at(cli, directory).and_then(|(chain_id, rollup, vd_sha256)| {
+                verify_public_backing_proposed(
+                    &envelope,
+                    &PublicCloseExpectations {
+                        channel_id: cli.snapshot.record.channel_id,
+                        chain_id,
+                        rollup,
+                        balance_verifier_data_sha256: Some(vd_sha256),
+                    },
+                    envelope.backing.signed_head.digest,
+                )
+                .map_err(|error| error.to_string())
+            });
+        if !proposed.is_ok_and(|verification| verification.self_verified) {
+            die(format!(
+                "[close] the exit kit retained for head {} failed verification: {signed}",
+                head.digest
+            ));
+        }
+    }
     let kit = envelope.backing.signed_head_exit_kit.as_ref()?;
     if (
         kit.backing_public_inputs.channel_id,
@@ -8569,18 +8606,24 @@ fn claim_keys_for_slot(
 
 /// Prove a withdrawal claim on behalf of a wallet-held slot (`claim_delegation`). The wallet
 /// exports the delegation (its slot view of the closed state, the finalized close context and
-/// the slot's Regev key pair); this command writes the public claim artifact the wallet then
+/// the slot's Regev key pair); this command returns the public claim artifact the wallet then
 /// checks and submits itself. Usage:
-///   channel_member prove-claim-delegation <delegation.json> <artifact_out.json>
-/// The delegation file holds a secret key: the caller owns its lifetime and permissions.
-fn cmd_prove_claim_delegation(args: &[String]) {
-    let usage = "prove-claim-delegation needs <delegation.json> <artifact_out.json>";
-    let input = args.get(1).unwrap_or_else(|| die(usage));
-    let output = args.get(2).unwrap_or_else(|| die(usage));
-    let raw = std::fs::read_to_string(input)
+///   channel_member prove-claim-delegation < delegation.json > artifact.json
+/// The delegation holds a secret key, so it is read from stdin only: it never touches the disk
+/// or the argument list.
+fn cmd_prove_claim_delegation() {
+    use std::io::{Read as _, Write as _};
+    let mut raw = String::new();
+    std::io::stdin()
+        .take(16 << 20)
+        .read_to_string(&mut raw)
         .unwrap_or_else(|e| die(format!("prove-claim-delegation: read delegation: {e}")));
     let delegation: intmax3_zkp::claim_delegation::ClaimDelegation = serde_json::from_str(&raw)
         .unwrap_or_else(|e| die(format!("prove-claim-delegation: malformed delegation: {e}")));
+    {
+        use zeroize::Zeroize as _;
+        raw.zeroize();
+    }
     eprintln!(
         "[prove-claim-delegation] channel {} slot {} token slot {}: proving (HEAVY)…",
         delegation.view.state.channel_id.channel_id(),
@@ -8592,9 +8635,9 @@ fn cmd_prove_claim_delegation(args: &[String]) {
         .unwrap_or_else(|e| die(format!("prove-claim-delegation: {e}")));
     let json = serde_json::to_string(&artifact)
         .unwrap_or_else(|e| die(format!("prove-claim-delegation: encode artifact: {e}")));
-    std::fs::write(output, json)
+    std::io::stdout()
+        .write_all(json.as_bytes())
         .unwrap_or_else(|e| die(format!("prove-claim-delegation: write artifact: {e}")));
-    eprintln!("[prove-claim-delegation] artifact written to {output}");
 }
 
 /// A-3 P4: a member claims their slot balance from the CLOSED channel. Builds the withdrawal-claim
@@ -13864,10 +13907,10 @@ fn main() {
     // Read-only projections of a published snapshot file: never queue behind a writer, never
     // run recoveries.
     let read_only_view = matches!(cmd, "slot-view" | "member-info");
-    // `prove-claim-delegation` is a pure prover: it reads one delegation file, writes one
-    // artifact file and touches no channel state, key file or L1.
+    // `prove-claim-delegation` is a pure prover: delegation on stdin, artifact on stdout; it
+    // touches no channel state, key file or L1.
     if cmd == "prove-claim-delegation" {
-        cmd_prove_claim_delegation(&args);
+        cmd_prove_claim_delegation();
         return;
     }
     // SECURITY: this lock is deliberately process-wide and acquired before recovery.  Per-file

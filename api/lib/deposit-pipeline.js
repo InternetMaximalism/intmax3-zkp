@@ -187,6 +187,8 @@ async function importL1Deposit(ch, recipientSlot, txHash, {
   if (depositReservation) inspectArgs.push('--deposit-reservation', depositReservation);
   cli(ch, inspectArgs);
   const deposit = readJson(wc(ch, 'producer_deposit.json'));
+  // Journals the deposit in its own block, or, when the deposit sequencer already sealed this
+  // exact leaf in a block of several deposits, returns that block's receipt.
   const producerReceipt = await producer.postDeposit(deposit);
 
   const artifactPath = wc(ch, 'l1_import_cosigned.json');
@@ -215,8 +217,10 @@ async function importL1Deposit(ch, recipientSlot, txHash, {
     // and only then having the co-signers refuse (an unbound depositor, a misdirected slot, a
     // credit-safety bound) left the live balance ahead of every signed head: the channel could
     // take no further deposit or transfer. The proposal run performs every check the signing run
-    // does and exits before any signature or state write.
-    cli(ch, [...args, PROPOSE_FLAG]);
+    // does and exits before any signature or state write. The deposit sequencer records such a
+    // refusal as the deposit's outcome instead of retrying it (`depositImportRefused`).
+    try { cli(ch, [...args, PROPOSE_FLAG]); }
+    catch (error) { throw Object.assign(error, { depositImportRefused: true }); }
   }
   // Phase 1 is durable before the N-of-N channel import. This consumes the exact journaled L1
   // leaf into the resident balance proof, but deliberately withholds public head adoption until

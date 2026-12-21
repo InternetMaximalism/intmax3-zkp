@@ -912,7 +912,7 @@ pub(super) fn read_credit_source_finality(
         )
     };
     let mut finality = CreditSourceL1Finality {
-        l1_block: parse_u64_word(&l1.block, "L1 block")?,
+        l1_block: l1.block_number,
         latest_finalized_block_number,
         latest_finalized_state_root,
         // Read below, and only when a proof has to chain from the finalized state.
@@ -920,6 +920,12 @@ pub(super) fn read_credit_source_finality(
         unfinalized: Vec::new(),
     };
     if source_block_number <= latest_finalized_block_number {
+        return Ok(finality);
+    }
+    // Without a presented proof no unfinalized submission can be verified and the rule refuses
+    // whatever the walk finds. The walk costs one RPC read per unfinalized Rollup block and the
+    // block is named by an untrusted package, so it is not started for nothing.
+    if validity_dirs.is_empty() {
         return Ok(finality);
     }
     finality.latest_finalized_block_chain = chain_at(latest_finalized_block_number)?;
@@ -995,7 +1001,7 @@ pub(super) fn read_credit_source_finality(
         let answer = intmax3_zkp::l1_raw_transaction::rpc_call(
             &l1.rpc,
             "eth_call",
-            &serde_json::json!([call, l1.block]),
+            &serde_json::json!([call, { "blockHash": l1.block }]),
         )?;
         decode_u64_array_return(answer.as_str().ok_or("verifier answer is not a string")?)
     };

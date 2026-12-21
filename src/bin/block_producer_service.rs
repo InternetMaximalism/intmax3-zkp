@@ -1388,10 +1388,12 @@ fn execute_finalizable_burn_payout(
         ))
     })?;
     let producer: &BlockProducerService = producer;
+    let mut finalized = None;
     let head = (|| {
         validity.bind_or_revalidate_l1_authority(l1)?;
         validity.reconcile(producer)?;
         let status = validity.status()?;
+        finalized = Some(status.finalized_anchor.clone());
         let head = producer.current_anchor()?;
         let prepared = producer.prepared_anchor()?;
         match burn_payout_anchor_plan(&status, &head, prepared.as_ref())? {
@@ -1417,8 +1419,35 @@ fn execute_finalizable_burn_payout(
             }
         }
         Ok(head)
-    })()
-    .map_err(validity_error)?;
+    })();
+    // The head is not payable while an older candidate is pending, and other channels can keep
+    // one pending for ever (one new block per round). The L1-finalized root is payable now: use
+    // it when it already includes the burn. When it does not, the answer is the refusal above.
+    let head = match (head, finalized) {
+        (Err(pending), Some(finalized))
+            if pending.to_string().contains(BURN_PAYOUT_PENDING_CANDIDATE) =>
+        {
+            match live.service(channel_id, producer).and_then(|service| {
+                service.burn_payout_artifacts_at(
+                    producer,
+                    &finalized,
+                    producer_request_id,
+                    descriptor,
+                    prover,
+                )
+            }) {
+                Ok(artifacts) if artifacts.producer_anchor == finalized => {
+                    return serde_json::to_value(artifacts).map_err(|e| {
+                        live_error(LiveBalanceServiceError::Snapshot(format!(
+                            "serialize live response: {e}"
+                        )))
+                    });
+                }
+                _ => return Err(validity_error(pending)),
+            }
+        }
+        (head, _) => head.map_err(validity_error)?,
+    };
     let artifacts = live
         .service(channel_id, producer)
         .and_then(|service| {

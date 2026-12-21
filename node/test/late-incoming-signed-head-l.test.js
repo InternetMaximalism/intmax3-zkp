@@ -103,7 +103,7 @@ function relay({ registered = REGISTERED, cliBinding = null, proved = null, null
   };
   const ctx = {
     app: { post: (url, handler) => handlers.set(url, handler) },
-    reqChannel: () => 7, CHANNELS: [5, 7], process, crypto: require('node:crypto'), lateIncomingHead, console: { error() {}, log() {} },
+    reqChannel: () => 7, CHANNELS: [5, 7], process, crypto: require('node:crypto'), path: require('node:path'), lateIncomingHead, console: { error() {}, log() {} },
     sendRouteError: (res, e) => res.status(e.status || 500).json({ error: e.message, ...(e.code ? { code: e.code } : {}) }),
     lateClaimContext: () => context,
     lateClaimStart: async () => ({ starts: [{ commitment: START }], start: { commitment: START } }),
@@ -338,7 +338,7 @@ test('close routes answer a posted head awaiting finalization with 409 + Retry-A
 });
 
 // ── hunt-3 J1-06: an unauthenticated repeat must not send the same L1 transaction again ─────────
-test('J1-06: a late-incoming claim sent minutes ago is not sent again; a reverted or old send is', async () => {
+test('J1-06: a late-incoming claim sent minutes ago is not sent again, reverted or not; an old send is', async () => {
   const stored = (claim) => ({ channel: 7, manager: '0xmanager', materializer: '0xmaterializer', prepared: signedClaim(REGISTERED).prepared, ...(claim ? { claim } : {}) });
   // First request sends and records when; the repeat (the "already claimed" read is at the
   // finalized block and still says no) is refused without sending.
@@ -351,14 +351,35 @@ test('J1-06: a late-incoming claim sent minutes ago is not sent again; a reverte
     assert.match(again.body.error, /transaction 0xtx.*Nothing was sent/);
   }
   assert.equal(r.calls.sent.length, 1);
-  // A send that reverted, or one older than the window, does not hold the next attempt.
+  // A send older than the window does not hold the next attempt.
+  // K4-07: a reverted send cost gas too and is throttled like any other.
   const reverted = relay({ stored: stored({ txHash: '0xold', status: '0x0', sentAt: Date.now() - 1000 }) });
-  assert.equal((await reverted.invoke('/api/late-incoming/claim', { nullifier: NULLIFIER })).status, 200);
+  assert.equal((await reverted.invoke('/api/late-incoming/claim', { nullifier: NULLIFIER })).status, 409);
   const old = relay({ stored: stored({ txHash: '0xold', status: '0x1', sentAt: Date.now() - 16 * 60 * 1000 }) });
   assert.equal((await old.invoke('/api/late-incoming/claim', { nullifier: NULLIFIER })).status, 200);
   const fresh = relay({ stored: stored({ txHash: '0xold', status: '0x1', sentAt: Date.now() - 14 * 60 * 1000 }) });
   assert.equal((await fresh.invoke('/api/late-incoming/claim', { nullifier: NULLIFIER })).status, 409);
-  assert.deepEqual([reverted.calls.sent.length, old.calls.sent.length, fresh.calls.sent.length], [1, 1, 0]);
+  assert.deepEqual([reverted.calls.sent.length, old.calls.sent.length, fresh.calls.sent.length], [0, 1, 0]);
+});
+
+test('K4-07: relay-paid late sends are capped per hour, whatever number of claims a caller prepared', async () => {
+  const before = process.env.INTMAX_LATE_SENDS_PER_HOUR;
+  process.env.INTMAX_LATE_SENDS_PER_HOUR = '3';
+  try {
+    const stored = { channel: 7, manager: '0xmanager', materializer: '0xmaterializer', prepared: signedClaim(REGISTERED).prepared };
+    const r = relay({ stored });
+    const statuses = [];
+    for (let i = 0; i < 5; i++) {
+      // Each round stands for another prepared claim: the per-claim window does not apply.
+      r.files.set(`ch7/late_incoming_${NULLIFIER}.json`, JSON.stringify(stored));
+      const out = await r.invoke('/api/late-incoming/claim', { nullifier: NULLIFIER });
+      statuses.push(out.body.code || out.status);
+    }
+    assert.deepEqual(statuses, [200, 200, 200, 'LATE_CALL_BUDGET', 'LATE_CALL_BUDGET']);
+    assert.equal(r.calls.sent.length, 3);
+  } finally {
+    if (before === undefined) delete process.env.INTMAX_LATE_SENDS_PER_HOUR; else process.env.INTMAX_LATE_SENDS_PER_HOUR = before;
+  }
 });
 
 test('J1-06: the late-deposit claim and the start attestation use the same guard', async () => {

@@ -211,7 +211,7 @@ fn credit_source_is_admitted_only_when_posted_and_subjectively_final() {
         .expect("posted + verified validity proofs is subjective finality");
 
     // Posted only (the rule before this one): refused.
-    refused("posted only", &base, "finalize up to block 2");
+    refused("posted only", &base, "can stop at block 2");
     let unproved =
         |submission: &CreditSourceUnfinalizedSubmission| CreditSourceUnfinalizedSubmission {
             proof: None,
@@ -232,7 +232,7 @@ fn credit_source_is_admitted_only_when_posted_and_subjectively_final() {
     refused(
         "the read does not reach the source block",
         &with(vec![first.clone()]),
-        "finalize up to block 4",
+        "can stop at block 4",
     );
 
     // One proof for two consecutive submissions (a block producer posts one submission per
@@ -276,7 +276,7 @@ fn credit_source_is_admitted_only_when_posted_and_subjectively_final() {
     )
     .unwrap_err()
     .0;
-    assert!(refusal.contains("finalize up to block 2"), "{refusal}");
+    assert!(refusal.contains("can stop at block 2"), "{refusal}");
     refused(
         "a spanning proof whose earlier submission this signer cannot open",
         &with(vec![unproved(&spanning[0]), spanning[1].clone()]),
@@ -357,8 +357,53 @@ fn credit_source_is_admitted_only_when_posted_and_subjectively_final() {
                     .map(|limb| u64::from(u32::from_be_bytes(limb.try_into().unwrap())))
                     .collect();
             }),
-            "do not lead from block 4",
+            "can stop at block 4",
         );
+    }
+    // hunt-4 K1-01. `finalize` is not ordered by submission id: a second submission that also
+    // finalizes from the finalized state is another path. Posts 7 [2->4], 8 [2->6], 9 [6->8],
+    // 10 [4->10] with the source block 9 in post 10: the path 7 -> 10 covers it, but finalizing
+    // 8 then 9 stops at block 8 and post 10 can never be finalized.
+    {
+        let side = proved_submission(8, genesis, 6);
+        let filler = proved_submission(9, (6, side.state_root, side.end_block_chain), 8);
+        let target = proved_submission(10, (4, first.state_root, first.end_block_chain), 10);
+        let rule9 = |unfinalized: Vec<CreditSourceUnfinalizedSubmission>| {
+            intmax3_zkp::wallet_core::verify_inter_channel_credit_source_final(
+                &a_head,
+                9,
+                10,
+                a_head.digest,
+                &with(unfinalized),
+            )
+            .map_err(|error| error.0)
+        };
+        let refusal = rule9(vec![
+            first.clone(),
+            side.clone(),
+            filler.clone(),
+            target.clone(),
+        ])
+        .expect_err("a finalizable side branch strands the source block");
+        assert!(refusal.contains("can stop at block 8"), "{refusal}");
+        let refusal = rule9(vec![first.clone(), side.clone(), target.clone()])
+            .expect_err("a side branch without a filler is a dead end too");
+        assert!(refusal.contains("can stop at block 6"), "{refusal}");
+        // A single path of verified submissions is final.
+        rule9(vec![
+            first.clone(),
+            second.clone(),
+            proved_submission(9, (6, second.state_root, second.end_block_chain), 10),
+        ])
+        .expect("a single path of verified submissions is final");
+        // Two paths that both lead above the source block are final whichever is taken.
+        rule9(vec![
+            first.clone(),
+            side.clone(),
+            proved_submission(9, (6, side.state_root, side.end_block_chain), 10),
+            proved_submission(10, (4, first.state_root, first.end_block_chain), 12),
+        ])
+        .expect("every reachable state below the source block leads on");
     }
     // A verified submission at or near its finalize deadline is removable: not final.
     refused(

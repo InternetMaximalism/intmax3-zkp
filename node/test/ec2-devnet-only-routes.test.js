@@ -15,11 +15,11 @@ const routes = slice("app.post('/api/deploy-settlement'", "app.get('/api/settlem
   + slice("app.post('/api/pw-finalize'", "app.post('/api/claim'");
 const ROUTES = ['/api/deploy-settlement', '/api/pw-finalize', '/api/close', '/api/settle', '/api/withdraw'];
 
-function relay(chainId) {
+function relay(chainId, env = {}) {
   const handlers = {}, touched = [];
   let reads = 0;
   const ctx = {
-    RPC: 'http://rpc.invalid', console: { error() {}, log() {} },
+    RPC: 'http://rpc.invalid', console: { error() {}, log() {} }, process: { env },
     require: (name) => {
       assert.equal(name, 'child_process');
       return { execFileSync: (bin, args) => { reads += 1; assert.deepEqual([bin, args[0]], ['cast', 'chain-id']); if (chainId === null) throw new Error('rpc down'); return `${chainId}\n`; } };
@@ -60,4 +60,32 @@ test('an unreadable RPC keeps the routes closed and is read again; a read chain 
   const up = relay(1);
   up.call('/api/close'); up.call('/api/settle');
   assert.equal(up.reads(), 1);
+});
+
+// K4-12: "devnet" is not the RPC's word alone when the operator configured the chain.
+test('an RPC that answers 31337 does not open the routes when L1_CHAIN_ID names another chain', () => {
+  const lied = relay(31337, { L1_CHAIN_ID: '11155111' });
+  assert.equal(lied.call('/api/close').status, 501);
+  assert.deepEqual(lied.touched, []);
+  const devnet = relay(31337, { L1_CHAIN_ID: '31337' });
+  devnet.call('/api/close');
+  assert.deepEqual(devnet.touched, ['reqChannel', 'withLock']);
+});
+
+test('api/lib/cli chainId refuses an RPC whose chain id differs from L1_CHAIN_ID', () => {
+  const os = require('node:os');
+  const { execFileSync } = require('node:child_process');
+  const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'intmax-fake-cast-'));
+  try {
+    fs.writeFileSync(path.join(bin, 'cast'), '#!/bin/sh\necho 31337\n', { mode: 0o755 });
+    const read = (pinned) => {
+      const env = { ...process.env, PATH: `${bin}${path.delimiter}${process.env.PATH}` };
+      if (pinned === null) delete env.L1_CHAIN_ID; else env.L1_CHAIN_ID = pinned;
+      const script = "const cli = require(process.argv[1]); try { console.log(cli.chainId()); } catch (e) { console.log('REFUSED ' + e.message); try { cli.chainId(); console.log('CACHED'); } catch (_) { console.log('STILL REFUSED'); } }";
+      return execFileSync(process.execPath, ['-e', script, path.join(__dirname, '../../api/lib/cli.js')], { env, encoding: 'utf8' }).trim();
+    };
+    assert.equal(read(null), '31337');
+    assert.equal(read('31337'), '31337');
+    assert.match(read('11155111'), /^REFUSED the RPC .* answers chain 31337 but L1_CHAIN_ID is 11155111[^\n]*\nSTILL REFUSED$/);
+  } finally { fs.rmSync(bin, { recursive: true, force: true }); }
 });

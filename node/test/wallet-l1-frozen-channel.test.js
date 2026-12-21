@@ -50,6 +50,7 @@ function runner({ l1 = {}, settlement = true, subBlocks = [{ channelId: 7 }, { c
           assert.equal(args[1], MANAGER_A, 'the thaw deadline is read from the channel\'s bound manager');
           return String(thawUntil) + '\n';
         }
+        if (args[2].startsWith('blockNumber')) return '0\n'; // nothing of the candidate is on L1 yet
         casts.push(args.slice(1, 4));
         const [address, sig, arg] = args.slice(1, 4);
         assert.equal(address, MATERIALIZER, 'only the materializer is read');

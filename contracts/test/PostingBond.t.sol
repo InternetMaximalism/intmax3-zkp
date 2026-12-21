@@ -236,12 +236,15 @@ contract PostingBondUnitTest is Test {
         vm.roll(block.number + 3601);
         IntmaxRollup.ValidityPublicInputs memory none;
 
-        // Removing the last one first: it is timed out but not first in line.
-        assertTrue(rollup.fraudProof(2, bytes32(0), none, ""));
-        assertEq(rollup.pendingWithdrawals(treasury), 0, "a waiting post forfeits nothing");
-        (uint256 balance, uint256 posted,) = _bond(other);
-        assertEq(balance, BASE + 2 * PER_POST);
-        assertEq(posted, 1);
+        // A timed-out post that is not first in line cannot be removed on its own (hunt-4 K2-2):
+        // parking a post below the target would otherwise make the removal free.
+        vm.expectRevert(IntmaxRollup.TimedOutNotFirstInLine.selector);
+        rollup.fraudProof(2, bytes32(0), none, "");
+        vm.expectRevert(IntmaxRollup.TimedOutNotFirstInLine.selector);
+        rollup.fraudProof(1, bytes32(0), none, "");
+        assertEq(rollup.pendingWithdrawals(treasury), 0);
+        uint256 balance;
+        uint256 posted;
 
         // Removing the first in line truncates id 1 with it: only id 0's producer pays.
         assertTrue(rollup.fraudProof(0, bytes32(0), none, ""));
@@ -557,6 +560,46 @@ contract PostingBondLifecycleTest is Test {
         assertEq(posted, 1);
         vm.expectRevert(IntmaxRollup.SubmissionNotYetFinalized.selector);
         rollup.releaseBond(poster, 0);
+    }
+
+    /// Hunt-4 K2-1. A post behind another producer's batch cannot finalize before that batch
+    /// does, so its timeout clock starts when it becomes first in line, not when it was posted.
+    /// Otherwise the producer in front finalizes its own batch at the deadline and removes the
+    /// follower in the same transaction: an honest producer forfeits with no block to act in.
+    function test_bond_followerTimeoutClockStartsWhenItBecomesFirstInLine() public {
+        if (!ready) { vm.skip(true); return; }
+        uint256 finalSubId = _postAllRoundsNoFinalize();
+        address follower = makeAddr("follower");
+        rollup.setBlockProducer(follower, true);
+        vm.deal(follower, 1 ether);
+        IntmaxRollup.SubBlock[] memory sb = new IntmaxRollup.SubBlock[](1);
+        sb[0] = IntmaxRollup.SubBlock({
+            channelId: 0, timestamp: uint64(block.timestamp), txTreeRoot: bytes32(uint256(0xf0)), keyIds: new uint32[](0)
+        });
+        uint256 followerId = rollup.nextSubmissionId();
+        bytes32 pin = rollup.pendingChainsPin();
+        PostedHeads.Head memory head = PostedHeads.read(rollup);
+        vm.prank(follower);
+        rollup.postBlockAndSubmitWithHeads{value: BASE + PER_POST}(
+            sb, new bytes32[](1), bytes32(0), 0, bytes32(0), pin, head.number, head.chain
+        );
+
+        // The batch in front is finalized only after the follower's own post is a deadline old.
+        vm.roll(block.number + 3601);
+        _finalize(finalSubId);
+        IntmaxRollup.ValidityPublicInputs memory none;
+        assertFalse(rollup.fraudProof(followerId, bytes32(0), none, ""), "no removal in the finalize block");
+        vm.roll(block.number + 3600);
+        assertFalse(rollup.fraudProof(followerId, bytes32(0), none, ""), "a full deadline as first in line");
+        (uint96 balance, uint48 posted,) = rollup.bonds(follower);
+        assertEq(balance, BASE + PER_POST);
+        assertEq(posted, 1);
+        assertEq(rollup.pendingWithdrawals(fraudTreasury), 0);
+
+        // Left unfinalized for a whole deadline as first in line: removed, and it pays.
+        vm.roll(block.number + 1);
+        assertTrue(rollup.fraudProof(followerId, bytes32(0), none, ""));
+        assertEq(rollup.pendingWithdrawals(fraudTreasury), BASE + PER_POST);
     }
 
     // ─── lifecycle helpers (mirror C2CFullE2E / C2CBlockHash ordering) ───

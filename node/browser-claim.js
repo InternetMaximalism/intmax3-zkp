@@ -245,10 +245,12 @@ function transactionEvidence(transaction) {
   });
 }
 
+// `memberPkG` is not compared: the claim proof leaves it free, so whoever holds the slot's
+// delegated Regev key can get the same nullifier accepted under another value. Nullifier,
+// recipient, amount and token are proof-bound and identify the claim.
 function acceptedEventMatches(args, claim) {
   return sameHex(args.closeIntentDigest, claim.closeIntentDigest)
     && sameHex(args.withdrawalNullifier, claim.withdrawalNullifier)
-    && sameHex(args.memberPkG, claim.memberPkG)
     && sameHex(args.recipient, claim.recipient)
     && BigInt(args.amount) === BigInt(claim.amount)
     && Number(args.tokenIndex) === Number(claim.tokenIndex);
@@ -465,7 +467,7 @@ class BrowserClaimCoordinator {
       return null;
     }
     const topics = MANAGER_INTERFACE.encodeFilterTopics('WithdrawalClaimAccepted', [
-      claim.closeIntentDigest, claim.withdrawalNullifier, claim.memberPkG,
+      claim.closeIntentDigest, claim.withdrawalNullifier, null,
     ]);
     const logs = await getLogsInSpans(this.provider, {
       address: this.authority.manager,

@@ -21,7 +21,7 @@ test('the auth middleware asks for the token on every spelling of snapshot/backi
       { status(n) { status = n; return this; }, json() {} }, () => { passed = true; });
     return { status, passed };
   };
-  for (const name of ['snapshot', 'backing']) {
+  for (const name of ['snapshot', 'backing', 'registration-record', 'deposit/info']) {
     for (const spelling of SPELLINGS(name)) {
       const path = `/channel/7/${spelling}`;
       assert.deepEqual(run(path), { status: 401, passed: false }, path);
