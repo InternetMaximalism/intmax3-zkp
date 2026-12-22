@@ -23,7 +23,7 @@ use crate::{
     common::channel::{CloseIntent, CloseWithdrawal, close_state_id},
     ethereum_types::{bytes32::Bytes32, u32limb_trait::U32LimbTrait},
     regev::{RegevPk, RegevSecurityLevel, RegevSk},
-    slot_view::{SlotView, VerifiedCell},
+    slot_view::SlotView,
     utils::conversion::ToU64 as _,
     wallet_core::WithdrawalClaimProver,
 };
@@ -106,18 +106,6 @@ impl ClaimDelegation {
         let regev_sk = RegevSk {
             s: self.regev_sk.clone(),
         };
-        // The delegation is the key holder's release: the wallet exports it only after matching
-        // this cell against its own record of the slot (`wallet_claim_delegation`). The prover
-        // still screens the ciphertext before decrypting it.
-        let token = self.token_slot as usize;
-        let (Some(ct), Some(&pending_adds)) = (
-            self.view.row.enc_balances.get(token),
-            self.view.row.pending_adds.get(token),
-        ) else {
-            return Err(format!("claim delegation token slot {token} out of range"));
-        };
-        let verified =
-            VerifiedCell::of_own_verified_state(&regev_sk, ct, pending_adds).map_err(|e| e.0)?;
         prove_withdrawal_claim(
             &self.view,
             self.token_slot,
@@ -125,7 +113,6 @@ impl ClaimDelegation {
             &self.regev_pk,
             &regev_sk,
             &self.finalized,
-            &verified,
         )
     }
 }
@@ -136,8 +123,7 @@ impl ClaimDelegation {
 /// 2. the close state-id is recomputed from the signed state and its next freeze nonce, and must
 ///    equal the manager's finalized close-intent digest;
 /// 3. the witness builder opens the slot under the signed slot root, binds its Regev key and
-///    recipient, and decrypts the selected token ciphertext only if it is `verified`, the cell the
-///    key holder accounts for;
+///    recipient, and decrypts the selected token ciphertext;
 /// 4. a zero amount is refused: it would prove, land on L1 and then revert at the payout.
 pub fn claim_witness(
     view: &SlotView,
@@ -146,7 +132,6 @@ pub fn claim_witness(
     regev_pk: &RegevPk,
     regev_sk: &RegevSk,
     finalized: &FinalizedClaimContext,
-    verified: &VerifiedCell,
 ) -> Result<WithdrawalClaimFullWitness, String> {
     let state = &view.state;
     if state.digest != finalized.final_channel_state_digest {
@@ -190,7 +175,6 @@ pub fn claim_witness(
         &close_intent,
         &close_tx,
         LEVEL,
-        verified,
     )
     .map_err(|e| e.0)?;
     if witness.public_inputs.amount == 0 {
@@ -212,17 +196,8 @@ pub fn prove_withdrawal_claim(
     regev_pk: &RegevPk,
     regev_sk: &RegevSk,
     finalized: &FinalizedClaimContext,
-    verified: &VerifiedCell,
 ) -> Result<WithdrawalClaimArtifact, String> {
-    let witness = claim_witness(
-        view,
-        token_slot,
-        member_pk_g,
-        regev_pk,
-        regev_sk,
-        finalized,
-        verified,
-    )?;
+    let witness = claim_witness(view, token_slot, member_pk_g, regev_pk, regev_sk, finalized)?;
     let prover = WithdrawalClaimProver::new();
     let proof = prover.prove(&witness).map_err(|e| e.0)?;
     prover

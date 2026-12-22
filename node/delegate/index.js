@@ -296,10 +296,7 @@ async function main() {
     // a non-loopback interface refuses to start without this token.
     bearerToken: process.env.INTMAX_COSIGNER_BEARER_TOKEN || '',
   });
-  const wallet = new Wallet({
-    pkgDir: cfg.pkgDir,
-    verifiedHeadPath: path.join(account.workDir || '.', `node-delegate-${account.id}-verified-head.json`),
-  });
+  const wallet = new Wallet({ pkgDir: cfg.pkgDir });
   alert.configure({ webhook: cfg.alertWebhook });
   fs.mkdirSync(account.workDir || '.', { recursive: true });
   const store = new Store(path.join(account.workDir || '.', `node-delegate-${account.id}.json`));

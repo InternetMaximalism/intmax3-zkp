@@ -1034,6 +1034,14 @@ manager and freeze nonce passes (`node/delegate/participant-close.js:413-425`) �
 | no intermediate signed deposit head | single `L1DepositImport` head (§2.3) | G02 |
 | the newest backable head is the one closed | `close` head fallback (§2.5) | G16 |
 
+**Trust in the sig-cluster as a whole.** The design trusts the sig-cluster of a channel when all
+of its co-signers act together: N-of-N signatures are final, and all co-signers together can sign
+any state of their channel, including any cell of any slot. An attack that needs every co-signer
+of the victim's own channel to collude and sign is a very low priority attack. The design does not
+add mechanism against it; it defends against any proper subset of the co-signers, delegates, block
+producers, depositors and anyone else, and against the whole sig-cluster of one channel acting on
+users of another channel, the rollup or escrow outside that channel's own funds.
+
 ### 2.8 Open items carried from the fixes (owner decisions)
 
 - **Stranded L1 deposit (item A) — implemented 2026-11-10 (§2.11, G23).** Decisions taken by the
@@ -1457,7 +1465,7 @@ delegated native prover (no Plonky2 proving in a browser).
   `9ce4cf34` (round constraint weights `[x, x², …]`); the unused `not-constrain-keccak` feature
   and the direct Plonky3 0.4.2 dependency are removed.
 
-### 2.15 Changes of 2026-12-22 (native verifier bindings, append-only nullifiers, verified claim cells)
+### 2.15 Changes of 2026-12-22 (native verifier bindings, append-only nullifiers)
 
 Two Plonky2 receive circuits and the Regev AIRs changed, so the fixture cohort is regenerated and
 the wallet WASM, every binary and the contracts are deployed together.
@@ -1489,20 +1497,15 @@ the wallet WASM, every binary and the contracts are deployed together.
   import and L1 deposit import: an `AccumulatorAppendProof` that the new leaf is appended at the
   first empty position (#106282); the library send gate requires it. Old descriptors and debit
   payloads parse and are refused.
-- **A claim publishes only a cell the wallet can account for** (#108166; `src/slot_view.rs`
-  `VerifiedHead`). The wallet keeps an authenticated record of its verified cells. A head is adopted
-  only if each cell is unchanged, the canonical zero, a ciphertext the wallet built, or one of those
-  plus credits whose evidence it verifies (the sender's E-1 / E-2 proof and hash signature, or the
-  L1 deposit the ciphertext is derived from); each credit is accepted once, and a cell outside the
-  honest noise bound is refused before decryption (`decrypt_screened`). Both claim builders and
-  the delegation export require the final cell to be the recorded one.
-- **Evidence store.** The sig-cluster retains one record per transition that changes a delegate's
-  cell (`credit_evidence/`), debits included, and serves the ordered records from a named cell to
-  the head's cell. A wallet restored from its seed alone rebuilds its record from them: its own
-  debit proofs need its Regev secret, so they identify a ciphertext it built. Record sizes: about
-  0.7 MB per transfer, 453 bytes per deposit; records are kept.
 - **`DepositRecord` removed** (#108262): the per-deposit storage write that nothing read; one
   reserved slot keeps the layout.
+- **Re-hunt of this round.** The empty-accumulator rule for a genesis lives in
+  `ChannelCreditBounds::opening`, so the browser genesis signer applies it as the CLI does (a
+  seeded IMUI leaf would be paid from the escrow after close).
+- **#108166 (a claim publishes the decryption of the final cell).** A crafted cell reaches a
+  claim only through a final state that all co-signers signed, which is the collusion case of
+  §2.7 (very low priority). The wallet decrypts the cell of the finalized head it holds; no
+  history of the cell is kept or proven.
 
 ### Appendix A — Code comments known to be stale at `039e9e63`
 

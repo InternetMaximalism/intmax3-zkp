@@ -80,6 +80,10 @@ pub enum CreditSafetyError {
         "initial cell ({slot}, {token_slot}) is not the canonical zero ciphertext and this signer cannot open it; a genesis or joined slot must start from an exactly known balance"
     )]
     InitialCellNotCanonical { slot: usize, token_slot: usize },
+    #[error(
+        "a genesis must start from the empty settled-tx accumulator: any leaf in it (an IMUI entry) is claimable from the escrow after close"
+    )]
+    GenesisAccumulatorNotEmpty,
 }
 
 impl CreditSafetyError {
@@ -146,6 +150,15 @@ impl ChannelCreditBounds {
         verified_openings: &OwnedPlaintexts,
     ) -> Result<Self, CreditSafetyError> {
         let (active, tokens) = checked_layout(state)?;
+        // SECURITY: a genesis has no incoming transfer. Every leaf of its settled-tx accumulator
+        // survives into the closed head, and an IMUI leaf there is paid from the escrow by a
+        // post-close claim, so a genesis starts from the empty tree. Checked here so that every
+        // genesis signer (CLI and browser) refuses a seeded root.
+        if state.balance_state.settled_tx_accumulator_root
+            != crate::wallet_core::empty_settled_tx_accumulator_root()
+        {
+            return Err(CreditSafetyError::GenesisAccumulatorNotEmpty);
+        }
         for slot in 0..active {
             for token_slot in 0..tokens {
                 if !verified_openings.contains_key(&(slot, token_slot)) {
@@ -761,6 +774,8 @@ mod tests {
     #[test]
     fn a_genesis_needs_an_exact_opening_of_every_active_cell() {
         let mut genesis = state(U256::from(100u64));
+        genesis.balance_state.settled_tx_accumulator_root =
+            crate::wallet_core::empty_settled_tx_accumulator_root();
         genesis.balance_state.enc_balances[1][0].c1[0] += 1;
         // The fund bound alone (`bootstrap`) would call the unopened cell "at most 100".
         assert_eq!(
@@ -788,6 +803,25 @@ mod tests {
             ChannelCreditBounds::opening(&genesis, &all),
             Err(CreditSafetyError::InconsistentPlaintext { .. })
         ));
+    }
+
+    /// Hunt 5 P5-C1: a genesis whose settled-tx accumulator already holds leaves (for example a
+    /// fabricated IMUI entry, claimable from the escrow after close) is refused by the genesis
+    /// gate itself, so every genesis signer (CLI and browser) refuses it.
+    #[test]
+    fn a_genesis_with_a_non_empty_accumulator_is_refused() {
+        let mut genesis = state(U256::from(100u64));
+        genesis.balance_state.settled_tx_accumulator_root =
+            crate::wallet_core::empty_settled_tx_accumulator_root();
+        let zero_cells = BTreeMap::from([((0, 0), 0), ((1, 0), 0), ((2, 0), 0)]);
+        ChannelCreditBounds::opening(&genesis, &zero_cells).expect("empty accumulator opens");
+        let mut seeded = crate::wallet_core::default_settled_tx_accumulator();
+        seeded.push(Bytes32::from_u32_slice(&[7; 8]).unwrap());
+        genesis.balance_state.settled_tx_accumulator_root = Bytes32::from(seeded.get_root());
+        assert_eq!(
+            ChannelCreditBounds::opening(&genesis, &zero_cells),
+            Err(CreditSafetyError::GenesisAccumulatorNotEmpty)
+        );
     }
 
     #[test]

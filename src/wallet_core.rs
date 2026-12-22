@@ -7241,7 +7241,6 @@ impl WithdrawalClaimProver {
         close_intent: &CloseIntent,
         close_tx: &CloseWithdrawal,
         level: RegevSecurityLevel,
-        verified: &crate::slot_view::VerifiedCell,
     ) -> WResult<WithdrawalClaimFullWitness> {
         let active =
             final_balance_state.member_count as usize + final_balance_state.delegate_count as usize;
@@ -7259,17 +7258,13 @@ impl WithdrawalClaimProver {
             ));
         }
         let ct = final_balance_state.enc_balances[member_index][token_slot as usize].clone();
-        // SECURITY: the amount becomes public, so only the cell the key holder verified is
-        // decrypted (`VerifiedCell::open_for_claim`): the final state is whatever the
-        // sig-cluster signed, and a cell crafted for this step would publish an earlier balance
-        // or secret-key bits. The circuit re-derives the amount, so a member can only claim
-        // exactly what their slot ciphertext decrypts to.
-        let amount = verified.open_for_claim(regev_sk, &ct)?;
-        if decrypt_amount(regev_sk, &ct).ok() != Some(amount) {
-            return bail(
-                "withdrawal claim: slot-balance decryption disagrees with the verified cell",
-            );
-        }
+        // Derive the amount by decryption; the circuit re-derives and binds it, so a member can
+        // only claim exactly what their slot ciphertext decrypts to.
+        let amount = decrypt_amount(regev_sk, &ct).map_err(|e| {
+            WalletError(format!(
+                "withdrawal claim: slot-balance decryption failed: {e:?}"
+            ))
+        })?;
         let close_intent_digest = close_intent.signing_digest();
         let member = ChannelMember {
             pk_g: member_pk_g,
@@ -7355,7 +7350,6 @@ impl WithdrawalClaimProver {
         close_intent: &CloseIntent,
         close_tx: &CloseWithdrawal,
         _level: RegevSecurityLevel,
-        verified: &crate::slot_view::VerifiedCell,
     ) -> WResult<WithdrawalClaimFullWitness> {
         let header = &view.state.balance_state;
         let member_index = view.slot as usize;
@@ -7390,13 +7384,11 @@ impl WithdrawalClaimProver {
             return bail("withdrawal claim: the slot's committed key is not the claimant's key");
         }
         let ct = view.row.enc_balances[token_slot as usize].clone();
-        // SECURITY: as in `build_full_witness`, only the verified cell is decrypted.
-        let amount = verified.open_for_claim(regev_sk, &ct)?;
-        if decrypt_amount(regev_sk, &ct).ok() != Some(amount) {
-            return bail(
-                "withdrawal claim: slot-balance decryption disagrees with the verified cell",
-            );
-        }
+        let amount = decrypt_amount(regev_sk, &ct).map_err(|e| {
+            WalletError(format!(
+                "withdrawal claim: slot-balance decryption failed: {e:?}"
+            ))
+        })?;
         let close_intent_digest = close_intent.signing_digest();
         let recipient = view.row.recipient;
         let public_inputs =
@@ -11640,12 +11632,6 @@ mod delegate_send_tests {
 
         let prover = WithdrawalClaimProver::new();
 
-        let verified = crate::slot_view::VerifiedCell::of_own_verified_state(
-            &sk0,
-            &final_balance_state.enc_balances[0][0],
-            final_balance_state.pending_adds[0][0],
-        )
-        .expect("own verified cell");
         // Negative: claiming a padding slot (>= active region) is rejected before proving.
         assert!(
             prover
@@ -11660,7 +11646,6 @@ mod delegate_send_tests {
                     &close_intent,
                     &close_tx,
                     RegevSecurityLevel::Test,
-                    &verified,
                 )
                 .is_err(),
             "claiming a padding slot must be rejected"
@@ -11681,7 +11666,6 @@ mod delegate_send_tests {
                     &close_intent,
                     &close_tx,
                     RegevSecurityLevel::Test,
-                    &verified,
                 )
                 .is_err(),
             "claiming an inactive token position must be rejected (TM-8)"
@@ -11700,7 +11684,6 @@ mod delegate_send_tests {
                 &close_intent,
                 &close_tx,
                 RegevSecurityLevel::Test,
-                &verified,
             )
             .expect("withdrawal claim witness");
         assert_eq!(
@@ -13483,12 +13466,6 @@ mod delegate_send_tests {
                 &close_intent,
                 &close_tx,
                 LEVEL,
-                &crate::slot_view::VerifiedCell::of_own_verified_state(
-                    &keys[0].regev_sk,
-                    &state.balance_state.enc_balances[0][0],
-                    state.balance_state.pending_adds[0][0],
-                )
-                .expect("own verified cell"),
             )
             .expect("token-0 claim witness");
         let w_t1 = prover
@@ -13503,12 +13480,6 @@ mod delegate_send_tests {
                 &close_intent,
                 &close_tx,
                 LEVEL,
-                &crate::slot_view::VerifiedCell::of_own_verified_state(
-                    &keys[0].regev_sk,
-                    &state.balance_state.enc_balances[0][1],
-                    state.balance_state.pending_adds[0][1],
-                )
-                .expect("own verified cell"),
             )
             .expect("token-1 claim witness");
         assert_eq!(w_t0.public_inputs.amount, 50);

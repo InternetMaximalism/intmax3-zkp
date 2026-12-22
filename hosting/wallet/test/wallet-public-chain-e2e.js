@@ -75,29 +75,12 @@ function api(ch, route, body, { raw = false } = {}) {
   });
 }
 
-// A head is adopted only with the proofs of the changes to this slot the session has not verified
-// (credits, and, for a session without a record of the slot, its own last debit): ask the wallet
-// which and fetch them from the relay (the page does the same). Every `wallet.keygen(seed)` here
-// starts a session with no record, so each user switch is a recovery from the seed alone.
-async function creditEvidence(wallet, ch, view) {
-  const request = wallet.creditEvidenceRequest(view);
-  if (!Array.isArray(request.need) || request.need.length === 0) return undefined;
-  const records = [];
-  for (const n of request.need) {
-    const need = n.query || Number(n.tokenSlot) + ':' + String(n.cell).toLowerCase() + ':' + Number(n.count);
-    const text = await api(ch, '/api/credit-evidence?slot=' + Number(request.slot) + '&need=' + need, null, { raw: true });
-    const inner = text.trim().replace(/^\[/, '').replace(/\]$/, '').trim();
-    if (inner) records.push(inner);
-  }
-  return '[' + records.join(',') + ']';
-}
 // A delegate holds only its own slot: it imports the relay's view of its slot, never the snapshot.
 const pkGOf = {};
 async function load(user) {
   const u = USERS[user];
   pkGOf[user] = wallet.keygen(read('seed-' + user)).pkG;
-  const view = await api(u.ch, '/api/view?pkG=' + pkGOf[user], null, { raw: true });
-  return wallet.importView(view, await creditEvidence(wallet, u.ch, view));
+  return wallet.importView(await api(u.ch, '/api/view?pkG=' + pkGOf[user], null, { raw: true }));
 }
 
 // Wait for the published head to reach `ack.stateVersion`, then return this user's view of it.
@@ -224,8 +207,7 @@ async function withdraw(user, amount, tag) {
     const view = await viewAtLeast(user, ack);
     // The wallet that built the burn commits its pending debit; a resumed run (a new process with no
     // pending debit) adopts the burned head's view of its slot instead.
-    const evidence = await creditEvidence(wallet, u.ch, view);
-    const after = builtHere ? wallet.finalize(view, evidence) : wallet.importView(view, evidence);
+    const after = builtHere ? wallet.finalize(view) : wallet.importView(view);
     if (BigInt(after.balance) !== BigInt(before.balance) - BigInt(amount)) throw Error('burn debit not installed in the view');
     log(`withdraw ${tag}: ${user} burned ${amount} to ${u.address}`);
     return { at: Date.now() };

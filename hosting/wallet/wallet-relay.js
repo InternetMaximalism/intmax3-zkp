@@ -16,7 +16,6 @@ const path = require('path');
 const crypto = require('crypto');
 const { readTicketsFile, writeTicketsFile, depositTicketParams } = require('./wallet-ticket-store');
 const sendReceipts = require('./send-receipts');
-const creditEvidence = require('./credit-evidence');
 const burnOperations = require('../../api/lib/burn-operation').createBurnOperations();
 // Signer-independent exit: any asset-moving CLI command (L1 deposit import included) refuses to
 // sign until the resident block-producer/live-balance daemon has proved an exit kit for the exact
@@ -1150,22 +1149,6 @@ app.get('/api/view', (req, res) => {
     }
     if (!fs.existsSync(wc(ch, 'channel_snapshot.json'))) return res.status(404).json({ error: 'no channel yet' });
     res.type('json').send(slotViewText(ch, pkG ? { pkG } : { slot: Number(slotRaw) }));
-  } catch (e) { sendRouteError(res, e); }
-});
-
-// GET /api/credit-evidence?channel=N&slot=S&need=<tokenSlot>:<cell digest>:<count>[:<from>]
-// What this host verified when it signed the transitions that led to that cell of slot S: the
-// proofs of its credits and of the slot holder's own debits (hosting/wallet/credit-evidence.js
-// says how far back). A delegate wallet adopts a head only after re-verifying them
-// (src/slot_view.rs `VerifiedHead::advance`), so they are served next to the slot view; a wallet
-// restored from its seed alone rebuilds its account of the slot from them. 404: this host does
-// not hold a required record; the wallet keeps its last verified head.
-app.get('/api/credit-evidence', (req, res) => {
-  try {
-    const ch = reqChannel(req);
-    const slotRaw = req.query && req.query.slot;
-    if (!/^\d{1,7}$/.test(String(slotRaw ?? ''))) throw Object.assign(new Error('slot must be a decimal integer'), { status: 400 });
-    res.type('json').send(creditEvidence.readCreditEvidence(chDir(ch), Number(slotRaw), req.query.need));
   } catch (e) { sendRouteError(res, e); }
 });
 
