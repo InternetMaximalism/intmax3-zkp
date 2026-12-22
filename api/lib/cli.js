@@ -160,6 +160,13 @@ function chainId() {
       // Fail closed: an unreadable chain id must never be resolved as "probably devnet".
       throw new Error(`cannot read the chain id from ${RPC} (got ${JSON.stringify(raw)})`);
     }
+    // The operator's configured chain (L1_CHAIN_ID, the block producer's setting) outranks the
+    // RPC's word: one answer of 31337 from a wrong, misrouted or intercepted RPC would otherwise
+    // turn on every devnet-only route and signer shortcut for the life of the process.
+    const pinned = process.env.L1_CHAIN_ID;
+    if (pinned && Number(pinned) !== n) {
+      throw new Error(`the RPC ${RPC} answers chain ${n} but L1_CHAIN_ID is ${pinned}: refusing to use it`);
+    }
     _chainId = n;
   }
   return _chainId;

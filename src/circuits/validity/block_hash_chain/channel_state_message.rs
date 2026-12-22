@@ -16,7 +16,7 @@
 //! real signature would ever verify), and a limb OMISSION is a SOUNDNESS break (the omitted field
 //! becomes forgeable while the aggregate still verifies). Both are invisible to any test that only
 //! checks "the circuit proves". The golden-vector test below is the guard; the mutation test beside
-//! it pins that every one of the 139 limbs is load-bearing.
+//! it pins that every one of the 147 limbs is load-bearing.
 //!
 //! SECURITY — what may be a free witness and what may not: every limb here EXCEPT the connected
 //! ones may be a free prover witness, because the digest is fully determined by the limbs and a
@@ -33,6 +33,19 @@
 //! That is why [`ChannelStateMessageFields`] deliberately does NOT carry those fields: they are
 //! parameters of [`ChannelStateMessageFields::signing_digest`], exactly as `channel_id` /
 //! `tx_tree_root` are for the IMSB mirror in `small_block_message.rs`.
+//!
+//! SECURITY — the deployment word (hunt-2 T1-7, limbs [`DEPLOYMENT_LIMBS`], the preimage tail).
+//! `deployment` IS a field here and IS a free witness in this circuit, like `epoch` or
+//! `prev_digest`: the validity proof has no public input that names a deployment, and none is
+//! added. What binds it is the posted-head seal. `update_channel_tree` feeds the SAME eight
+//! deployment wires into the IMCH preimage and into `posted_head::seal_posted_head_target`, and
+//! `IntmaxRollup._sealPostedHead` seals with its own immutable `deploymentDigest`. `finalize`
+//! accepts a proof only when the two chains are equal, so for a finalized signing block the
+//! witnessed word equals the Rollup's (keccak collision resistance on the 100-byte seal
+//! preimage), and the digest the registered members N-of-N signed therefore names THIS Rollup. A
+//! head signed for another deployment has another word in its preimage: with the foreign word
+//! the seal differs from L1's, with this Rollup's word the digest is one the members never
+//! signed.
 //!
 //! NOTE (design-doc correction): §4A.4 numbers the preimage segments "domain 1, channel_id 1,
 //! epoch 2, …" and §5.4 refers to "`channel_id` (limb 1) and `channel_fund.channel_id` (limb 6)".
@@ -65,7 +78,10 @@ use crate::{
 };
 
 /// Total u32-limb width of the IMCH signing preimage. Fixed-width and injective.
-pub const CHANNEL_STATE_PREIMAGE_U32_LEN: usize = 139;
+///
+/// 588 bytes: five keccak blocks (rate 136), the same number as the 556-byte preimage that did
+/// not carry the deployment word.
+pub const CHANNEL_STATE_PREIMAGE_U32_LEN: usize = 147;
 
 /// Limb offset of the channel id (connected, not witnessed).
 pub const CHANNEL_ID_LIMB: usize = 1;
@@ -73,6 +89,9 @@ pub const CHANNEL_ID_LIMB: usize = 1;
 pub const FUND_CHANNEL_ID_LIMB: usize = 8;
 /// Limb offsets of the `h2_tag` segment — connected to the block's `tx_tree_root`.
 pub const H2_TAG_LIMBS: std::ops::Range<usize> = 129..137;
+/// Limb offsets of the deployment word (`ChannelState::deployment`) — the preimage tail. Witnessed
+/// here; bound to the Rollup by the posted-head seal (module docs).
+pub const DEPLOYMENT_LIMBS: std::ops::Range<usize> = 139..147;
 
 /// Witnessed components of the IMCH `ChannelState::signing_digest()` preimage, EXCLUDING the
 /// channel id (both of its occurrences) and `h2_tag`, which the enclosing circuit supplies from
@@ -95,18 +114,22 @@ pub struct ChannelStateMessageFields {
     pub prev_digest: Bytes32,
     /// `balance_state.state_version` — the v2 tail, after `h2_tag`.
     pub state_version: u64,
+    /// `ChannelState::deployment` — the last eight limbs (hunt-2 T1-7). The same value seals the
+    /// block hash chain of the block these fields authorize.
+    pub deployment: Bytes32,
 }
 
 impl ChannelStateMessageFields {
     /// Native mirror of `ChannelState::signing_digest()`'s preimage.
     ///
-    /// Limb order (139 u32 limbs, offsets in brackets):
+    /// Limb order (147 u32 limbs, offsets in brackets):
     /// `[0] IMCH domain (1), [1] channel_id (1), [2] epoch (2), [4] small_block_number (2),`
     /// `[6] close_freeze_nonce (2), [8] channel_fund.channel_id (1),`
     /// `[9] channel_fund.amounts[0..MAX_CHANNEL_TOKENS] (10 x 8 = 80),`
     /// `[89] channel_fund.intmax_state_root (8), [97] balance_state.h1() (8),`
     /// `[105] shared_native_nullifier_root (8), [113] unallocated_confirmed_incoming (8),`
-    /// `[121] prev_digest (8), [129] h2_tag (8), [137] balance_state.state_version (2)`.
+    /// `[121] prev_digest (8), [129] h2_tag (8), [137] balance_state.state_version (2),`
+    /// `[139] deployment (8)`.
     ///
     /// SECURITY: `channel_id` fills BOTH the `[1]` and `[8]` limbs. The enclosing circuit will
     /// connect both to the same block-level channel target (design §5.4), which is sound only
@@ -134,6 +157,7 @@ impl ChannelStateMessageFields {
             self.prev_digest.to_u32_vec(),
             h2_tag.to_u32_vec(),
             split_u64(self.state_version),
+            self.deployment.to_u32_vec(),
         ]
         .concat();
         debug_assert_eq!(limbs.len(), CHANNEL_STATE_PREIMAGE_U32_LEN);
@@ -164,6 +188,7 @@ impl ChannelStateMessageFields {
             unallocated_confirmed_incoming: state.unallocated_confirmed_incoming,
             prev_digest: state.prev_digest,
             state_version: state.balance_state.state_version,
+            deployment: state.deployment,
         }
     }
 }
@@ -194,6 +219,9 @@ pub struct ChannelStateMessageFieldsTarget {
     pub prev_digest: Bytes32Target,
     /// `split_u64(balance_state.state_version)` limbs `[hi, lo]` — the v2 tail, after `h2_tag`.
     pub state_version: [Target; 2],
+    /// `ChannelState::deployment` — the preimage tail. The enclosing circuit hands these SAME
+    /// wires to `posted_head::seal_posted_head_target`; see the module docs.
+    pub deployment: Bytes32Target,
 }
 
 impl ChannelStateMessageFieldsTarget {
@@ -222,10 +250,11 @@ impl ChannelStateMessageFieldsTarget {
             unallocated_confirmed_incoming: U256Target::new(builder, true),
             prev_digest: Bytes32Target::new(builder, true),
             state_version,
+            deployment: Bytes32Target::new(builder, true),
         }
     }
 
-    /// In-circuit mirror of [`ChannelStateMessageFields::preimage`] — the SAME 139 limbs in the
+    /// In-circuit mirror of [`ChannelStateMessageFields::preimage`] — the SAME 147 limbs in the
     /// SAME order.
     ///
     /// SECURITY: `channel_id` and `h2_tag` are the enclosing circuit's block-level wires and land
@@ -255,13 +284,14 @@ impl ChannelStateMessageFieldsTarget {
             self.prev_digest.to_vec(),
             h2_tag.to_vec(),
             self.state_version.to_vec(),
+            self.deployment.to_vec(),
         ]
         .concat();
         assert_eq!(limbs.len(), CHANNEL_STATE_PREIMAGE_U32_LEN);
         limbs
     }
 
-    /// Recompute `ChannelState::signing_digest()` in-circuit over the 139-limb preimage.
+    /// Recompute `ChannelState::signing_digest()` in-circuit over the 147-limb preimage.
     pub fn signing_digest<F, C, const D: usize>(
         &self,
         builder: &mut CircuitBuilder<F, D>,
@@ -305,6 +335,7 @@ impl ChannelStateMessageFieldsTarget {
         self.unallocated_confirmed_incoming
             .set_witness(witness, value.unallocated_confirmed_incoming);
         self.prev_digest.set_witness(witness, value.prev_digest);
+        self.deployment.set_witness(witness, value.deployment);
     }
 }
 
@@ -446,6 +477,8 @@ mod tests {
                 shared_native_nullifier_root: rng.bytes32(),
                 unallocated_confirmed_incoming: rng.u256(),
                 prev_digest: rng.bytes32(),
+                // A different, nonzero deployment word per iteration (hunt-2 T1-7).
+                deployment: rng.bytes32(),
                 digest: Bytes32::default(),
                 member_signatures: vec![],
             };
@@ -463,6 +496,17 @@ mod tests {
             assert_eq!(
                 fields.preimage(channel_id.to_u32_vec()[0], h2_tag).len(),
                 CHANNEL_STATE_PREIMAGE_U32_LEN
+            );
+            // hunt-2 T1-7: the projection carries the state's deployment word, and the mirror
+            // depends on it (another word is another digest).
+            assert_eq!(fields.deployment, state.deployment);
+            let foreign = ChannelStateMessageFields {
+                deployment: Bytes32::default(),
+                ..fields.clone()
+            };
+            assert_ne!(
+                foreign.signing_digest(channel_id.to_u32_vec()[0], h2_tag),
+                canonical
             );
             assert!(
                 !seen.contains(&canonical),
@@ -486,8 +530,11 @@ mod tests {
     /// soundness break the aggregate is meant to prevent. This test fails first.
     #[test]
     fn channel_state_preimage_limb_offsets_are_pinned() {
+        let deployment =
+            Bytes32::from_u32_slice(&[0xd0, 0xd1, 0xd2, 0xd3, 0xd4, 0xd5, 0xd6, 0xd7]).unwrap();
         let fields = ChannelStateMessageFields {
             state_version: 0xdead_beef_0000_0001,
+            deployment,
             ..Default::default()
         };
         let channel_id = 0x1234_5678u32;
@@ -500,11 +547,19 @@ mod tests {
         assert_eq!(limbs[CHANNEL_ID_LIMB], channel_id);
         assert_eq!(limbs[FUND_CHANNEL_ID_LIMB], channel_id);
         assert_eq!(&limbs[H2_TAG_LIMBS], &h2_tag.to_u32_vec()[..]);
-        // Tail: state_version is the LAST segment, after h2_tag (detail2 §C-3 v2 tail).
+        // state_version follows h2_tag (detail2 §C-3 v2 tail) ...
         assert_eq!(&limbs[137..139], &[0xdead_beef, 0x0000_0001]);
+        // ... and the deployment word is the LAST segment (hunt-2 T1-7). The seal in
+        // `update_channel_tree` takes the wires at exactly these offsets.
+        assert_eq!(DEPLOYMENT_LIMBS, 139..CHANNEL_STATE_PREIMAGE_U32_LEN);
+        assert_eq!(&limbs[DEPLOYMENT_LIMBS], &deployment.to_u32_vec()[..]);
+        assert_eq!(CHANNEL_STATE_PREIMAGE_U32_LEN, 147);
+        // Five keccak blocks (rate 136 bytes, at least one byte of padding), as before the word.
+        assert_eq!((4 * CHANNEL_STATE_PREIMAGE_U32_LEN) / 136 + 1, 5);
+        assert_eq!((4 * 139) / 136 + 1, 5);
     }
 
-    /// SECURITY (design §9 Phase 1 acceptance, Design B): every one of the 139 limbs is
+    /// SECURITY (design §9 Phase 1 acceptance, Design B): every one of the 147 limbs is
     /// load-bearing. DROPPING any single limb, or TRANSPOSING any adjacent pair, must change the
     /// digest. A limb that could be dropped without changing the digest would be a field the
     /// members believe they signed but that no verifier binds; a transposable pair would let a
@@ -530,6 +585,7 @@ mod tests {
             unallocated_confirmed_incoming: rng.u256(),
             prev_digest: rng.bytes32(),
             state_version: rng.next_u64(),
+            deployment: rng.bytes32(),
         };
         let channel_id = 0x0abc_def0u32;
         let h2_tag = rng.bytes32();
@@ -600,6 +656,9 @@ mod tests {
         assert_eq!(limbs[CHANNEL_ID_LIMB], channel_id);
         assert_eq!(limbs[FUND_CHANNEL_ID_LIMB], channel_id);
         assert_eq!(&limbs[H2_TAG_LIMBS], &h2_tag.to_vec()[..]);
+        // hunt-2 T1-7: the preimage tail is the struct's own deployment wires — the ones the
+        // enclosing circuit also feeds to the posted-head seal.
+        assert_eq!(&limbs[DEPLOYMENT_LIMBS], &fields.deployment.to_vec()[..]);
 
         // ... and no OTHER limb is one of those wires (a stray duplicate would mean some other
         // field is silently pinned to the tx root / channel id).
@@ -660,11 +719,13 @@ mod tests {
             shared_native_nullifier_root: rng.bytes32(),
             unallocated_confirmed_incoming: rng.u256(),
             prev_digest: rng.bytes32(),
+            deployment: rng.bytes32(),
             digest: Bytes32::default(),
             member_signatures: vec![],
         };
         let canonical = state.signing_digest();
         let fields = ChannelStateMessageFields::from_channel_state(&state);
+        assert_ne!(fields.deployment, Bytes32::default());
 
         let mut builder = CircuitBuilder::<F, D>::new(CircuitConfig::standard_recursion_config());
         let fields_t = ChannelStateMessageFieldsTarget::new(&mut builder);
@@ -702,6 +763,28 @@ mod tests {
         assert!(
             data.prove(pw_bad).is_err(),
             "a different h2_tag must not reproduce the canonical digest"
+        );
+
+        // Direction 3 (hunt-2 T1-7): the SAME circuit refuses another deployment word, i.e. the
+        // witnessed tail limbs are part of the hashed preimage.
+        let mut pw_foreign = PartialWitness::<F>::new();
+        fields_t.set_witness(
+            &mut pw_foreign,
+            &ChannelStateMessageFields {
+                deployment: rng.bytes32(),
+                ..fields.clone()
+            },
+        );
+        pw_foreign
+            .set_target(
+                channel_id_t,
+                F::from_canonical_u32(channel_id.to_u32_vec()[0]),
+            )
+            .unwrap();
+        h2_tag_t.set_witness(&mut pw_foreign, h2_tag);
+        assert!(
+            data.prove(pw_foreign).is_err(),
+            "a different deployment word must not reproduce the canonical digest"
         );
     }
 }

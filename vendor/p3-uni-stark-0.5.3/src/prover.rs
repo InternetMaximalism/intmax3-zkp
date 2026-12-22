@@ -39,6 +39,14 @@ where
     #[cfg(debug_assertions)]
     p3_air::check_constraints(air, &trace, public_values);
 
+    // VENDOR EDIT (Immunefi #105020): mirrors `verify_with_preprocessed`, which refuses
+    // preprocessed columns under a hiding PCS (their round carries no random codewords, and the
+    // hiding PCS verifier pins the codeword count of every round it is handed).
+    assert!(
+        !(SC::Pcs::ZK && preprocessed.is_some()),
+        "preprocessed columns are not supported under a hiding PCS"
+    );
+
     // Compute the height `N = 2^n` and `log_2(height)`, `n`, of the trace.
     let degree = trace.height();
     let log_degree = log2_strict_usize(degree);

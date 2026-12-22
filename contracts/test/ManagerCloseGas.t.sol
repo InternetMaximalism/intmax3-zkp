@@ -19,14 +19,18 @@ import {MockPinnedMleVerifierV2} from "./helpers/MockPinnedMleVerifierV2.sol";
 import {MockRollupRegistry} from "./CloseSettlementBase.sol";
 
 /// @notice Production-shape gas guard for the value-bearing Manager close path.
-/// @dev Uses the real 103-PI close proof of the generated close family (`close_intent_mle.json`,
+/// @dev Uses the real 111-PI close proof of the generated close family (`close_intent_mle.json`,
 ///      channel 1 of `close_lifecycle.json`, intent descriptor `close_intent.json`; the former
 ///      `pw_` close-intent fixture lost its producer in 909658b1) and the real pinned adapter. Only the three
 ///      unrelated statement adapters and finalized-root registry response are test doubles. The
 ///      measured call is the exact `submitCloseIntent` ABI, including its state writes; calldata
 ///      intrinsic gas is added explicitly to the measured execution cost.
 contract ManagerCloseGasTest is Test {
-    uint256 private constant MAX_PRODUCTION_TRANSACTION_GAS = 20_000_000;
+    /// The EIP-7825 per-transaction gas cap (2^24), enforced on Ethereum mainnet: a signed
+    /// transaction with a higher gas LIMIT is refused, so the whole call must succeed when it is
+    /// given the cap minus the calldata's intrinsic gas (the 63/64 reserve of every nested call
+    /// included), not merely use less than that.
+    uint256 private constant MAX_PRODUCTION_TRANSACTION_GAS = 16_777_216;
 
     ChannelSettlementManager private manager;
     ChannelSettlementVerifier private settlementVerifier;
@@ -53,6 +57,21 @@ contract ManagerCloseGasTest is Test {
 
     function unfreezeFromManager(uint32 channelId, uint64) external {
         delete _frozenGeneration[channelId];
+    }
+
+    /// Hunt-2 T1-1: the finalization-time re-check, cost-shaped like the production satellite.
+    function hasSignedHeadBacking(
+        address manager_,
+        uint32 channelId,
+        bytes32 settledTxChain,
+        bytes32 tokenFundsDigest,
+        bool requireCurrent
+    ) external view returns (bool) {
+        bytes32 key = keccak256(
+            abi.encode(bytes4(0x494d4241), block.chainid, address(this), address(rollup), manager_, channelId, settledTxChain, tokenFundsDigest)
+        );
+        return (_boundManager[channelId] == address(0) || _boundManager[channelId] == manager_)
+            && (!requireCurrent || _anchorPlusOne[key] >= _lastPostedBlock[channelId]);
     }
 
     function requireSignedHeadBacking(uint32 channelId, bytes32 settledTxChain, bytes32 tokenFundsDigest)
@@ -200,13 +219,10 @@ contract ManagerCloseGasTest is Test {
 
         emit log_named_uint("close compact bytes", compactProof.length);
         emit log_named_uint("transaction intrinsic gas", intrinsicGas);
-        emit log_named_uint("Manager execution budget at 20M", managerExecutionBudget);
+        emit log_named_uint("Manager execution budget at the 2^24 cap", managerExecutionBudget);
         emit log_named_uint("cold harness CALL gas spent", harnessCallGasSpent);
-        // EIP-7825 record (review 2026-10-15, C3): the per-transaction cap this 20M envelope must be
-        // compared against on Fusaka chains; execution + intrinsic must stay below it.
-        emit log_named_uint("EIP-7825 transaction gas cap (2^24)", 16_777_216);
         emit log_named_uint("execution + intrinsic", harnessCallGasSpent + intrinsicGas);
-        assertTrue(success, "real Manager close submit does not execute within 20M transaction budget");
+        assertTrue(success, "real Manager close submit does not execute within the 2^24 transaction gas cap");
         assertEq(
             manager.getPendingClose().closeIntentDigest,
             manager.computeCloseIntentDigest(intent),

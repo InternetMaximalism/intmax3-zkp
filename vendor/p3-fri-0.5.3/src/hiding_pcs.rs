@@ -5,7 +5,9 @@ use p3_challenger::{CanObserve, FieldChallenger, GrindingChallenger};
 use p3_commit::{BatchOpening, Mmcs, OpenedValues, Pcs, PolynomialSpace};
 use p3_dft::TwoAdicSubgroupDft;
 use p3_field::coset::TwoAdicMultiplicativeCoset;
-use p3_field::{ExtensionField, Field, TwoAdicField, batch_multiplicative_inverse};
+use p3_field::{
+    BasedVectorSpace, ExtensionField, Field, TwoAdicField, batch_multiplicative_inverse,
+};
 use p3_matrix::Matrix;
 use p3_matrix::bitrev::{BitReversalPerm, BitReversibleMatrix};
 use p3_matrix::dense::{DenseMatrix, RowMajorMatrix, RowMajorMatrixCow};
@@ -20,8 +22,59 @@ use tracing::{info_span, instrument};
 use crate::verifier::FriError;
 use crate::{FriParameters, FriProof, TwoAdicFriPcs};
 
+/// VENDOR EDIT (Immunefi #104925 / #104944): number of base-field linear relations a proof
+/// publishes about ONE committed witness column, i.e. the amount of blinding that column needs.
+///
+/// A column of a height-`h` trace is committed as `f = f_T + Z_H * rho`: `f_T` interpolates the
+/// `h` real rows, `rho` is a uniformly random polynomial of degree `< h` (the `h` interleaved
+/// random rows written by [`HidingFriPcs::commit`]). `rho` is the ONLY thing hiding `f_T`, so
+/// the proof is zero-knowledge for that column only while the verifier's view depends on at most
+/// `h` independent linear functionals of `rho`. The view is:
+///
+/// - `num_queries` raw LDE rows, one per FRI query (`verifier::open_input` opens exactly one row
+///   of every input matrix per query, whatever the folding arity): `num_queries` evaluations;
+/// - the quotient-chunk rows at the same query points. The chunks recompose to
+///   `C(f(x), f(g*x)) / Z_H(x)`, a function of the row at `x` AND of the next-row image `g*x`,
+///   which is not opened: counted as one further evaluation per query (`num_queries`);
+/// - the out-of-domain openings at `zeta` and `g * zeta`: each is one extension-field value,
+///   i.e. `challenge_dimension` base-field relations (`2 * challenge_dimension`).
+///
+/// The sibling values of the FRI commit phase are NOT counted: they are evaluations of the
+/// batched codeword, to which every input matrix contributes `num_random_codewords >=
+/// challenge_dimension` uniformly random columns of the same degree as its witness columns, so
+/// the combination is uniform whatever the witness (this is why `num_random_codewords` is
+/// checked against the challenge dimension wherever the count is used).
+///
+/// Before this check existed the hash-signature AIR was proved with `h = 8` against
+/// `2 * 42 + 2 * 4 = 92` published relations, and its secret key was recovered by interpolation.
+pub const fn zk_revealed_evaluations(num_queries: usize, challenge_dimension: usize) -> usize {
+    num_queries
+        .saturating_mul(2)
+        .saturating_add(challenge_dimension.saturating_mul(2))
+}
+
+/// VENDOR EDIT (Immunefi #104925 / #104944): safety factor applied to
+/// [`zk_revealed_evaluations`]. The count is exact for the opening pattern of this crate; the
+/// factor keeps the blinding strictly above it if an opening is ever added (a further
+/// out-of-domain point, a second row per query) without this module being revisited.
+pub const ZK_BLINDING_SAFETY_FACTOR: usize = 2;
+
+/// VENDOR EDIT (Immunefi #104925 / #104944): the smallest trace height (= number of blinding
+/// rows) at which [`HidingFriPcs`] is zero-knowledge with the required margin. Saturates, so an
+/// absurd parameter set makes every height too small instead of wrapping around.
+pub const fn zk_min_blinding_rows(num_queries: usize, challenge_dimension: usize) -> usize {
+    zk_revealed_evaluations(num_queries, challenge_dimension)
+        .saturating_mul(ZK_BLINDING_SAFETY_FACTOR)
+}
+
 /// A hiding FRI PCS. Both MMCSs must also be hiding; this is not enforced at compile time so it's
 /// the user's responsibility to configure.
+///
+/// VENDOR EDIT (Immunefi #104925 / #104944): the hiding property additionally needs every
+/// committed matrix to be at least [`zk_min_blinding_rows`] high and `num_random_codewords` to
+/// be at least the challenge field's dimension. Both are enforced: `commit` /
+/// `get_quotient_ldes` panic and `verify` rejects (fail closed) instead of producing or
+/// accepting a proof that publishes more evaluations than there is blinding.
 #[derive(Debug)]
 pub struct HidingFriPcs<Val, Dft, InputMmcs, FriMmcs, R> {
     inner: TwoAdicFriPcs<Val, Dft, InputMmcs, FriMmcs>,
@@ -60,6 +113,46 @@ impl<Val, Dft, InputMmcs, FriMmcs, R> HidingFriPcs<Val, Dft, InputMmcs, FriMmcs,
             num_random_codewords,
             rng: Mutex::new(rng),
         }
+    }
+
+    /// Number of random codeword columns appended to every committed matrix.
+    pub const fn num_random_codewords(&self) -> usize {
+        self.num_random_codewords
+    }
+
+    /// Number of FRI queries, each of which publishes one raw row of every committed matrix.
+    pub const fn num_queries(&self) -> usize {
+        self.inner.fri.num_queries
+    }
+
+    /// The smallest trace height this PCS commits to (and accepts openings for) when the
+    /// challenge field has dimension `challenge_dimension`; see [`zk_min_blinding_rows`].
+    pub const fn min_blinding_rows(&self, challenge_dimension: usize) -> usize {
+        zk_min_blinding_rows(self.inner.fri.num_queries, challenge_dimension)
+    }
+
+    /// Whether the configuration can be zero-knowledge at height `blinding_rows`: enough random
+    /// codewords to mask the FRI batch over the challenge field, and more blinding rows than
+    /// published evaluations (with the safety factor).
+    const fn is_hiding_at(&self, blinding_rows: usize, challenge_dimension: usize) -> bool {
+        self.num_random_codewords >= challenge_dimension
+            && blinding_rows >= self.min_blinding_rows(challenge_dimension)
+    }
+
+    /// Prover-side guard: refuse to commit a matrix that the proof would not hide.
+    #[track_caller]
+    fn assert_hiding_at(&self, blinding_rows: usize, challenge_dimension: usize, what: &str) {
+        assert!(
+            self.is_hiding_at(blinding_rows, challenge_dimension),
+            "HidingFriPcs: refusing to commit {what} with {blinding_rows} blinding rows: \
+             {} FRI queries over a dimension-{challenge_dimension} challenge field publish {} \
+             evaluations per column, so at least {} rows and {challenge_dimension} random \
+             codewords (configured: {}) are required for zero-knowledge",
+            self.inner.fri.num_queries,
+            zk_revealed_evaluations(self.inner.fri.num_queries, challenge_dimension),
+            self.min_blinding_rows(challenge_dimension),
+            self.num_random_codewords,
+        );
     }
 }
 
@@ -105,6 +198,13 @@ where
                 evaluations
                     .into_iter()
                     .map(|(domain, mat)| {
+                        // VENDOR EDIT (Immunefi #104925 / #104944): the `h` interleaved random
+                        // rows are all the blinding a column gets; see `zk_revealed_evaluations`.
+                        self.assert_hiding_at(
+                            mat.height(),
+                            <Challenge as BasedVectorSpace<Val>>::DIMENSION,
+                            "a trace",
+                        );
                         let mat_width = mat.width();
                         // Let `w` and `h` be the width and height of the original matrix. The randomized matrix should have height `2h` and width `w + num_random_codewords`.
                         // To generate it, we add `w + 2 * num_random_codewords` columns to the original matrix, then reshape it by setting the width to `w + num_random_codewords`.
@@ -166,6 +266,15 @@ where
         num_chunks: usize,
     ) -> Vec<RowMajorMatrix<Val>> {
         let (domains, evaluations): (Vec<_>, Vec<_>) = evaluations.into_iter().unzip();
+        // VENDOR EDIT (Immunefi #104925 / #104944): each chunk is blinded by `v_H * t` with `t`
+        // of degree below the chunk height, and is opened at every query point and at `zeta`.
+        for mat in &evaluations {
+            self.assert_hiding_at(
+                mat.height(),
+                <Challenge as BasedVectorSpace<Val>>::DIMENSION,
+                "a quotient chunk",
+            );
+        }
         let cis = get_zp_cis(&domains);
         let last_chunk = num_chunks - 1;
         let last_chunk_ci_inv = cis[last_chunk].inverse();
@@ -370,6 +479,7 @@ where
         challenger: &mut Challenger,
     ) -> Result<(), Self::Error> {
         let (opened_values_for_rand_cws, inner_proof) = proof;
+        let challenge_dimension = <Challenge as BasedVectorSpace<Val>>::DIMENSION;
         // Now we merge `opened_values_for_rand_cws` into the opened values in `rounds`, undoing
         // the split that we did in `open`, to get a complete set of opened values for the inner PCS
         // to check.
@@ -381,9 +491,34 @@ where
             for (mat, rand_mat) in
                 zip_eq(round.1.iter_mut(), rand_round, FriError::InvalidProofShape)?
             {
+                // VENDOR EDIT (Immunefi #104925 / #104944): a verifier must not accept a proof
+                // whose shape cannot be zero-knowledge. `mat.0` is the randomized domain, twice
+                // the number of blinding rows, for trace, permutation, random and quotient
+                // chunk matrices alike.
+                if !self.is_hiding_at(mat.0.size() / 2, challenge_dimension) {
+                    return Err(FriError::InvalidProofShape);
+                }
                 for (point, rand_point) in
                     zip_eq(mat.1.iter_mut(), rand_mat, FriError::InvalidProofShape)?
                 {
+                    // VENDOR EDIT (Immunefi #105020): the number of random codeword columns is
+                    // a constant of the verifying key. `rand_point` is prover-supplied and was
+                    // appended unchecked, and the row-length check further down
+                    // (`verifier::open_input`) compares the opened row against this very
+                    // vector, so the width of every committed matrix was the prover's choice.
+                    // Matrices of one height share a leaf whose hash is the flat concatenation
+                    // of their rows, so a prover could move the boundary between two quotient
+                    // chunks AFTER seeing `zeta` and make the recomposed quotient equal
+                    // anything.
+                    //
+                    // Every round checked here was committed by `commit` / `commit_ldes` /
+                    // `get_opt_randomization_poly_commitment`, all of which append exactly
+                    // `num_random_codewords` columns. A round committed with
+                    // `commit_preprocessing` carries none and is therefore refused: this
+                    // verifier has no way to tell such a round apart, and no caller has one.
+                    if rand_point.len() != self.num_random_codewords {
+                        return Err(FriError::InvalidProofShape);
+                    }
                     point.1.extend(rand_point);
                 }
             }

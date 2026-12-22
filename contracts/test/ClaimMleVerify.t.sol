@@ -151,8 +151,10 @@ contract ClaimMleVerifyTest is Test {
         _assertPublicInputsPathFitsProductionGasEnvelope("withdrawal_mle.json", 17);
     }
 
+    // 111 limbs since the deployment digest was appended (hunt-2 T1-7, limbs 103..111). A
+    // fixture generated before that change exposes 103 and fails "public-input shape drift".
     function test_realClosePublicInputsPathFitsProductionGasEnvelope() public {
-        _assertPublicInputsPathFitsProductionGasEnvelope("close_intent_mle.json", 103);
+        _assertPublicInputsPathFitsProductionGasEnvelope("close_intent_mle.json", 111);
     }
 
     function test_realWithdrawalClaimPublicInputsPathFitsProductionGasEnvelope() public {
@@ -165,8 +167,10 @@ contract ClaimMleVerifyTest is Test {
         _assertPublicInputsPathFitsProductionGasEnvelope("post_close_claim_mle.json", 58);
     }
 
+    // 37 limbs since the deployment digest was appended (hunt-2 T1-7, limbs 29..37). A fixture
+    // generated before that change exposes 29 and fails "public-input shape drift".
     function test_realCancelClosePublicInputsPathFitsProductionGasEnvelope() public {
-        _assertPublicInputsPathFitsProductionGasEnvelope("cancel_close_mle.json", 29);
+        _assertPublicInputsPathFitsProductionGasEnvelope("cancel_close_mle.json", 37);
     }
 
     function _calldataIntrinsicGas(bytes memory callData) private pure returns (uint256 gasCost) {

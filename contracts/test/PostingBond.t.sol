@@ -9,6 +9,7 @@ import {PinnedMleVerifierV2} from "@mle/PinnedMleVerifierV2.sol";
 import {FixtureLib} from "../script/FixtureLib.sol";
 import {TestProofDaVerifier} from "./helpers/ProofDaTestHelper.sol";
 import {MockPinnedMleVerifierV2} from "./helpers/MockPinnedMleVerifierV2.sol";
+import {PostedHeads} from "./helpers/PostedHeads.sol";
 
 /// @dev Exposes the truncation so the forfeiture arithmetic is tested without a fraud fixture.
 contract BondHarness is IntmaxRollup {
@@ -19,7 +20,8 @@ contract BondHarness is IntmaxRollup {
             new MockPinnedMleVerifierV2(31337),
             bytes32(0),
             base,
-            perPost
+            perPost,
+            0
         )
     {}
 
@@ -28,12 +30,23 @@ contract BondHarness is IntmaxRollup {
     }
 }
 
+/// @dev A treasury that refuses ETH and counts every call it receives.
+contract RevertingTreasury {
+    uint256 public calls;
+
+    receive() external payable {
+        calls++;
+        revert("no");
+    }
+}
+
 /// @title The posting bond: a prepaid `baseStake` plus `postStake` per unfinalized post.
 /// @notice A post is accepted only while the producer's bond covers the base and every one of its
 ///         unfinalized posts including the new one; the aggregate finalization releases all of the
 ///         submitter's posts up to the finalized one; with none unfinalized the whole bond is
 ///         withdrawable. A proven fraud forfeits the offender's base and `postStake` per truncated
-///         post (capped at the bond left); a timeout removal forfeits nothing.
+///         post (capped at the bond left); a timeout removal forfeits the base and one post stake
+///         of the removed submission's producer when it was first in line, nothing otherwise.
 contract PostingBondUnitTest is Test {
     uint256 internal constant BASE = 0.1 ether;
     uint256 internal constant PER_POST = 0.001 ether;
@@ -68,9 +81,19 @@ contract PostingBondUnitTest is Test {
     function _post(address who, uint256 value) internal returns (uint256 id) {
         id = rollup.nextSubmissionId();
         bytes32 pin = rollup.pendingChainsPin();
+        PostedHeads.Head memory postHead1 = PostedHeads.read(rollup);
         IntmaxRollup.SubBlock[] memory batch = _batch();
         vm.prank(who);
-        rollup.postBlockAndSubmit{value: value}(batch, bytes32(0), 0, bytes32(0), pin);
+        rollup.postBlockAndSubmitWithHeads{value: value}(
+            batch,
+            PostedHeads.mock(batch),
+            bytes32(0),
+            0,
+            bytes32(0),
+            pin,
+            postHead1.number,
+            postHead1.chain
+        );
     }
 
     function _bond(address who) internal view returns (uint256 balance, uint256 posted, uint256 released) {
@@ -91,10 +114,20 @@ contract PostingBondUnitTest is Test {
     /// this one included; `msg.value` and `depositBond` both fund it.
     function test_bond_postRequiresBasePlusEveryUnfinalizedPost() public {
         bytes32 pin = rollup.pendingChainsPin();
+        PostedHeads.Head memory postHead2 = PostedHeads.read(rollup);
         IntmaxRollup.SubBlock[] memory batch = _batch();
         vm.prank(producer);
         vm.expectRevert(IntmaxRollup.InsufficientBond.selector);
-        rollup.postBlockAndSubmit{value: BASE}(batch, bytes32(0), 0, bytes32(0), pin);
+        rollup.postBlockAndSubmitWithHeads{value: BASE}(
+            batch,
+            PostedHeads.mock(batch),
+            bytes32(0),
+            0,
+            bytes32(0),
+            pin,
+            postHead2.number,
+            postHead2.chain
+        );
 
         _post(producer, BASE + PER_POST);
         (uint256 balance, uint256 posted, uint256 released) = _bond(producer);
@@ -103,9 +136,19 @@ contract PostingBondUnitTest is Test {
         assertEq(released, 0);
 
         pin = rollup.pendingChainsPin();
+        PostedHeads.Head memory postHead3 = PostedHeads.read(rollup);
         vm.prank(producer);
         vm.expectRevert(IntmaxRollup.InsufficientBond.selector);
-        rollup.postBlockAndSubmit(batch, bytes32(0), 0, bytes32(0), pin);
+        rollup.postBlockAndSubmitWithHeads(
+            batch,
+            PostedHeads.mock(batch),
+            bytes32(0),
+            0,
+            bytes32(0),
+            pin,
+            postHead3.number,
+            postHead3.chain
+        );
 
         vm.prank(producer);
         rollup.depositBond{value: PER_POST}();
@@ -130,23 +173,106 @@ contract PostingBondUnitTest is Test {
         vm.stopPrank();
     }
 
-    /// A timeout removal forfeits nothing: the removed post is uncounted and, with no post left
-    /// unfinalized, the whole bond, base included, is withdrawable.
-    function test_bond_timeoutRemovalForfeitsNothing() public {
+    /// Hunt-3 C4. A timed-out submission that is first in line forfeits its producer's base and
+    /// its own post stake to the treasury, exactly once; the remover gets nothing. Before this a
+    /// timeout removal forfeited nothing and the whole bond was withdrawable again, so a post
+    /// nobody could convict halted finalization for the deadline at the price of gas.
+    function test_bond_timeoutRemoval_firstInLineForfeitsBaseAndPostStakeOnce() public {
+        _post(producer, 1 ether);
+        vm.roll(block.number + 3601);
+        IntmaxRollup.ValidityPublicInputs memory none;
+        uint256 heldBefore = address(rollup).balance;
+        vm.prank(reporter);
+        assertTrue(rollup.fraudProof(0, bytes32(0), none, ""), "timeout removal");
+        assertEq(rollup.pendingWithdrawals(reporter), 0, "no reward for the remover");
+        assertEq(rollup.pendingWithdrawals(treasury), BASE + PER_POST, "base + post stake to the treasury");
+        assertEq(address(rollup).balance, heldBefore, "pull payment: nothing leaves during the removal");
+        (uint256 balance, uint256 posted,) = _bond(producer);
+        assertEq(balance, 1 ether - BASE - PER_POST);
+        assertEq(posted, 0, "the removed post is uncounted");
+
+        // The submission is gone: a second removal does nothing and takes nothing.
+        vm.prank(reporter);
+        assertFalse(rollup.fraudProof(0, bytes32(0), none, ""));
+        assertEq(rollup.pendingWithdrawals(treasury), BASE + PER_POST, "forfeited once");
+        (balance,,) = _bond(producer);
+        assertEq(balance, 1 ether - BASE - PER_POST);
+
+        // The rest of the bond is the producer's; the forfeited part is the treasury's.
+        vm.prank(producer);
+        rollup.withdrawBond(1 ether - BASE - PER_POST);
+        vm.prank(treasury);
+        rollup.withdraw(BASE + PER_POST);
+        assertEq(treasury.balance, BASE + PER_POST);
+        assertEq(address(rollup).balance, 0);
+    }
+
+    /// The producer removing its own timed-out post loses the same amount: no self-service refund.
+    function test_bond_timeoutRemoval_selfRemovalRecoversNothing() public {
         _post(producer, BASE + PER_POST);
         vm.roll(block.number + 3601);
         IntmaxRollup.ValidityPublicInputs memory none;
-        vm.prank(reporter);
-        assertTrue(rollup.fraudProof(0, bytes32(0), none, ""), "timeout removal");
-        assertEq(rollup.pendingWithdrawals(reporter), 0, "no reward");
-        assertEq(rollup.pendingWithdrawals(treasury), 0, "no treasury share");
-        (uint256 balance, uint256 posted,) = _bond(producer);
-        assertEq(balance, BASE + PER_POST, "nothing forfeited");
-        assertEq(posted, 0, "the removed post is uncounted");
-        uint256 before = producer.balance;
         vm.prank(producer);
-        rollup.withdrawBond(BASE + PER_POST);
-        assertEq(producer.balance, before + BASE + PER_POST, "base withdrawable with nothing unfinalized");
+        assertTrue(rollup.fraudProof(0, bytes32(0), none, ""));
+        assertEq(rollup.pendingWithdrawals(producer), 0);
+        (uint256 balance,,) = _bond(producer);
+        assertEq(balance, 0);
+        // A new post needs the full bond again.
+        bytes32 pin = rollup.pendingChainsPin();
+        PostedHeads.Head memory head = PostedHeads.read(rollup);
+        IntmaxRollup.SubBlock[] memory batch = _batch();
+        bytes32[] memory heads = PostedHeads.mock(batch);
+        vm.prank(producer);
+        vm.expectRevert(IntmaxRollup.InsufficientBond.selector);
+        rollup.postBlockAndSubmitWithHeads{value: BASE}(batch, heads, bytes32(0), 0, bytes32(0), pin, head.number, head.chain);
+    }
+
+    /// Only the first-in-line target pays. A timed-out submission behind another one may only
+    /// have waited for it, and a post truncated together with the target forfeits nothing.
+    function test_bond_timeoutRemoval_onlyTheFirstInLineTargetForfeits() public {
+        _post(producer, BASE + PER_POST); // id 0, first in line, never finalized
+        _post(other, BASE + 2 * PER_POST); // id 1, built on it
+        _post(other, 0); // id 2
+        vm.roll(block.number + 3601);
+        IntmaxRollup.ValidityPublicInputs memory none;
+
+        // A timed-out post that is not first in line cannot be removed on its own (hunt-4 K2-2):
+        // parking a post below the target would otherwise make the removal free.
+        vm.expectRevert(IntmaxRollup.TimedOutNotFirstInLine.selector);
+        rollup.fraudProof(2, bytes32(0), none, "");
+        vm.expectRevert(IntmaxRollup.TimedOutNotFirstInLine.selector);
+        rollup.fraudProof(1, bytes32(0), none, "");
+        assertEq(rollup.pendingWithdrawals(treasury), 0);
+        uint256 balance;
+        uint256 posted;
+
+        // Removing the first in line truncates id 1 with it: only id 0's producer pays.
+        assertTrue(rollup.fraudProof(0, bytes32(0), none, ""));
+        assertEq(rollup.pendingWithdrawals(treasury), BASE + PER_POST);
+        (balance, posted,) = _bond(producer);
+        assertEq(balance, 0);
+        (balance, posted,) = _bond(other);
+        assertEq(balance, BASE + 2 * PER_POST, "the truncated follower keeps its whole bond");
+        assertEq(posted, 0);
+        vm.prank(other);
+        rollup.withdrawBond(BASE + 2 * PER_POST);
+    }
+
+    /// The forfeiture is a ledger credit, never a transfer: a treasury that cannot receive ETH
+    /// (or would re-enter) cannot block or disturb the removal.
+    function test_bond_timeoutRemoval_treasuryIsNeverCalled() public {
+        RevertingTreasury badTreasury = new RevertingTreasury();
+        BondHarness r = new BondHarness(address(badTreasury), BASE, PER_POST);
+        r.setKzgVerifier(BlobKZGVerifierExt(address(new TestProofDaVerifier())));
+        r.setBlockProducer(producer, true);
+        rollup = r;
+        _post(producer, BASE + PER_POST);
+        vm.roll(block.number + 3601);
+        IntmaxRollup.ValidityPublicInputs memory none;
+        assertTrue(r.fraudProof(0, bytes32(0), none, ""));
+        assertEq(r.pendingWithdrawals(address(badTreasury)), BASE + PER_POST);
+        assertEq(badTreasury.calls(), 0);
+        assertEq(address(r).balance, BASE + PER_POST);
     }
 
     /// Before its deadline an unproven claim removes nothing.
@@ -243,10 +369,20 @@ contract PostingBondUnitTest is Test {
         assertEq(rollup.pendingWithdrawals(reporter) + rollup.pendingWithdrawals(treasury), total);
 
         bytes32 pin = rollup.pendingChainsPin();
+        PostedHeads.Head memory postHead4 = PostedHeads.read(rollup);
         IntmaxRollup.SubBlock[] memory batch = _batch();
         vm.prank(producer);
         vm.expectRevert(IntmaxRollup.InsufficientBond.selector);
-        rollup.postBlockAndSubmit{value: BASE}(batch, bytes32(0), 0, bytes32(0), pin);
+        rollup.postBlockAndSubmitWithHeads{value: BASE}(
+            batch,
+            PostedHeads.mock(batch),
+            bytes32(0),
+            0,
+            bytes32(0),
+            pin,
+            postHead4.number,
+            postHead4.chain
+        );
         _post(producer, BASE + PER_POST);
     }
 
@@ -331,7 +467,8 @@ contract PostingBondLifecycleTest is Test {
             new MockPinnedMleVerifierV2(31337),
             genesis,
             BASE,
-            PER_POST
+            PER_POST,
+            0
         );
         rollup.setKzgVerifier(BlobKZGVerifierExt(address(new TestProofDaVerifier())));
         rollup.setBlockProducer(poster, true); // permissioned posting
@@ -425,6 +562,46 @@ contract PostingBondLifecycleTest is Test {
         rollup.releaseBond(poster, 0);
     }
 
+    /// Hunt-4 K2-1. A post behind another producer's batch cannot finalize before that batch
+    /// does, so its timeout clock starts when it becomes first in line, not when it was posted.
+    /// Otherwise the producer in front finalizes its own batch at the deadline and removes the
+    /// follower in the same transaction: an honest producer forfeits with no block to act in.
+    function test_bond_followerTimeoutClockStartsWhenItBecomesFirstInLine() public {
+        if (!ready) { vm.skip(true); return; }
+        uint256 finalSubId = _postAllRoundsNoFinalize();
+        address follower = makeAddr("follower");
+        rollup.setBlockProducer(follower, true);
+        vm.deal(follower, 1 ether);
+        IntmaxRollup.SubBlock[] memory sb = new IntmaxRollup.SubBlock[](1);
+        sb[0] = IntmaxRollup.SubBlock({
+            channelId: 0, timestamp: uint64(block.timestamp), txTreeRoot: bytes32(uint256(0xf0)), keyIds: new uint32[](0)
+        });
+        uint256 followerId = rollup.nextSubmissionId();
+        bytes32 pin = rollup.pendingChainsPin();
+        PostedHeads.Head memory head = PostedHeads.read(rollup);
+        vm.prank(follower);
+        rollup.postBlockAndSubmitWithHeads{value: BASE + PER_POST}(
+            sb, new bytes32[](1), bytes32(0), 0, bytes32(0), pin, head.number, head.chain
+        );
+
+        // The batch in front is finalized only after the follower's own post is a deadline old.
+        vm.roll(block.number + 3601);
+        _finalize(finalSubId);
+        IntmaxRollup.ValidityPublicInputs memory none;
+        assertFalse(rollup.fraudProof(followerId, bytes32(0), none, ""), "no removal in the finalize block");
+        vm.roll(block.number + 3600);
+        assertFalse(rollup.fraudProof(followerId, bytes32(0), none, ""), "a full deadline as first in line");
+        (uint96 balance, uint48 posted,) = rollup.bonds(follower);
+        assertEq(balance, BASE + PER_POST);
+        assertEq(posted, 1);
+        assertEq(rollup.pendingWithdrawals(fraudTreasury), 0);
+
+        // Left unfinalized for a whole deadline as first in line: removed, and it pays.
+        vm.roll(block.number + 1);
+        assertTrue(rollup.fraudProof(followerId, bytes32(0), none, ""));
+        assertEq(rollup.pendingWithdrawals(fraudTreasury), BASE + PER_POST);
+    }
+
     // ─── lifecycle helpers (mirror C2CFullE2E / C2CBlockHash ordering) ───
 
     function _finalize(uint256 subId) internal {
@@ -497,12 +674,24 @@ contract PostingBondLifecycleTest is Test {
         });
         subId = rollup.nextSubmissionId();
         bytes32 pin = rollup.pendingChainsPin();
+        PostedHeads.Head memory postHead5 = PostedHeads.read(rollup);
+        // Read before `vm.prank`: the fixture's own head digest for this block (Immunefi #104962).
+        bytes32[] memory postHeads = PostedHeads.fromLifecycle(lc, base);
         // Top up whatever the bond lacks for this post.
         (uint96 balance, uint48 posted, uint48 released) = rollup.bonds(poster);
         uint256 required = BASE + (uint256(posted) + 1 - released) * PER_POST;
         uint256 value = required > balance ? required - balance : 0;
         vm.prank(poster);
-        rollup.postBlockAndSubmit{value: value}(sb, bytes32(0), 0, stateRoot, pin);
+        rollup.postBlockAndSubmitWithHeads{value: value}(
+            sb,
+            postHeads,
+            bytes32(0),
+            0,
+            stateRoot,
+            pin,
+            postHead5.number,
+            postHead5.chain
+        );
     }
 
     function _parseVpis() internal view returns (IntmaxRollup.ValidityPublicInputs memory vpis) {

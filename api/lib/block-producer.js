@@ -43,6 +43,32 @@ function configureLocalValidity(config) {
   localValidity = config;
 }
 
+// H1-C1: the daemon checks every channel head against ONE deployment digest only when it is
+// started with --l1-chain-id and --l1-rollup; unpinned it admits any nonzero word, and one head of
+// another deployment then makes the journal unstartable for good. So the launcher ALWAYS names the
+// deployment: from the validity configuration, the L1_* environment, or this host's own chain id
+// and channel backing. Without one the daemon is not started at all.
+// DEPENDENCY: the daemon must accept the two flags without --validity-snapshot (the Rust-side
+// change that removes `requires = "validity_snapshot"` from them); an older binary exits at
+// argument parsing.
+function deploymentArgs() {
+  let chainId = localValidity ? String(localValidity.chainId || 31337) : L1_CHAIN_ID;
+  let rollup = localValidity ? localValidity.rollup : L1_ROLLUP;
+  if (!chainId || !rollup) {
+    const cli = require('./cli');
+    if (!chainId) chainId = String(cli.chainId());
+    for (const ch of cli.CHANNELS) {
+      if (rollup) break;
+      try { rollup = cli.rollupOf(ch); } catch (e) { /* this channel has no backing yet */ }
+    }
+  }
+  if (!/^[1-9][0-9]*$/.test(String(chainId)) || !/^0x[0-9a-fA-F]{40}$/.test(String(rollup))) {
+    throw new Error('the block producer is not started without its deployment (L1 chain id and IntmaxRollup address): '
+      + 'configure validity publication, set L1_CHAIN_ID and L1_ROLLUP, or provision a channel backing first');
+  }
+  return ['--l1-chain-id', String(chainId), '--l1-rollup', String(rollup)];
+}
+
 function daemonArgs() {
   if (localValidity && localValidityActive) {
     // Off the devnet the daemon reads L1 only at the RPC's finalized head; the confirmation depth
@@ -73,6 +99,8 @@ function daemonArgs() {
       '--l1-rollup-runtime-code-hash', L1_ROLLUP_RUNTIME_CODE_HASH,
     );
     if (L1_CONFIRMATIONS) args.push('--l1-confirmations', L1_CONFIRMATIONS);
+  } else {
+    args.push(...deploymentArgs());
   }
   return args;
 }
@@ -221,7 +249,47 @@ function postDeposit(deposit, requestId) {
   });
 }
 
-function postInterChannel(signedState, debitPayload, descriptor, requestId) {
+// Several consecutive L1 deposits sealed in ONE keyless producer block (hunt-2 "dust": one block
+// per deposit let K one-wei deposits put K L1 posting rounds in front of the next channel block).
+// The daemon reconciles every leaf exactly as `postDeposit` does.
+function postDepositBatch(deposits, requestId) {
+  return execute({
+    command: 'postDepositBatch',
+    requestId: requestId || stableRequestId('deposit-batch', deposits),
+    deposits,
+  });
+}
+
+// The block producer admits no block of a channel that has EXITED on L1: IntmaxRollup refuses
+// every post of it for good, and one such journaled block stops every later block of every channel
+// (lib/producer-admission.js). A request the producer already holds is a replay of a committed
+// block (crash recovery, destination credit) and must still answer with its receipt, so the
+// refusal applies only to a state the producer's head has not reached.
+async function refuseBlockOfExitedChannel(signedState, { producerStatus = status, admission = require('./producer-admission') } = {}) {
+  const channelId = Number(signedState && signedState.channelId);
+  if (!Number.isSafeInteger(channelId) || channelId <= 0) return;
+  let refusal = null;
+  try { admission.assertAdmissible(channelId, 'post'); }
+  catch (error) {
+    if (!error || error.code !== 'PRODUCER_ADMISSION_CHANNEL_EXITED') throw error;
+    refusal = error;
+  }
+  // H4-06: nor a block of a frozen channel that cannot reach L1 inside its post window. A block
+  // the producer already holds (a replay) is answered as before.
+  if (!refusal && typeof admission.assertQueueDrains === 'function') {
+    try { await admission.assertQueueDrains(channelId, 'post', producerStatus); }
+    catch (error) { refusal = error; }
+  }
+  if (!refusal) return;
+  const head = ((await producerStatus()).channelHeads || []).find(h => Number(h.channelId) === channelId);
+  const version = signedState.balanceState && signedState.balanceState.stateVersion;
+  const alreadyJournaled = head && (String(head.stateDigest).toLowerCase() === String(signedState.digest).toLowerCase()
+    || (version !== undefined && BigInt(head.stateVersion) >= BigInt(version)));
+  if (!alreadyJournaled) throw refusal;
+}
+
+async function postInterChannel(signedState, debitPayload, descriptor, requestId) {
+  await refuseBlockOfExitedChannel(signedState);
   const body = { signedState, debitPayload, descriptor };
   return execute({
     command: 'postInterChannel',
@@ -404,16 +472,46 @@ function liveReceiveInterChannel(channelId, body) {
   return execute({ command: 'liveReceiveInterChannel', channelId, ...body });
 }
 
-// Post-close refund lane of a deposit no signed state imported (claimLateDeposit). `body`:
-// { closeIntentDigest, finalBalanceStateH1, confirmedCommitment, request?, depositSalt? }.
+// Post-close late lanes (Immunefi #104912, #104915). CloseFundingMaterializer has NO late cursor:
+// every late claim proves one receive step from this daemon's own Balance generation of the
+// CLOSED HEAD, never from the state after another claim, so claims are independent and may be
+// prepared and sent in any order or concurrently.
+//
+// The candidate starts: `{ starts: [{ commitment, balanceGeneration, source, namesRetainedDeposit }] }`
+// for the Manager's `finalizedSettledTxChain()`. The caller asks the materializer
+// `isLateClaimStart(channel, commitment)` for each and uses one that L1 admits.
+function liveLateClaimStarts(channelId, finalizedSettledTxChain) {
+  return execute({ command: 'liveLateClaimStarts', channelId, finalizedSettledTxChain });
+}
+
+// When L1 admits none of them: this daemon's own CloseAssetBacking proof of the closed head, as
+// `{ commitment, source, backingPublicInputs, compactProof }`; `compactProof` is the calldata of
+// `materializer.attestSignedHeadBacking(manager, compactProof)`. `body`:
+// { finalizedSettledTxChain, finalizedTokenFundsDigest, startCommitment?, closedHead? }.
+function liveLateClaimStartBacking(channelId, body) {
+  return execute({ command: 'liveLateClaimStartBacking', channelId, ...body });
+}
+
+// Post-close refund lane of a deposit no signed state imported (claimLateDeposit). Read-only on
+// the daemon. `body`: { closeIntentDigest, finalBalanceStateH1, finalizedSettledTxChain,
+// startCommitment, request?, depositSalt? }.
 function livePrepareLateDeposit(channelId, body) {
   return execute({ command: 'livePrepareLateDeposit', channelId, ...body });
 }
 
-/// Adopt a finalized late-deposit claim's next cursor (`{ prepared, confirmedCommitment }`): the
-/// following late claim starts there. Idempotent.
-function liveAdoptLateDeposit(channelId, body) {
-  return execute({ command: 'liveAdoptLateDeposit', channelId, ...body });
+// Post-close lane of an inter-channel payment no signed state of the channel imported
+// (claimLateIncoming). Read-only on the daemon, from the same start as every other late claim.
+// `body`: { closeIntentDigest, finalBalanceStateH1, finalizedSettledTxChain, startCommitment,
+// descriptor, sourceArtifact, recipientBinding, registeredMemberSetCommitment? }.
+// `recipientBinding` is the payee wallet's artifact (`channel_member late-incoming-binding`). It
+// opens the closed head when that head has the payee's slot; otherwise it opens the N-of-N signed
+// head the payee joined on and carries that head's proof (Immunefi #105082), and
+// `registeredMemberSetCommitment` (rollup.channelMemberSetCommitment, read by the caller) is then
+// required: a head signed by any other member set is refused. Answers
+// { recipientHead: 'closedHead' | 'signedHead', prepared: { statement, signedHeadMemberSet?,
+// compactProof, mleJson, mleConfigJson } }.
+function livePrepareLateIncoming(channelId, body) {
+  return execute({ command: 'livePrepareLateIncoming', channelId, ...body });
 }
 
 /// Terminate the resident daemon (server shutdown / test teardown). In-flight waiters are
@@ -431,6 +529,8 @@ module.exports = {
   configureLocalValidity, enableLocalValidity,
   execute,
   postDeposit,
+  postDepositBatch,
+  refuseBlockOfExitedChannel,
   postInterChannel,
   prepareCloseFunding,
   postCloseFunding,
@@ -464,8 +564,10 @@ module.exports = {
   liveCloseFundingPayoutArtifacts,
   authoritativeBaseNonceEnv,
   liveReceiveInterChannel,
+  liveLateClaimStarts,
+  liveLateClaimStartBacking,
   livePrepareLateDeposit,
-  liveAdoptLateDeposit,
+  livePrepareLateIncoming,
   liveBurnPayoutArtifacts,
   liveSnapshotExists,
   liveSnapshotPath,

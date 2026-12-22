@@ -121,6 +121,10 @@ const ANVIL_BLOCK_GAS_LIMIT: u64 = 30_000_000;
 const POST_BLOCK_STAKE_WEI: u64 = 1_000_000_000_000_000_000;
 const POST_SIG: &str =
     "postBlockAndSubmit((uint32,uint64,bytes32,uint32[])[],bytes32,uint32,bytes32,bytes32)";
+/// The endpoint of every sub-block that names a signer: the guarded post plus the digest of the
+/// head its members N-of-N signed (Immunefi #104962). The validity proof seals the chain value
+/// of each signing block with that digest, and the rollup refuses a signed sub-block without one.
+const HEADS_POST_SIG: &str = "postBlockAndSubmitWithHeads((uint32,uint64,bytes32,uint32[])[],bytes32[],bytes32,uint32,bytes32,bytes32,uint64,bytes32)";
 /// L1 payout recipients registered for the three members (anvil accounts 1..3).
 const PW_RECIPIENTS: [&str; 3] = [
     "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
@@ -197,6 +201,7 @@ fn post_block_with_blob(
     rpc: &str,
     rollup: &str,
     sub_block: &str,
+    head_digest: Option<Bytes32>,
     proof_da_path: &Path,
     payload: &[u8],
     proof_hash: &str,
@@ -219,40 +224,68 @@ fn post_block_with_blob(
     .trim()
     .to_string();
     let proof_length_s = proof_length.to_string();
+    // A signing block goes through the heads endpoint, bound to the rollup head it extends; a
+    // block that applies no member signature keeps the devnet endpoint.
+    let post_args: Vec<String> = match head_digest {
+        Some(head_digest) => {
+            let predecessor_number = cast(
+                rpc,
+                &["call", rollup, "blockNumber()(uint64)"],
+                "rollup block number",
+            )
+            .split_whitespace()
+            .next()
+            .expect("rollup block number")
+            .to_string();
+            let predecessor_chain = cast(
+                rpc,
+                &["call", rollup, "blockHashChain()(bytes32)"],
+                "rollup block hash chain",
+            )
+            .trim()
+            .to_string();
+            vec![
+                HEADS_POST_SIG.to_string(),
+                sub_block.to_string(),
+                format!("[{}]", head_digest.to_hex()),
+                proof_hash.to_string(),
+                proof_length_s.clone(),
+                state_root.to_string(),
+                pending_pin.clone(),
+                predecessor_number,
+                predecessor_chain,
+            ]
+        }
+        None => vec![
+            POST_SIG.to_string(),
+            sub_block.to_string(),
+            proof_hash.to_string(),
+            proof_length_s.clone(),
+            state_root.to_string(),
+            pending_pin.clone(),
+        ],
+    };
     let calldata = run_capture(
-        Command::new("cast").args([
-            "calldata",
-            POST_SIG,
-            sub_block,
-            proof_hash,
-            &proof_length_s,
-            state_root,
-            &pending_pin,
-        ]),
+        Command::new("cast").arg("calldata").args(&post_args),
         "cast calldata postBlockAndSubmit",
     )
     .trim()
     .to_string();
     let raw = run_capture(
-        Command::new("cast").args([
-            "mktx",
-            rollup,
-            POST_SIG,
-            sub_block,
-            proof_hash,
-            &proof_length_s,
-            state_root,
-            &pending_pin,
-            "--value",
-            "1ether",
-            "--blob",
-            "--path",
-            proof_da_path.to_str().expect("utf-8 proof-DA path"),
-            "--private-key",
-            ANVIL0,
-            "--rpc-url",
-            rpc,
-        ]),
+        Command::new("cast")
+            .args(["mktx", rollup])
+            .args(&post_args)
+            .args([
+                "--value",
+                "1ether",
+                "--blob",
+                "--path",
+                proof_da_path.to_str().expect("utf-8 proof-DA path"),
+                "--private-key",
+                ANVIL0,
+                "--rpc-url",
+                rpc,
+            ]),
         "cast mktx --blob postBlockAndSubmit",
     )
     .trim()
@@ -444,6 +477,7 @@ fn build_signed_genesis(
         .map(|k| Bytes32::from(k.regev_pk.poseidon_digest()))
         .collect();
     let mut state = assemble_genesis_state_backed(
+        intmax3_zkp::common::channel::devnet_deployment(),
         record,
         cts,
         &regev_pk_digests,
@@ -859,10 +893,29 @@ fn partial_withdrawal_e2e_anvil() {
         desc.inter_channel_tx.token_index,
         u256(burn_amount),
     );
-    let expected_chain = settled_tx_chain_push(genesis_chain, burn_aux_data);
+    // The chain folds the IMTS entry of the burn's base send (Immunefi #105989); the IMD2
+    // descriptor is bound inside it as the base Transfer's aux_data.
+    let burn_transfer = intmax3_zkp::wallet_core::canonical_inter_channel_base_transfer(
+        &desc.inter_channel_tx,
+        burn_amount,
+    )
+    .expect("canonical burn transfer");
+    assert_eq!(burn_transfer.aux_data, burn_aux_data);
+    let expected_chain = settled_tx_chain_push(
+        genesis_chain,
+        intmax3_zkp::common::balance_state::settled_send_entry_for_transfers(
+            std::slice::from_ref(&burn_transfer),
+            desc.inter_channel_tx.base_nonce,
+        ),
+    );
     assert_eq!(
         next_state.balance_state.settled_tx_chain, expected_chain,
-        "channel chain must be push(genesis, IMD2 descriptor)"
+        "channel chain must be push(genesis, IMTS entry of the burn send)"
+    );
+    assert_ne!(
+        next_state.balance_state.settled_tx_chain,
+        settled_tx_chain_push(genesis_chain, burn_aux_data),
+        "the bare IMD2 descriptor is no longer a chain entry"
     );
     eprintln!("[PW E2E] settled_tx_chain OK");
 
@@ -961,6 +1014,14 @@ fn partial_withdrawal_e2e_anvil() {
 
     // ── Phase E: the 4-block validity proof of the mirrored chain (local) ──────────────────
     let final_ext_state = bwgen.borrow().current_extended_public_state();
+    // Immunefi #104962: the head digest of every signing block, as the generator sealed it into
+    // the block hash chain the validity proof commits to. Each is posted with its block.
+    let pw_head_digests: Vec<Option<Bytes32>> = {
+        let guard = bwgen.borrow();
+        (1..=guard.block_number.as_u64())
+            .map(|idx| guard.posted_head_digest(BlockNumber::new(idx).expect("block number")))
+            .collect()
+    };
     let pw_e2e_dir = contracts
         .parent()
         .expect("repo root")
@@ -1068,11 +1129,12 @@ fn partial_withdrawal_e2e_anvil() {
         let lifecycle = serde_json::json!({
             "genesis_state_root": vpis.initial_ext_commitment.to_hex(),
             "final_state_root": vpis.final_ext_commitment.to_hex(),
-            "blocks": blocks.iter().map(|b| serde_json::json!({
+            "blocks": blocks.iter().zip(pw_head_digests.iter()).map(|(b, head_digest)| serde_json::json!({
                 "channel_id": b.channel_id,
                 "timestamp": b.timestamp,
                 "tx_tree_root": b.tx_tree_root.to_hex(),
                 "key_ids": b.key_ids,
+                "head_digest": head_digest.unwrap_or_default().to_hex(),
             })).collect::<Vec<_>>(),
             "vpis": {
                 "initial_block_number": vpis.initial_block_number.as_u64(),
@@ -1304,6 +1366,7 @@ fn partial_withdrawal_e2e_anvil() {
             &rpc,
             &rollup,
             &sub_block_literal(block),
+            pw_head_digests[i],
             &validity_payload_path,
             &validity_payload,
             &validity_proof_hash,

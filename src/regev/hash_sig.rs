@@ -539,11 +539,15 @@ mod tests {
         // Reference output from the native canonical permutation.
         let native_out = permute16(input);
 
-        // Generate the Poseidon2Air trace for this single permutation (one row, padded to a
-        // power of two by duplicating — but one input is already a power of two: 1 row is not a
-        // power-of-two height for FRI, so pad to 2 identical permutations).
+        // Generate the Poseidon2Air trace for this single permutation, repeated up to the
+        // smallest height the hiding config proves at all (Immunefi #104925 / #104944: the
+        // hiding PCS refuses a trace with fewer blinding rows than the proof publishes
+        // evaluations; this used to be 2 rows).
         let constants = babybear_round_constants();
-        let inputs = vec![input, input];
+        let height = RegevSecurityLevel::Test
+            .min_zk_trace_height()
+            .next_power_of_two();
+        let inputs = vec![input; height];
         let trace = generate_poseidon2_trace(&constants, inputs);
 
         // Cross-check: the AIR trace's output (final-layer post columns) equals the native
@@ -554,7 +558,7 @@ mod tests {
             out_from_trace, native_out,
             "Poseidon2Air trace output must equal the native canonical permutation"
         );
-        assert_eq!(trace.height(), 2);
+        assert_eq!(trace.height(), height);
 
         // Prove + verify through the regev batch-stark backend.
         let proof = prove_poseidon2_poc(&trace).expect("PoC prove must succeed");
@@ -936,10 +940,47 @@ pub(crate) const HASH_SIG_COLS: usize = POSEIDON2_COLS + BIND_TAIL_COLS;
 /// Number of public values: `pk_b` (8 limbs) ‖ `m` (16 limbs).
 pub(crate) const HASH_SIG_NUM_PV: usize = DIGEST_LIMBS + MSG_LIMBS; // 24
 
-/// Trace height: pk row + SIG_BLOCKS sponge rows, padded to a power of two.
-/// 1 + 4 = 5 → next_pow2 = 8 (3 padding rows).
+/// Rows that carry a statement: the pk row + SIG_BLOCKS sponge rows.
 pub(crate) const HASH_SIG_REAL_ROWS: usize = 1 + SIG_BLOCKS; // 5
-pub(crate) const HASH_SIG_HEIGHT: usize = HASH_SIG_REAL_ROWS.next_power_of_two(); // 8
+
+/// Trace height: the real rows, padded with benign all-zero permutations up to the smallest
+/// power of two at which the hiding PCS actually hides the trace.
+///
+/// SECURITY (Immunefi #104925 / #104944): the height is a ZERO-KNOWLEDGE parameter, not just a
+/// padding detail. The hiding PCS blinds a height-`h` trace with exactly `h` random rows, so
+/// every column is a polynomial `f = f_T + Z_H * rho` with `h` unknown blinding coefficients,
+/// while a Production proof publishes `2 * 42 + 2 * 4 = 92` base-field evaluations of it (42
+/// query rows, their 42 next-row images through the quotient, and the openings at `zeta` and
+/// `g * zeta`, each worth 4 base-field relations). The previous height was
+/// `HASH_SIG_REAL_ROWS.next_power_of_two() = 8`: with the secret key broadcast on every row, each
+/// `sk` column was `sk[i] + (X^8 - 1) * Q(X)` with 9 unknowns against ~40 published points, and
+/// anyone holding one proof solved for the signing key. The height is now DERIVED from the
+/// Production FRI spec (`min_zk_trace_height` = twice the published evaluations = 184, so 256),
+/// which keeps it above the bound if the query count is ever raised; the Test level proves the
+/// same shape. The PCS re-checks the bound on both the proving and the verifying side.
+pub(crate) const HASH_SIG_HEIGHT: usize = {
+    let min_zk = regev_plonky3::config::ZkFriSpec::PRODUCTION.min_zk_trace_height();
+    let rows = if min_zk > HASH_SIG_REAL_ROWS {
+        min_zk
+    } else {
+        HASH_SIG_REAL_ROWS
+    };
+    rows.next_power_of_two()
+};
+// Fail closed at compile time if either level's bound is not met, and keep the documented
+// value honest (a changed FRI spec changes the proof shape: update the docs with it).
+const _: () = {
+    assert!(HASH_SIG_HEIGHT.is_power_of_two());
+    assert!(HASH_SIG_HEIGHT >= HASH_SIG_REAL_ROWS);
+    assert!(
+        HASH_SIG_HEIGHT
+            >= super::transfer_stark::RegevSecurityLevel::Production.min_zk_trace_height()
+    );
+    assert!(
+        HASH_SIG_HEIGHT >= super::transfer_stark::RegevSecurityLevel::Test.min_zk_trace_height()
+    );
+    assert!(HASH_SIG_HEIGHT == 256);
+};
 
 /// Borrow the `Poseidon2Cols` prefix of a row slice (the first `POSEIDON2_COLS` columns).
 fn poseidon_cols<T>(
@@ -1262,10 +1303,10 @@ pub(crate) fn generate_hash_sig_trace(
     row_inputs.push(pk_in);
     row_inputs.extend_from_slice(&sig_inputs);
     debug_assert_eq!(row_inputs.len(), HASH_SIG_REAL_ROWS);
-    // Benign fixed padding input (all-zero permutation); binding is gated off on pad rows.
-    while row_inputs.len() < HASH_SIG_HEIGHT {
-        row_inputs.push([F::ZERO; WIDTH]);
-    }
+    // Benign fixed padding input (all-zero permutation); binding is gated off on pad rows. The
+    // padding carries no statement: it exists so that the hiding PCS has `HASH_SIG_HEIGHT`
+    // blinding rows (see `HASH_SIG_HEIGHT`).
+    row_inputs.resize(HASH_SIG_HEIGHT, [F::ZERO; WIDTH]);
 
     // --- Fill the Poseidon2Cols prefix via the upstream trace generator ----------------------
     let constants = babybear_round_constants();

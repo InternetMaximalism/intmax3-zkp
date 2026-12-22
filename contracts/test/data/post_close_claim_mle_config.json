@@ -11,15 +11,15 @@
     "protocolVersion": 3,
     "constituentWidth": 160,
     "circuitDigest": [
-      "0x40967ea2e468aa10",
-      "0x426f4ebc620e1e1a",
-      "0xae7699036f181799",
-      "0xbbff01128310ecac"
+      "0x6c93d93e95f47f38",
+      "0xc4253ac5472cdc80",
+      "0x2bc4f20b4702c304",
+      "0x0f5952adefdde706"
     ],
-    "preprocessedCommitmentRoot": "0xaefc65e840415d15ef42309a7fcad6296ddb474f984d9868cdfa638da99dc3df",
+    "preprocessedCommitmentRoot": "0x51fd3060fb688268e49e6839f8be25528f49b77dcff59342b77e6af9abbfe5dc",
     "whirProtocolId": "0x1db4c0bdccb175d04d8869a1f687522900e1a310688b44d10af84e1b0d17a115278fef57950aeb7e8fc7da6606e391efeefa9cb9d2e8ca3128f40928c0ba7ed0",
     "whirSessionId": "0x4718b4d97ba5a65d7c39cd0cb763b20371cdd9c229cffda76d90bbb0b9b08036",
-    "circuitConfigDigest": "0x552dc965fd811ec4ade52b0a0277320dc6ff3d9e3f949ebc13bf92814d2005a6",
+    "circuitConfigDigest": "0x1433de2bf095523eacf04ff75c7b28d6c1e5412d3a113c0147a3a8365f3a57a1",
     "numSelectors": 4,
     "numGateConstraints": 123,
     "quotientDegreeFactor": 8,
@@ -609,17 +609,17 @@
     }
   },
   "pinnedVerifier": {
-    "preprocessedCommitmentRoot": "0xaefc65e840415d15ef42309a7fcad6296ddb474f984d9868cdfa638da99dc3df",
-    "circuitConfigDigest": "0x552dc965fd811ec4ade52b0a0277320dc6ff3d9e3f949ebc13bf92814d2005a6",
+    "preprocessedCommitmentRoot": "0x51fd3060fb688268e49e6839f8be25528f49b77dcff59342b77e6af9abbfe5dc",
+    "circuitConfigDigest": "0x1433de2bf095523eacf04ff75c7b28d6c1e5412d3a113c0147a3a8365f3a57a1",
     "whirParametersDigest": "0xa8936cf08a52f3b8eab6d9052fee1778f502ae46eb104f293352d1bc10759363",
     "verificationConfigDigest": "0xd4242dbe4691e19c851c5fd3526682e9ae9337f1af11fbdfa2ebedfb6c4133e4",
     "whirProtocolId": "0x1db4c0bdccb175d04d8869a1f687522900e1a310688b44d10af84e1b0d17a115278fef57950aeb7e8fc7da6606e391efeefa9cb9d2e8ca3128f40928c0ba7ed0",
     "whirSessionId": "0x4718b4d97ba5a65d7c39cd0cb763b20371cdd9c229cffda76d90bbb0b9b08036",
     "circuitDigest": [
-      "0x40967ea2e468aa10",
-      "0x426f4ebc620e1e1a",
-      "0xae7699036f181799",
-      "0xbbff01128310ecac"
+      "0x6c93d93e95f47f38",
+      "0xc4253ac5472cdc80",
+      "0x2bc4f20b4702c304",
+      "0x0f5952adefdde706"
     ]
   },
   "solidityAbiVerificationConfig": {

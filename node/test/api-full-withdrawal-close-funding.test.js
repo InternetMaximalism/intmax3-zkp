@@ -254,6 +254,8 @@ function loadHarness(options = {}) {
           keyIds: [1, 0],
           depositHashChain: `0x${'55'.repeat(32)}`,
           channelRegHashChain: `0x${'66'.repeat(32)}`,
+          // Immunefi #104962: the head digest posted with a sub-block that names a signer.
+          headDigest: `0x${'88'.repeat(32)}`,
         }],
       };
     },

@@ -16,7 +16,12 @@ const DEFAULTS = {
   // without an entry falls back to amountCapWei (so existing configs keep exactly their old
   // behavior).
   amountCapWeiByToken: {},
-  staleCloseResponse: 'cancel', // 'cancel' (A30) | 'challenge' (A29)
+  // Which lawful answer to a stale on-chain close is tried FIRST; the other one is the fallback
+  // (hunt-2 T1-2 / J2-01). 'replace' (A29, alias 'challenge'): submit our newer head in place of
+  // the stale close when that head is backable on L1, else cancel. 'cancel' (A30): cancel first,
+  // replace if the cancel cannot be admitted. A newer BACKED head always wins by replacement and
+  // spends no cancel, so 'replace' is the default.
+  staleCloseResponse: 'replace',
 };
 
 function withDefaults(policy = {}) {
@@ -61,9 +66,15 @@ function inFlightOk(currentInFlight, policy) {
   return currentInFlight < p.maxInFlightPerChannel;
 }
 
-// Which lawful response to a stale on-chain close this operator prefers (DESIGN.md §3.7).
+// Which lawful response to a stale on-chain close this operator tries first (DESIGN.md §3.7):
+// 'cancel' only when configured so; 'replace' otherwise ('challenge' is its older name).
 function staleCloseResponse(policy) {
-  return withDefaults(policy).staleCloseResponse === 'challenge' ? 'challenge' : 'cancel';
+  return withDefaults(policy).staleCloseResponse === 'cancel' ? 'cancel' : 'replace';
+}
+
+// The order the two responses are tried in: the preferred one, then the other.
+function staleCloseResponseOrder(policy) {
+  return staleCloseResponse(policy) === 'cancel' ? ['cancel', 'replace'] : ['replace', 'cancel'];
 }
 
 // Lexicographic (epoch, state_version) ordering — mirrors the on-chain _isNewer gate. Returns
@@ -84,5 +95,6 @@ module.exports = {
   isBackPressured,
   inFlightOk,
   staleCloseResponse,
+  staleCloseResponseOrder,
   compareVersion,
 };

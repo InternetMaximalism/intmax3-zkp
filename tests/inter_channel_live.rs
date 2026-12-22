@@ -294,16 +294,31 @@ fn inter_channel_live_send_and_credit() {
         "bundle apply does not change channel_fund"
     );
 
-    // The SAME tx leaf is chained exactly once on both sides. A folds it in the debit state; B
-    // recomputes and folds it in the fund-import state. The bundle is only the ciphertext
-    // accounting half of that receive and therefore leaves the chain unchanged.
-    let a_leaf = descriptor.inter_channel_tx.tx_leaf_hash().expect("tx leaf");
+    // ONE transfer is chained exactly once on each side, as two DIFFERENT kind-tagged entries
+    // (Immunefi #105989 / #106841): A folds the IMTS entry of its base send in the debit state; B
+    // recomputes and folds the IMTR entry of the received transfer in the fund-import state. The
+    // bundle is only the ciphertext accounting half of that receive and therefore leaves the
+    // chain unchanged.
     use intmax3_zkp::common::balance_state::settled_tx_chain_push;
-    let b_import_chain_expected =
-        settled_tx_chain_push(b.snapshot.state.balance_state.settled_tx_chain, a_leaf);
+    let b_receive_entry = descriptor
+        .inter_channel_tx
+        .settled_receive_entry(descriptor.amount)
+        .expect("receive entry");
+    assert_ne!(
+        b_receive_entry,
+        descriptor
+            .inter_channel_tx
+            .settled_send_entry(descriptor.amount)
+            .expect("send entry"),
+        "a receipt must never be the chain step of the send it receives"
+    );
+    let b_import_chain_expected = settled_tx_chain_push(
+        b.snapshot.state.balance_state.settled_tx_chain,
+        b_receive_entry,
+    );
     assert_eq!(
         credit.fund_import_state.balance_state.settled_tx_chain, b_import_chain_expected,
-        "B fund import chains the SAME tx leaf the sender chained"
+        "B fund import chains the IMTR entry of the transfer the sender sent"
     );
     assert_eq!(
         credit.bundle_apply_state.balance_state.settled_tx_chain,
@@ -330,6 +345,57 @@ fn inter_channel_live_send_and_credit() {
             err.is_err(),
             "tampered credit amount MUST be rejected (inv 2)"
         );
+    }
+
+    // ---- NEGATIVE 1b (hunt-2 T1-7): the source head names ANOTHER deployment → gate rejects
+    //      (inv 0), although every other invariant holds. The head is the real debit head with
+    //      its deployment word changed and then N-of-N RE-SIGNED by A's real keys: exactly what a
+    //      sig-cluster that runs the same keys and channel id on a second Rollup holds. Its debit
+    //      can only be posted there, so a credit here would never be backed.
+    {
+        let other = intmax3_zkp::common::channel::deployment_digest(
+            1,
+            intmax3_zkp::ethereum_types::address::Address::from_hex(
+                "0x1111111111111111111111111111111111111111",
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            a_send.deployment, b.snapshot.state.deployment,
+            "both fixture channels live on the devnet deployment"
+        );
+        let mut foreign = a_send.clone();
+        foreign.deployment = other;
+        foreign.member_signatures.clear();
+        let foreign = co_sign_all(foreign.with_computed_digest(), &a.keys);
+        intmax3_zkp::wallet_core::verify_all_signatures(&a.record, &[], &foreign)
+            .expect("the foreign head is genuinely N-of-N signed by the source cluster");
+        let err = verify_inter_channel_credit_transition(
+            &b.snapshot.state,
+            &b.record,
+            &descriptor,
+            &foreign,
+            &a.record,
+            LEVEL,
+        )
+        .expect_err("a source head of another deployment MUST be rejected (inv 0)");
+        assert!(
+            err.to_string().contains("invariant 0"),
+            "refused for the deployment, not for something else: {err}"
+        );
+        // A source head that names no deployment is refused the same way.
+        let mut unnamed = a_send.clone();
+        unnamed.deployment = Bytes32::default();
+        let err = verify_inter_channel_credit_transition(
+            &b.snapshot.state,
+            &b.record,
+            &descriptor,
+            &unnamed.with_computed_digest(),
+            &a.record,
+            LEVEL,
+        )
+        .expect_err("a source head without a deployment MUST be rejected");
+        assert!(err.to_string().contains("invariant 0"), "{err}");
     }
 
     // ---- NEGATIVE 2: wrong recipient_slot → gate rejects (inv 3). ----

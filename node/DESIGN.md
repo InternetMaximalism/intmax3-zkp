@@ -121,8 +121,10 @@ Both programs build on the same modules.
   conventions as the relay (`INTMAX_CHANNEL`, `CLOSE_*`, `CLAIM_*`, `PW_RECIPIENT`,
   `POST_CLOSE_SOURCE_TX`). Co-signer only.
 - `wallet.js` — WASM session wrapper (`wallet_*`). Delegate only. Holds secrets in memory; never
-  serializes private key material. Withdrawal claims are proved and self-verified inside WASM; only
-  the public descriptor and MLE/WHIR proof cross into JavaScript.
+  serializes private key material, with one exception: the withdrawal-claim circuit does not fit
+  WASM, so `withdrawalClaim` exports a claim delegation (slot view + the slot's Regev key pair) to
+  `claim-prover.js`, which runs `channel_member prove-claim-delegation` on this host from a 0600
+  file removed when the prover exits. Only the public descriptor and MLE/WHIR proof come back.
 - `store.js` — durable JSON state per channel (cursor, tickets, pending intents, seen-nonce sets,
   alert log). Crash-safe (write-tmp-then-rename). The co-signer's authoritative channel state stays
   in `cli_state.json` (owned by the CLI); `store.js` holds only loop/orchestration metadata.
@@ -214,7 +216,9 @@ Secrets (deposit key, delegate seed, and the `account.recipient` EVM key used on
 with the repo's key-handling rules. The last is `INTMAX_DELEGATE_L1_PRIVATE_KEY`; startup rejects a
 configured key whose address differs from the signed recipient.
 
-The signing HTTP service binds `127.0.0.1` by default and caps request bodies at 1 MiB. Binding
+The signing HTTP service binds `127.0.0.1` by default and caps request bodies at 1 MiB. Every POST
+must be `Content-Type: application/json` (415 otherwise), so a browser on the signer's host cannot
+reach a signing route with a preflight-free cross-origin POST. Binding
 `cosignerHost` to any non-loopback address is fail-closed unless
 `INTMAX_COSIGNER_BEARER_TOKEN` is at least 32 characters; delegates use the same environment
 variable. A remote deployment must additionally protect that bearer in transit with TLS, a VPN,
@@ -285,9 +289,17 @@ For each `cosign`-family request (intra send, refresh, inter-channel, burn):
 6. **Publish** the new snapshot (so peers re-import) and update tickets. Idempotent on the payload's
    `tx_hash`/digest.
 
-Inter-channel specifics: `cosign-inter-transfer` is the single atomic debit+credit command (the
-loop never exposes a standalone credit that would trust a request-body signed state — CRITICAL-1).
-The destination channel is resolved locally; both legs persist only if both pass.
+Inter-channel specifics (two phases since 2026-12-18): `cosign-inter-transfer` signs and commits
+the SOURCE debit and only validates the destination's credit; the destination imports later with
+`cosign-inter-credit`, which its signer allows only after it reads on L1 that the source block is
+posted. No path trusts a request-body signed state (CRITICAL-1): the pending-credit package the
+first command writes is re-verified from scratch against L1 by the destination's signer. The
+co-signer daemon drives both: the request handler runs the first command, and the timer tick
+(`cosigner/inter-credit.js`) presents every package in its channel's `pending_inter_credits/` to
+`cosign-inter-credit` again (exit 3 = not posted yet, kept; a refusal is logged and kept; back-off
+`INTMAX_INTER_CREDIT_RETRY_MS`, default 30 s). The package reaches the destination's directory
+only when both channels are served from one working tree (`../ch<destination>/`); delivering it
+to a destination served elsewhere is not built.
 
 ### 3.4 NORMAL — deposit import (A20 / W7)
 On a finalized `Deposited(recipient, amount, …)` for a backed channel, this handler forwards ONLY
@@ -329,14 +341,20 @@ On `CloseRequested` / `CloseSubmitted` / `SpecialCloseSubmitted`:
 - **Legitimate cooperative close** (it matches a close this operator initiated): advance the
   ticket; continue the W10 timeline.
 - **Stale close** (the pending close froze an *older* `(epoch, state_version)` than the operator's
-  latest N-of-N head): the operator holds a strictly-newer signed state ⇒ two lawful responses,
-  selected by `policy.staleCloseResponse`:
-  - **Challenge (A29)** — `close --CLOSE_SKIP_REQUEST` re-submits the intent for the newer head;
-    the manager enforces monotonic `(epoch, version)` via on-chain `_isNewer`, so a non-newer
-    challenge fails closed. Use when only this operator needs to win the close.
+  latest N-of-N head): the operator holds a strictly-newer signed state ⇒ two lawful responses.
+  `policy.staleCloseResponse` (`replace`, the default, or `cancel`) names the one tried first; the
+  other is the fallback, and a failed response never stops the chain watcher (the timer retries
+  with a 60 s .. 15 min backoff until the close is no longer pending):
+  - **Replace (A29, formerly "challenge")** — `close` with `CLOSE_SKIP_REQUEST=1` and
+    `CLOSE_REQUIRE_LATEST_HEAD=1` re-submits the intent for the newest head; the manager enforces
+    monotonic `(epoch, version)` via on-chain `_isNewer`. Possible only when that head is backable
+    on L1. When it is not, the CLI prints `close-head-refusal: {"code":"LatestHeadNotBackable"}`
+    before proving and the daemon cancels instead.
   - **Cancel (A30)** — `cancel-close` proves the members kept operating at a higher version and
-    returns the channel to Active. Use when the cooperative intent is to keep the channel open.
-    (The CLI reads the persisted `close_intent_full.json` to bind the exact pending digest.)
+    returns the channel to Active, opening the thaw in which the withheld block can post. The CLI
+    reads the pending close from `getPendingClose()`, so the close need not be one this host
+    submitted. `CancelTooEarly` defers it to the L1 time the Manager names;
+    `CloseAlreadyCancelledOnce` leaves only a replacement by the newest backable head.
 - **Unrecognized / unauthorized close** (digest matches no head the operator can reconstruct, or
   member-set mismatch): the on-chain verifier already binds `registeredMemberSetCommitment()`, so a
   forged member set cannot pass; the loop nonetheless raises `ATTACK_SUSPECTED`, alerts, and (if a
@@ -445,7 +463,8 @@ a second failure ⇒ `COSIGNER_WITHHOLDING` or a genuine race — escalate per p
 ### 4.5 OWN TX — inter-channel send & burn (partial withdrawal)
 - **Inter-channel (W4):** refresh (always required) → `wallet_send_inter_channel(to_channel,
   to_slot, amount, dest_recipient)` → `POST inter-channel/send { debitPayload, transferDescriptor }`
-  → verify both `sourceHead` and `destSnapshot` → finalize. Bulk (W5/A15) is out of scope.
+  → verify `sourceHead` → finalize (the response's `credit.status` is `pending`: the destination
+  imports after the source block is posted on L1). Bulk (W5/A15) is out of scope.
 - **Burn / partial withdrawal (W8):** refresh if needed → `wallet_burn_send(amount, l1_address)` →
   `POST partial-withdrawal/burn` → verify cosigned burn + ticket → finalize. Settle phase
   (`partial-withdrawal/submit` then `finalize`, or combined `settle`) is co-signer-driven; the

@@ -28,6 +28,8 @@
 // `cosign-partial` re-runs the full transition gate before this host signs. Pooling here only
 // decides WHEN to attempt the merge and WHOM to ask for missing pieces.
 
+const { postedHeadAwaitingFinalization } = require('./posted-head-close');
+
 const DEFAULT_WARN_MS = 60 * 1000;
 const DEFAULT_HALT_MS = 5 * 60 * 1000;
 const DEFAULT_CLOSE_MS = 24 * 60 * 60 * 1000;
@@ -72,6 +74,8 @@ function createCluster(opts) {
     }
   }
 
+  const bareUrl = (u) => String(u).replace(/\/$/, '');
+  const leaderUrl = hosts.map((h) => bareUrl(h.url)).sort()[0];
   const rounds = {};   // rounds[ch][nextDigest] = round
   const halted = {};   // halted[ch] = { nextDigest, since, missing, closedAt? }
 
@@ -241,6 +245,17 @@ function createCluster(opts) {
       err.halted = true;
       throw err;
     }
+    // One coordinator per round. A signer's anti-equivocation ledger is per host and binds the
+    // host for ever to the first successor of a head it signs: two rounds for two successors of
+    // one head, started at two hosts (or twice here), can leave the hosts bound to different
+    // successors, and then no successor of that head ever collects N-of-N. So only the leader
+    // (lowest URL) starts rounds, and only one unfinished successor per head.
+    if (bareUrl(self.url) !== leaderUrl) {
+      return (await post(leaderUrl, '/api/cluster/cosign', { channel: ch, payload, from: self.url })).state;
+    }
+    const sibling = Object.values(rounds[ch] || {}).find((o) => !o.completed
+      && o.prevDigest === prevOf(payload) && o.nextDigest !== digestOf(payload));
+    if (sibling) throw new Error(`channel ${ch}: another successor of this head is being signed (${sibling.nextDigest}); retry`);
     const r = openRound(ch, payload);
     const done = new Promise((resolve, reject) => r.waiters.push({ resolve, reject }));
     done.catch(() => {}); // the caller gets the rejection below; never an unhandled one
@@ -254,6 +269,11 @@ function createCluster(opts) {
       throw e;
     }
     return done;
+  }
+
+  // Peer entry: a wallet's proposal that reached a host other than the leader.
+  async function onCosign({ channel, payload }) {
+    return { state: await cosign(Number(channel), payload) };
   }
 
   // Peer entry: a proposal from another host.
@@ -294,7 +314,9 @@ function createCluster(opts) {
     const r = getRound(ch, nextDigest);
     const have = [];
     if (r) for (const s of missing || []) { const n = normSlot(s); if (r.sigs.has(n)) have.push(r.sigs.get(n)); }
-    if (have.length && from && from !== self.url) {
+    // H5-11: held signatures go to a CONFIGURED peer only, never to a caller-chosen URL.
+    const url = (u) => String(u).replace(/\/$/, '');
+    if (have.length && from && from !== self.url && peers.some((p) => url(p.url) === url(from))) {
       await post(from, '/api/cluster/signature', {
         channel: ch, nextDigest, prevDigest: r.prevDigest, from: self.url, signatures: have,
       });
@@ -303,11 +325,12 @@ function createCluster(opts) {
   }
 
   // Peer entry: a halt announced by another host. Idempotent; our own timer would fire too.
-  async function onHalt({ channel, nextDigest, since, missing }) {
+  async function onHalt({ channel, nextDigest, missing }) {
     const ch = Number(channel);
     const r = getRound(ch, nextDigest);
     if (r && r.completed) return { ok: true, ignored: 'round already completed here' };
-    if (!haltInfo(ch)) setHalt(ch, { nextDigest, since: Number(since) || clock.now(), missing: missing || [] });
+    // J1-03: the halt starts on THIS host's clock; a peer-supplied `since` chose the auto-close time.
+    if (!haltInfo(ch)) setHalt(ch, { nextDigest, since: clock.now(), missing: missing || [] });
     return { ok: true };
   }
 
@@ -332,7 +355,16 @@ function createCluster(opts) {
         const result = await onAutoClose(ch, h);
         setHalt(ch, { ...h, closedAt: clock.now(), close: result === undefined ? true : result });
       } catch (e) {
-        log.error(`[cluster] channel ${ch}: auto-close failed (will retry): ${e.message || e}`);
+        // Immunefi #104962: the channel's newest signed post carries a head whose block is not
+        // finalized yet, so nothing is closable right now. That is a wait, not a failure: the
+        // next tick retries, and the close goes through once the rollup finalizes the block (or
+        // removes it at the finalize deadline).
+        const waiting = postedHeadAwaitingFinalization(e);
+        if (waiting) {
+          log.error(`[cluster] channel ${ch}: auto-close waits for rollup block ${waiting.postedBlock} to finalize (latest finalized ${waiting.latestFinalizedBlock}); retrying`);
+        } else {
+          log.error(`[cluster] channel ${ch}: auto-close failed (will retry): ${e.message || e}`);
+        }
       }
     }
   }
@@ -345,7 +377,7 @@ function createCluster(opts) {
   function stopWatchdog() { if (watchdog) { clock.clearTimeout(watchdog); watchdog = null; } }
 
   return {
-    cosign, onPropose, onSignature, onMissing, onHalt,
+    cosign, onCosign, onPropose, onSignature, onMissing, onHalt,
     halted: haltInfo, status, watch, tick, startWatchdog, stopWatchdog,
     hosts: () => hosts.map((h) => ({ url: h.url, slots: [...(h.slots || [])] })),
     constants: { warnMs, haltMs, closeMs, MAX_SIG_CLUSTER },

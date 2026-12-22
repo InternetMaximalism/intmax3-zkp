@@ -8,6 +8,7 @@ import {IPinnedMleVerifierV2} from "../src/IPinnedMleVerifierV2.sol";
 import {PinnedMleVerifierV2} from "@mle/PinnedMleVerifierV2.sol";
 import {FixtureLib} from "../script/FixtureLib.sol";
 import {TestProofDaVerifier} from "./helpers/ProofDaTestHelper.sol";
+import {PostedHeads} from "./helpers/PostedHeads.sol";
 
 /// @title Full real on-chain channel-to-channel lifecycle (manager-free, direct-to-EOA exit).
 /// @notice Exercises, in one EVM run, the complete cross-channel flow the Sepolia run will perform:
@@ -62,7 +63,8 @@ contract C2CFullE2ETest is Test {
             IPinnedMleVerifierV2(address(withdrawalAdapter)),
             genesis,
             0.1 ether,
-            0.001 ether
+            0.001 ether,
+            0
         );
         rollup.setKzgVerifier(BlobKZGVerifierExt(address(new TestProofDaVerifier())));
         rollup.setBlockProducer(poster, true); // permissioned posting
@@ -224,8 +226,20 @@ contract C2CFullE2ETest is Test {
         });
         subId = rollup.nextSubmissionId();
         bytes32 pin = rollup.pendingChainsPin();
+        PostedHeads.Head memory postHead1 = PostedHeads.read(rollup);
+        // Read before `vm.prank`: the fixture's own head digest for this block (Immunefi #104962).
+        bytes32[] memory postHeads = PostedHeads.fromLifecycle(lc, base);
         vm.prank(poster);
-        rollup.postBlockAndSubmit{value: STAKE}(sb, proofHash, proofLength, stateRoot, pin);
+        rollup.postBlockAndSubmitWithHeads{value: STAKE}(
+            sb,
+            postHeads,
+            proofHash,
+            proofLength,
+            stateRoot,
+            pin,
+            postHead1.number,
+            postHead1.chain
+        );
     }
 
     function _parseVpis() internal view returns (IntmaxRollup.ValidityPublicInputs memory vpis) {

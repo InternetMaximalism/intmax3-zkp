@@ -12,6 +12,11 @@ use rand::rngs::SmallRng;
 use rand::{RngExt, SeedableRng};
 use regev_plonky3::config::{zk_config_seeded, Val};
 
+/// Trace height of the toy AIRs below. VENDOR EDIT (Immunefi #104925 / #104944): these used
+/// to be 64 / 128 rows; the hiding PCS now refuses a trace with fewer blinding rows than twice
+/// the evaluations a proof publishes (`ZkFriSpec::PRODUCTION.min_zk_trace_height()` = 184).
+const ZK_TEST_HEIGHT: usize = 256;
+
 /// One main column, one evaluation argument, no other constraints.
 #[derive(Clone, Debug)]
 struct TrivialAir {
@@ -149,7 +154,7 @@ fn zk_degree3_main_constraint() {
     let config = zk_config_seeded(regev_plonky3::config::ZkRng::seed_from_u64(11));
     let air = CubeAir;
     let mut rng = SmallRng::seed_from_u64(12);
-    let vals: Vec<Val> = (0..128)
+    let vals: Vec<Val> = (0..ZK_TEST_HEIGHT)
         .map(|_| {
             let t: i32 = rng.random_range(-1..=1);
             if t < 0 {
@@ -181,7 +186,7 @@ fn zk_product_first_row_constraint() {
     let air = ProductAir;
     let mut rng = SmallRng::seed_from_u64(6);
     // col 0 ternary-ish (vals in {-1,0,1}) so the deg-3 constraint holds.
-    let vals: Vec<Val> = (0..128)
+    let vals: Vec<Val> = (0..ZK_TEST_HEIGHT)
         .flat_map(|_| {
             let t: i32 = rng.random_range(-1..=1);
             let v = if t < 0 { -Val::ONE } else { Val::from_u32(t as u32) };
@@ -208,7 +213,7 @@ fn run(global: bool) {
     let config = zk_config_seeded(regev_plonky3::config::ZkRng::seed_from_u64(123));
     let air = TrivialAir { global };
     let mut rng = SmallRng::seed_from_u64(5);
-    let trace = RowMajorMatrix::new((0..64).map(|_| rng.random()).collect::<Vec<Val>>(), 1);
+    let trace = RowMajorMatrix::new((0..ZK_TEST_HEIGHT).map(|_| rng.random()).collect::<Vec<Val>>(), 1);
 
     let instances = vec![StarkInstance {
         air: &air,
@@ -269,7 +274,7 @@ mod upstream {
     fn zk_uni_stark_degree3() {
         let config = zk_config_seeded(regev_plonky3::config::ZkRng::seed_from_u64(31));
         let mut rng = SmallRng::seed_from_u64(32);
-        let vals: Vec<Val> = (0..128)
+        let vals: Vec<Val> = (0..ZK_TEST_HEIGHT)
             .map(|_| {
                 let t: i32 = rng.random_range(-1..=1);
                 if t < 0 {

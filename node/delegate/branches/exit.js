@@ -4,8 +4,8 @@
 // delegate enters STICKY exit mode and pursues on-chain recovery only.
 //
 // Close FREEZE initiation and post-finalization CLAIM are delegate-owned:
-// requestCloseAsParticipant uses the signed-snapshot participant path; wallet_withdrawal_claim
-// keeps the Regev secret inside WASM; and the delegate submits claims. Once a production live
+// requestCloseAsParticipant uses the signed-snapshot participant path; the claim is proved from a
+// claim delegation by a native prover on this host (common/wallet.js withdrawalClaim); and the delegate submits claims. Once a production live
 // withdrawal has credited rollup backing for this manager, the permissionless pull functions let
 // the delegate bring that existing backing into the manager and pull its own credit. They do not
 // create the rollup backing. Both that producer and the ClosePending -> proved CloseSubmitted
@@ -13,6 +13,7 @@
 
 const dsm = require('../state-machine');
 const { participantCloseActionId, buildParticipantCloseProof } = require('../participant-close');
+const { attemptStaleCloseCancel, isHeadNotBackableYet } = require('../cancel-close');
 const wire = require('../../common/wire');
 
 const CLOSE_PHASES = Object.freeze({
@@ -72,6 +73,21 @@ function sameParticipantProof(a, b) {
       === JSON.stringify((b.siblings || []).map(s => String(s).toLowerCase()));
 }
 
+// H6-07: the stored proof is over every participant of the signed head. L1 authenticates the
+// Manager's deployment-time prefix, so once a delegate joined after deployment the path is rebuilt
+// over exactly that prefix from the same authenticated snapshot. Throws when this slot is not in
+// the registered prefix (L1 would refuse it) or the Manager cannot be read.
+async function deploymentPrefixProof(ctx, proof) {
+  const { participantCloser, snapshotVault, ch } = ctx;
+  if (!participantCloser || typeof participantCloser.deployedParticipantCount !== 'function'
+      || !snapshotVault || typeof snapshotVault.load !== 'function') return proof;
+  const deployed = await participantCloser.deployedParticipantCount(ch.manager);
+  if (deployed === Number(proof.activeParticipantCount)) return proof;
+  const snapshot = snapshotVault.load(proof.stateDigest);
+  if (!snapshot) throw new Error('the signed snapshot of the participant proof is not retained');
+  return buildParticipantCloseProof(snapshot, ctx.slot, ctx.recipient, deployed);
+}
+
 async function selectReadyCloseHead(ctx, acceptedHead, proof) {
   const { publicClosePublisher, snapshotVault, backingVault } = ctx;
   const readiness = (head) => publicClosePublisher.checkReadiness({ acceptedHead: head, snapshotVault, backingVault });
@@ -81,6 +97,11 @@ async function selectReadyCloseHead(ctx, acceptedHead, proof) {
   } catch (error) {
     latestError = error;
   }
+  // hunt-2 S1 remedy 4b / E4-4b: only "this head is not backable on L1 yet" justifies closing an
+  // older head. A transient failure of the check (RPC error, a durable head that moved during the
+  // read, ChannelThawing) says nothing about the newest head; falling back on it froze the channel
+  // on a STALE head although the newest one was closable. Retry on the next tick instead.
+  if (!isHeadNotBackableYet(latestError)) throw latestError;
   if (!snapshotVault || typeof snapshotVault.load !== 'function'
       || !backingVault || typeof backingVault.loadVerified !== 'function') throw latestError;
   let snapshot = snapshotVault.load(acceptedHead.digest);
@@ -93,7 +114,11 @@ async function selectReadyCloseHead(ctx, acceptedHead, proof) {
     let verified = null;
     try { verified = backingVault.loadVerified(previous, candidate); } catch (_) { verified = null; }
     if (verified) {
-      const candidateProof = buildParticipantCloseProof(candidate, ctx.slot, ctx.recipient);
+      // Over the same participant prefix as `proof` (H6-07); a predecessor with fewer
+      // participants than that prefix cannot match and is skipped.
+      let candidateProof = null;
+      try { candidateProof = buildParticipantCloseProof(candidate, ctx.slot, ctx.recipient, proof.activeParticipantCount); }
+      catch (_) { candidateProof = null; }
       if (!sameParticipantProof(candidateProof, proof)) {
         skipped.push({ digest: previous, reason: 'participant set differs from the latest head' });
       } else {
@@ -1376,7 +1401,7 @@ async function attemptDirectRecovery(ctx) {
         finalChannelStateDigest: finalized.finalChannelStateDigest,
         finalBalanceStateH1: finalized.finalBalanceStateH1,
       };
-      // Heavy proving happens here, inside WASM. Its public proof may be randomized, so persist the
+      // Heavy proving happens here (native prover on this host). Its public proof may be randomized, so persist the
       // exact artifact before any code can enter the signed-transaction outbox and reuse it after
       // restart instead of regenerating different calldata for the same action id.
       const artifact = item.claimArtifact || wallet.withdrawalClaim(wasmContext, item.tokenSlot);
@@ -1805,7 +1830,7 @@ async function attemptCloseRequest(ctx) {
     CLOSE_PHASES.LEGACY_FROZEN,
   ].includes(startingLifecycle.phase) || store.get('channelFinalized')) return;
   if (await refuseCloseBelowAuthorizedBurn(ctx, store.get('acceptedHead'), 'close request')) return;
-  const proof = store.get('participantCloseProof');
+  let proof = store.get('participantCloseProof');
   if (!participantCloser || !proof) {
     if (!store.get('unilateralCloseUnavailableAlerted')) {
       store.set('unilateralCloseUnavailableAlerted', true);
@@ -1817,6 +1842,13 @@ async function attemptCloseRequest(ctx) {
         { hasSigner: Boolean(participantCloser), hasProof: Boolean(proof) },
       );
     }
+    return;
+  }
+  try {
+    proof = await deploymentPrefixProof(ctx, proof);
+  } catch (error) {
+    await alert.raise('fault', ch.id, 'PARTICIPANT_CLOSE_PROOF_UNAVAILABLE', String(error && error.message || error),
+      { note: 'no close transaction is signed without a participant path over the settlement manager\'s registered prefix' });
     return;
   }
   let requestIdentity;
@@ -2422,6 +2454,11 @@ async function onRecoveryTick(_event, ctx) {
   if (phase === CLOSE_PHASES.FINALIZED || ctx.store.get('channelFinalized')) {
     await attemptRecovery(ctx);
   } else if (phase === CLOSE_PHASES.SUBMITTED || phase === CLOSE_PHASES.FINALIZE_BROADCAST) {
+    // hunt-2 T1-2: a close on an OLDER head submitted by someone else, while our newest co-signed
+    // head is not backable, is answered with a cancel (the only answer there is). A backable
+    // newest head is left to the publisher below, which replaces the stale close.
+    const cancel = await attemptStaleCloseCancel(ctx, reconciled);
+    if (cancel.cancelled) return;
     await attemptPublicClosePublication(ctx);
   } else if (phase === CLOSE_PHASES.REQUESTED) {
     await attemptPublicClosePublication(ctx);
@@ -2541,6 +2578,7 @@ module.exports = {
   onRecoveryTick,
   onCreditConfirmed,
   attemptCloseRequest,
+  deploymentPrefixProof,
   attemptCloseFinalize,
   attemptPublicClosePublication,
   selectReadyCloseHead,

@@ -21,6 +21,8 @@ async function api(route,body){return new Promise((resolve,reject)=>{
 (async()=>{
  if(cast('chain-id')!=='31337')throw new Error('isolated Anvil chain required');
  await wallet.initialize();
+ // hunt-3 H1-C3: the wallet session is bound to the relay's deployment before it imports a head.
+ const deployment=await api('/api/deployment');wallet.setDeployment({chainId:deployment.chainId,rollup:deployment.rollup});
  if(process.env.WALLET_E2E_CONTINUE==='1' && !exists('seed.json'))throw new Error('continuation needs the existing disposable wallet seed');
  if(!exists('seed.json'))save('seed.json',crypto.randomBytes(32).toString('hex'));
  wallet.keygen(read('seed.json'));

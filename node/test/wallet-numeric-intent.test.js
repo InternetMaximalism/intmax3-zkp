@@ -32,8 +32,9 @@ test('valid wallet intent reaches WASM with exact bounded numbers and full u64 a
   assert.deepEqual(h.calls.pop(), { method: 'wallet_burn_send', args: [9007199254740993n, recipient, 0, 0] });
   h.wallet.genesisContribution('0', recipient);
   assert.deepEqual(h.calls.pop(), { method: 'wallet_genesis_contribution', args: [0n, recipient] });
-  h.wallet.withdrawalClaim({ exact: true }, 9);
-  assert.deepEqual(h.calls.pop(), { method: 'wallet_withdrawal_claim', args: ['{"exact":true}', 9] });
+  h.wallet.claimProver = (delegation) => ({ proved: delegation });
+  assert.deepEqual(h.wallet.withdrawalClaim({ exact: true }, 9), { proved: {} });
+  assert.deepEqual(h.calls.pop(), { method: 'wallet_claim_delegation', args: ['{"exact":true}', 9] });
 });
 
 test('optional token defaults remain genesis without coercing explicit token values', () => {

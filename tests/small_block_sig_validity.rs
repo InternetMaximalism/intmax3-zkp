@@ -431,6 +431,7 @@ fn block_producer_consumes_real_member_cosignatures() {
         shared_native_nullifier_root: Bytes32::default(),
         unallocated_confirmed_incoming: Default::default(),
         prev_digest: Bytes32::default(),
+        deployment: intmax3_zkp::common::channel::devnet_deployment(),
         digest: Bytes32::default(),
         member_signatures: Vec::new(),
     }

@@ -8,7 +8,9 @@ const MAX_SLOT_INDEX = (1 << 20) - 1;
 // The WASM module is LAZY-loaded so this file imports without the build present (pure-logic unit
 // tests do not need it). If the module is missing, methods throw a clear, actionable error.
 
+const crypto = require('crypto');
 const path = require('path');
+const { proveClaimDelegationSync } = require('../claim-prover');
 
 const U64_MAX = (1n << 64n) - 1n;
 
@@ -44,9 +46,24 @@ function requiredBaseNonce(value, operation) {
   return value;
 }
 
+// One stored seed, one key pair per (chain, rollup, channel): a delegated Regev secret key
+// (claim delegation) must not decrypt the same owner's slot in another channel or redeployment.
+// Same derivation as the wallet page (`channelKeySeed` in hosting/wallet/wallet-live.html).
+function channelKeySeed(seedHex, { chainId, rollup, channel } = {}) {
+  const seed = String(seedHex).replace(/^0x/, '').toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(seed) || !Number.isSafeInteger(Number(chainId)) || Number(chainId) <= 0
+      || !/^0x[0-9a-fA-F]{40}$/.test(String(rollup)) || !Number.isSafeInteger(channel) || channel < 0) {
+    throw new Error('channelKeySeed needs a 32-byte hex seed and { chainId, rollup, channel }');
+  }
+  return crypto.createHash('sha256').update(
+    ['intmax3-channel-key-v1', seed, Number(chainId), String(rollup).toLowerCase(), channel].join('|'),
+  ).digest('hex');
+}
+
 class Wallet {
-  constructor({ pkgDir } = {}) {
+  constructor({ pkgDir, claimProver } = {}) {
     this.pkgDir = pkgDir || path.join(__dirname, '..', '..', 'pkg-node');
+    this.claimProver = claimProver || null;
     this.wasm = null;
     this.initialized = false;
   }
@@ -83,10 +100,36 @@ class Wallet {
     this.initialized = true;
   }
 
-  // Identity / session
-  keygen(seedHex) {
+  // hunt-3 H1-C3: bind the WASM session to ONE deployment (L1 chain id + IntmaxRollup address)
+  // before it is shown a head. Unbound, the session pins the deployment of the first head it
+  // imports, so "the wallet refuses a foreign deployment" would mean nothing. The caller passes
+  // the deployment it is configured for (or, for a relay client, the one the relay reports). A
+  // keygen starts a new session, so the binding is re-applied after every keygen.
+  setDeployment({ chainId, rollup } = {}) {
+    if (!/^[1-9][0-9]*$/.test(String(chainId)) || !/^0x[0-9a-fA-F]{40}$/.test(String(rollup))) {
+      throw new Error('setDeployment needs { chainId: positive integer, rollup: 0x + 40 hex }');
+    }
+    this.deployment = { chainId: String(chainId), rollup: String(rollup) };
+    if (this.hasSession) this._bindDeployment();
+  }
+  _bindDeployment() {
     const w = this._load();
-    return JSON.parse(seedHex ? w.wallet_keygen_seeded(seedHex) : w.wallet_keygen());
+    if (typeof w.wallet_set_deployment !== 'function') {
+      throw new Error('this WASM wallet build cannot bind its session to a deployment (wallet_set_deployment is missing); rebuild it with hosting/build-wallet-node-wasm.sh');
+    }
+    if (!this.deployment) throw new Error('call wallet.setDeployment({ chainId, rollup }) before importing a channel head');
+    return w.wallet_set_deployment(this.deployment.chainId, this.deployment.rollup);
+  }
+
+  // Identity / session. With `scope` ({ chainId, rollup, channel }) the key pair is the one of
+  // that channel of that deployment (`channelKeySeed`), as in the wallet page.
+  keygen(seedHex, scope) {
+    const w = this._load();
+    const keySeed = seedHex && scope ? channelKeySeed(seedHex, scope) : seedHex;
+    const identity = JSON.parse(keySeed ? w.wallet_keygen_seeded(keySeed) : w.wallet_keygen());
+    this.hasSession = true;
+    if (this.deployment) this._bindDeployment();
+    return identity;
   }
   // B-1b: `recipient` (the user's L1 address, 0x-hex) is REQUIRED - it becomes the slot's
   // cosigner-signed leaf-bound exit address (the delegate's only payout binding).
@@ -97,12 +140,14 @@ class Wallet {
   // CO-SIGNER sessions only: the WASM refuses a full snapshot for a delegate slot.
   importChannel(snapshotJson, slot) {
     void slot; // the WASM wallet locates its own slot by key match
+    this._bindDeployment();
     this._load().wallet_import_channel(JSON.stringify(snapshotJson));
   }
   // A delegate imports only its own slot view (relay /api/view): the signed header, its own row
   // and the row's Merkle path. Returns the balance report.
   importView(viewJson) {
     const text = typeof viewJson === 'string' ? viewJson : JSON.stringify(viewJson);
+    this._bindDeployment();
     return JSON.parse(this._load().wallet_import_view(text));
   }
   // Returns { slot, balance (token-0 scalar, wire compat), balances: [{tokenSlot, tokenIndex,
@@ -112,14 +157,17 @@ class Wallet {
     return JSON.parse(this._load().wallet_balance());
   }
 
-  // Build the exact public claim + MLE/WHIR proof inside WASM. The Regev secret key never appears
-  // in the returned artifact; finalizedContext is public manager state used to pin the proof to
-  // the exact closed snapshot.
+  // Build the exact public claim + MLE/WHIR proof. The plonky2 claim circuit does not fit WASM,
+  // so the WASM session checks the claim against finalizedContext (public manager state) and
+  // exports a claim delegation, and a native prover on THIS host builds the artifact
+  // (`claimProver`, default `channel_member prove-claim-delegation`). The Regev secret key
+  // leaves the WASM session for that local prover only and never appears in the artifact.
   withdrawalClaim(finalizedContext, tokenSlot = 0) {
     const token = exactNumber(tokenSlot, 9, 'tokenSlot');
-    return JSON.parse(
-      this._load().wallet_withdrawal_claim(JSON.stringify(finalizedContext), token)
+    const delegation = JSON.parse(
+      this._load().wallet_claim_delegation(JSON.stringify(finalizedContext), token)
     );
+    return (this.claimProver || proveClaimDelegationSync)(delegation);
   }
 
   // Own-tx proving (returns payloads to POST to the co-signer).
@@ -184,4 +232,4 @@ class Wallet {
   }
 }
 
-module.exports = { Wallet };
+module.exports = { Wallet, channelKeySeed };

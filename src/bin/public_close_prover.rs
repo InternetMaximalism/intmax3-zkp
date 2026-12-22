@@ -10,11 +10,11 @@ use anyhow::{Context as _, Result, anyhow};
 use clap::Parser;
 use intmax3_zkp::{
     common::channel_id::ChannelId,
-    ethereum_types::{address::Address, bytes32::Bytes32},
+    ethereum_types::{address::Address, bytes32::Bytes32, u32limb_trait::U32LimbTrait as _},
     public_close_prover::{
         MAX_PUBLIC_BACKING_ENVELOPE_BYTES, PublicCloseExpectations,
-        parse_public_close_backing_envelope, parse_sha256_pin, prove_public_close, sha256_hex,
-        verify_public_backing,
+        parse_public_close_backing_envelope, parse_sha256_pin, prove_public_close,
+        prove_public_close_posted_head, sha256_hex, verify_public_backing,
     },
 };
 use serde::Serialize;
@@ -48,6 +48,17 @@ struct Arguments {
     /// SHA-256 of canonical balance verifier-data bytes. Mandatory unless chain id is 31337.
     #[arg(long)]
     expected_balance_vd_sha256: Option<String>,
+    /// Posted-head mode (Immunefi #104962): close the head of a pre-sign exit kit WITHOUT its
+    /// member signatures. The rollup block whose signed sub-block posted the head; the caller
+    /// must have read `IntmaxRollup.isFinalizedPostedHead(block, digest) == true` from L1.
+    /// Requires `--posted-head-digest`. The close intent then carries this block number as
+    /// `snapshotMediumBlockNumber`.
+    #[arg(long, requires = "posted_head_digest", conflicts_with = "verify_only")]
+    posted_head_block: Option<u64>,
+    /// `IntmaxRollup.postedHeadDigest(<posted-head-block>)` as read from L1: the input's head
+    /// must have exactly this digest.
+    #[arg(long, requires = "posted_head_block", conflicts_with = "verify_only")]
+    posted_head_digest: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -206,7 +217,15 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    let bundle = prove_public_close(&envelope, &expected)?;
+    let bundle = match (arguments.posted_head_block, &arguments.posted_head_digest) {
+        (Some(block_number), Some(digest)) => {
+            let recorded_digest = Bytes32::from_hex(digest)
+                .map_err(|error| anyhow!("invalid --posted-head-digest: {error:?}"))?;
+            prove_public_close_posted_head(&envelope, &expected, block_number, recorded_digest)?
+        }
+        (None, None) => prove_public_close(&envelope, &expected)?,
+        _ => anyhow::bail!("--posted-head-block and --posted-head-digest go together"),
+    };
     let output_dir = arguments
         .output_dir
         .as_ref()

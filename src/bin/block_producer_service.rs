@@ -22,11 +22,12 @@ use intmax3_zkp::{
     },
     regev::RegevSecurityLevel,
     validity_prover_service::{
-        L1FinalizationRpcConfig, ValidityCandidateReceipt, ValidityProverService,
-        ValidityProverServiceError, ValidityProverStatus,
+        CandidateSpanPolicy, L1FinalizationRpcConfig, ValidityCandidateReceipt,
+        ValidityProverService, ValidityProverServiceError, ValidityProverStatus,
     },
     wallet_core::{
-        ChannelSnapshot, InterChannelDebitPayload, InterChannelTransferDescriptor, MemberInfo,
+        ChannelSnapshot, InterChannelDebitPayload, InterChannelTransferDescriptor,
+        LateRecipientBindingArtifact, MemberInfo,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -60,12 +61,14 @@ struct Args {
     #[arg(long, requires = "validity_snapshot")]
     l1_rpc_url: Option<String>,
 
-    /// Expected `eth_chainId`; a responsive endpoint on another network is rejected.
-    #[arg(long, requires = "validity_snapshot")]
+    /// Expected `eth_chainId`; a responsive endpoint on another network is rejected. Together
+    /// with `--l1-rollup` it also pins the deployment every admitted channel head must name, with
+    /// or without `--validity-snapshot`.
+    #[arg(long, requires = "l1_rollup")]
     l1_chain_id: Option<u64>,
 
     /// Freshly deployed IntmaxRollup whose receipt/events/getters gate validity acknowledgement.
-    #[arg(long, requires = "validity_snapshot")]
+    #[arg(long, requires = "l1_chain_id")]
     l1_rollup: Option<String>,
 
     /// Keccak-256 of the exact IntmaxRollup runtime bytecode. Required out-of-band deployment
@@ -88,6 +91,13 @@ struct Args {
     /// journaled `LiveBalanceService` here, never through ad-hoc CLI state.
     #[arg(long)]
     live_root: Option<std::path::PathBuf>,
+
+    /// Where a new validity candidate ends: `signed-block` (default) ends it at the first pending
+    /// block that applied a channel signature, so that block's root is the one L1 finalizes and
+    /// the debit head's exit kit is attestable (hunt-2 T1-6); `journal-head` is the previous
+    /// behaviour and reopens that case.
+    #[arg(long, default_value = "signed-block", requires = "validity_snapshot")]
+    validity_candidate_span: String,
 
     /// Prove Regev transitions at the fast TEST parameters instead of Production. E2E-harness
     /// escape hatch; NEVER a per-request choice — a wire request cannot downgrade proving.
@@ -275,31 +285,73 @@ enum LiveCommand {
         fund_import_state: serde_json::Value,
         destination_snapshot: serde_json::Value,
     },
+    /// Post-close late lanes (Immunefi #104912, #104915: there is no late cursor). The candidate
+    /// starts of every late claim of one close: the Balance commitment of each generation this
+    /// service holds whose settled-tx chain is the Manager's `finalizedSettledTxChain()`.
+    /// Read-only. The caller asks `materializer.isLateClaimStart(channel, commitment)` for each
+    /// and uses one that L1 admits.
+    LiveLateClaimStarts {
+        channel_id: ChannelId,
+        finalized_settled_tx_chain: Bytes32,
+    },
+    /// The proof that makes one of those generations a late-claim start when L1 admits none yet:
+    /// this service's own CloseAssetBacking proof of the closed head, as the exact compact bytes
+    /// of `materializer.attestSignedHeadBacking(manager, compactProof)`. Read-only on live state.
+    /// `closed_head` is the channel state the close finalized; omit it when the channel closed
+    /// on this service's signed head.
+    LiveLateClaimStartBacking {
+        channel_id: ChannelId,
+        finalized_settled_tx_chain: Bytes32,
+        finalized_token_funds_digest: Bytes32,
+        #[serde(default)]
+        start_commitment: Option<Bytes32>,
+        #[serde(default)]
+        closed_head: Option<serde_json::Value>,
+    },
     /// Post-close refund lane of an L1 deposit no signed state imported (`claimLateDeposit`).
-    /// Read-only on live state. Starts from the Balance generation whose commitment equals the
-    /// materializer's confirmed late cursor (`confirmed_commitment`): the current disk when the
-    /// deposit was never received here, else the pre-receive generation retained by
-    /// `receive_deposit_unbound`. `request`/`deposit_salt` may be omitted when that retained
-    /// generation carries them. Returns the `PreparedLateDeposit` (statement, compact proof,
-    /// MLE JSON) plus which source was used.
+    /// Read-only on live state: it selects, and never advances, the Balance generation of the
+    /// closed head whose commitment is `start_commitment` (a `liveLateClaimStarts` entry for
+    /// which `isLateClaimStart` is true at a finalized L1 block). Every stranded deposit of the
+    /// close is prepared from that same start, in any order or concurrently. `request` /
+    /// `deposit_salt` may be omitted when the start is the pre-receive generation retained by
+    /// `receive_deposit_unbound`, which carries them. Returns the `PreparedLateDeposit`
+    /// (statement, compact proof, MLE JSON) plus which source was used.
     LivePrepareLateDeposit {
         channel_id: ChannelId,
         close_intent_digest: Bytes32,
         final_balance_state_h1: Bytes32,
-        confirmed_commitment: Bytes32,
+        finalized_settled_tx_chain: Bytes32,
+        start_commitment: Bytes32,
         #[serde(default)]
         request: Option<ProductionDepositRequest>,
         #[serde(default)]
         deposit_salt: Option<intmax3_zkp::common::salt::Salt>,
     },
-    /// After `claimLateDeposit` is finalized on L1 and the materializer's confirmed late cursor
-    /// equals the receipt's next commitment, adopt the receipt's next cursor: the following late
-    /// claim starts there (`LiveBalanceService::adopt_late_continuation`). `prepared` is the
-    /// `PreparedLateDeposit` that `livePrepareLateDeposit` returned. Idempotent.
-    LiveAdoptLateDeposit {
+    /// Post-close lane of an inter-channel payment no signed state of this channel imported
+    /// (`claimLateIncoming`). Read-only on live state, from the same start as every other late
+    /// claim of the close (`start_commitment`, see `LivePrepareLateDeposit`). `descriptor` and
+    /// `source_artifact` are the sender's, exactly as for `liveReceiveInterChannel`.
+    ///
+    /// `recipient_binding` is the payee wallet's `LateRecipientBindingArtifact`
+    /// (`channel_member late-incoming-binding`): the recipient-binding proof and, when the payee
+    /// has no slot in the closed head (Immunefi #105082), the proof of the N-of-N signed head it
+    /// joined on. Which of the two the claim uses is read from the binding proof's H1, compared
+    /// with `final_balance_state_h1`. `registered_member_set_commitment` is
+    /// `rollup.channelMemberSetCommitment(channelId)` as the caller read it from L1; it is
+    /// required for a signed-head claim and a signed head of any other member set is refused.
+    /// Returns the `PreparedLateIncoming` (statement, signed-head member set if any, compact
+    /// proof, MLE JSON).
+    LivePrepareLateIncoming {
         channel_id: ChannelId,
-        prepared: serde_json::Value,
-        confirmed_commitment: Bytes32,
+        close_intent_digest: Bytes32,
+        final_balance_state_h1: Bytes32,
+        finalized_settled_tx_chain: Bytes32,
+        start_commitment: Bytes32,
+        descriptor: InterChannelTransferDescriptor,
+        source_artifact: serde_json::Value,
+        recipient_binding: serde_json::Value,
+        #[serde(default)]
+        registered_member_set_commitment: Option<Bytes32>,
     },
 }
 
@@ -362,6 +414,34 @@ fn main() {
             std::process::exit(1);
         }
     };
+    // SECURITY (hunt-2 T1-7): pin the deployment this producer serves, so no channel head that
+    // names another Rollup or chain enters the journal (`BlockProducerService::pin_deployment`).
+    // The two flags do not depend on --validity-snapshot: a producer that journals heads before
+    // its validity prover is configured must already refuse a head of another deployment, or a
+    // later pinned restart would find a journal it cannot adopt.
+    match (args.l1_chain_id, args.l1_rollup.as_deref()) {
+        (Some(chain_id), Some(rollup)) => {
+            let rollup = match rollup.parse::<Address>() {
+                Ok(rollup) => rollup,
+                Err(error) => {
+                    eprintln!(
+                        "block-producer startup failed [invalid_configuration]: parse --l1-rollup: {error}"
+                    );
+                    std::process::exit(1);
+                }
+            };
+            let deployment = intmax3_zkp::common::channel::deployment_digest(chain_id, rollup);
+            if let Err(error) = service.pin_deployment(deployment) {
+                eprintln!("block-producer startup failed [{}]: {error}", error.code());
+                std::process::exit(1);
+            }
+        }
+        _ => eprintln!(
+            "[block-producer] no --l1-chain-id/--l1-rollup: this process does not check channel \
+             heads against a deployment digest (hunt-2 T1-7). Pass both flags on every \
+             producer that serves a Rollup."
+        ),
+    }
     let mut live = args.live_root.as_ref().map(|root| LiveState {
         root: root.clone(),
         level: if args.regev_test_proofs {
@@ -494,6 +574,15 @@ fn configure_validity(
     } else {
         ValidityProverService::initialize(snapshot, &args.supported_user_counts, prover, producer)?
     };
+    service.set_candidate_span_policy(match args.validity_candidate_span.as_str() {
+        "signed-block" => CandidateSpanPolicy::EndAtSignedBlock,
+        "journal-head" => CandidateSpanPolicy::JournalHead,
+        other => {
+            return Err(ValidityProverServiceError::InvalidConfiguration(format!(
+                "--validity-candidate-span must be signed-block or journal-head, got {other:?}"
+            )));
+        }
+    });
     // The binding reads the rollup at one finalized block. A read that straddles an advance of
     // the RPC's finalized head is refused as transient; bind again at the new head.
     let mut attempts = 0u32;
@@ -528,6 +617,43 @@ impl LiveState {
         self.root
             .join(format!("channel-{}", channel_id.as_u64()))
             .join("balance.snapshot")
+    }
+
+    /// The producer states the exit kits of every channel under the live root are anchored at
+    /// (`LiveBalanceService::exit_kit_anchor_commitments`). A channel whose snapshot cannot be
+    /// opened is reported and skipped: it can serve no live command either, and one damaged
+    /// channel must not stop validity proving for every other channel.
+    fn exit_kit_anchors(&mut self, producer: &BlockProducerService) -> Vec<Bytes32> {
+        let mut anchors = Vec::new();
+        let Ok(directory) = std::fs::read_dir(&self.root) else {
+            return anchors;
+        };
+        for entry in directory.flatten() {
+            let Some(channel_id) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.strip_prefix("channel-"))
+                .and_then(|id| id.parse::<u64>().ok())
+                .and_then(|id| ChannelId::new(id).ok())
+            else {
+                continue;
+            };
+            if !self.snapshot_path(channel_id).exists() {
+                continue;
+            }
+            match self
+                .service(channel_id, producer)
+                .and_then(|service| service.exit_kit_anchor_commitments(producer))
+            {
+                Ok(found) => anchors.extend(found),
+                Err(error) => eprintln!(
+                    "[validity] channel {}: exit-kit anchor unavailable, its head may not end a \
+                     candidate: {error}",
+                    channel_id.as_u64()
+                ),
+            }
+        }
+        anchors
     }
 
     /// Resolve the resident service for `channel_id`, opening the durable snapshot on first use.
@@ -848,11 +974,40 @@ fn execute_live_command(
             )?;
             to_value(serde_json::to_value(receipt))
         }
+        LiveCommand::LiveLateClaimStarts { channel_id, finalized_settled_tx_chain } => {
+            let starts = live
+                .service(channel_id, producer)?
+                .late_claim_start_candidates(finalized_settled_tx_chain)
+                .map_err(|e| LiveBalanceServiceError::InvalidRequest(format!("late claim starts: {e:#}")))?;
+            to_value(Ok(serde_json::json!({ "starts": starts })))
+        }
+        LiveCommand::LiveLateClaimStartBacking {
+            channel_id,
+            finalized_settled_tx_chain,
+            finalized_token_funds_digest,
+            start_commitment,
+            closed_head,
+        } => {
+            let closed_head: Option<ChannelState> =
+                closed_head.map(|head| live_payload("closed head", head)).transpose()?;
+            let backing = live
+                .service(channel_id, producer)?
+                .late_claim_start_backing(
+                    producer,
+                    finalized_settled_tx_chain,
+                    finalized_token_funds_digest,
+                    start_commitment,
+                    closed_head.as_ref(),
+                )
+                .map_err(|e| LiveBalanceServiceError::InvalidRequest(format!("late claim start backing: {e:#}")))?;
+            to_value(serde_json::to_value(backing))
+        }
         LiveCommand::LivePrepareLateDeposit {
             channel_id,
             close_intent_digest,
             final_balance_state_h1,
-            confirmed_commitment,
+            finalized_settled_tx_chain,
+            start_commitment,
             request,
             deposit_salt,
         } => {
@@ -860,14 +1015,20 @@ fn execute_live_command(
             let service = live.service(channel_id, producer)?;
             let circuit = service.late_deposit_circuit();
             let checkpoint = service
-                .late_deposit_checkpoint(circuit, close_intent_digest, final_balance_state_h1, confirmed_commitment)
+                .late_deposit_checkpoint(
+                    circuit,
+                    close_intent_digest,
+                    final_balance_state_h1,
+                    finalized_settled_tx_chain,
+                    start_commitment,
+                )
                 .map_err(invalid)?;
             let retained = checkpoint.retained_deposit.is_some();
             let (request, deposit_salt) = match (request, deposit_salt, checkpoint.retained_deposit) {
                 (Some(request), Some(salt), _) => (request, salt),
                 (None, None, Some(kept)) => (kept.request, kept.deposit_salt),
                 // A deposit received here keeps its salt in its retained pre-receive generation, so
-                // it can be claimed from any cursor (a continuation, or a generation it does not own).
+                // it needs no salt from the caller whichever generation the close ended on.
                 (Some(request), None, _) => match service.retained_deposit_salt(&request) {
                     Some(salt) => (request, salt),
                     None => {
@@ -879,7 +1040,7 @@ fn execute_live_command(
                 _ => {
                     return Err(LiveBalanceServiceError::InvalidRequest(
                         "late deposit: pass `request` (and `depositSalt` when the deposit was never received \
-                         here), or neither when the cursor is the deposit's own retained pre-receive generation"
+                         here), or neither when the start is the deposit's own retained pre-receive generation"
                             .into(),
                     ))
                 }
@@ -889,19 +1050,52 @@ fn execute_live_command(
                 .map_err(invalid)?;
             to_value(serde_json::to_value(serde_json::json!({
                 "fromRetainedPreReceiveGeneration": retained,
+                "startSource": checkpoint.source,
                 "request": request,
                 "prepared": prepared,
             })))
         }
-        LiveCommand::LiveAdoptLateDeposit { channel_id, prepared, confirmed_commitment } => {
-            let invalid = |e: anyhow::Error| {
-                LiveBalanceServiceError::InvalidRequest(format!("late deposit continuation: {e:#}"))
-            };
-            let prepared: intmax3_zkp::late_deposit::PreparedLateDeposit =
-                serde_json::from_value(prepared).map_err(|e| invalid(e.into()))?;
-            let next = prepared.confirmed_checkpoint(confirmed_commitment).map_err(invalid)?;
-            live.service(channel_id, producer)?.adopt_late_continuation(next)?;
-            to_value(Ok(serde_json::json!({ "adopted": confirmed_commitment })))
+        LiveCommand::LivePrepareLateIncoming {
+            channel_id,
+            close_intent_digest,
+            final_balance_state_h1,
+            finalized_settled_tx_chain,
+            start_commitment,
+            descriptor,
+            source_artifact,
+            recipient_binding,
+            registered_member_set_commitment,
+        } => {
+            let invalid = |e: anyhow::Error| LiveBalanceServiceError::InvalidRequest(format!("late incoming: {e:#}"));
+            let source_artifact: Box<LiveInterChannelSendArtifact> =
+                live_payload("late incoming source artifact", source_artifact)?;
+            let recipient_binding: Box<LateRecipientBindingArtifact> =
+                live_payload("late incoming recipient binding", recipient_binding)?;
+            let service = live.service(channel_id, producer)?;
+            let circuit = service.late_incoming_circuit().map_err(invalid)?;
+            let checkpoint = service
+                .late_incoming_checkpoint(
+                    circuit,
+                    close_intent_digest,
+                    final_balance_state_h1,
+                    finalized_settled_tx_chain,
+                    start_commitment,
+                )
+                .map_err(invalid)?;
+            let prepared = service
+                .prepare_late_inter_channel_with_binding(
+                    &checkpoint,
+                    producer,
+                    &descriptor,
+                    &source_artifact,
+                    &recipient_binding,
+                    registered_member_set_commitment,
+                )
+                .map_err(invalid)?;
+            to_value(serde_json::to_value(serde_json::json!({
+                "recipientHead": if prepared.signed_head_member_set.is_some() { "signedHead" } else { "closedHead" },
+                "prepared": prepared,
+            })))
         }
     }
 }
@@ -911,8 +1105,20 @@ fn execute_command(
     producer: &mut BlockProducerService,
     mut validity: Option<&mut ValidityProverService>,
     l1: Option<&L1FinalizationRpcConfig>,
-    live: Option<&mut LiveState>,
+    mut live: Option<&mut LiveState>,
 ) -> Result<serde_json::Value, (&'static str, String)> {
+    // A command that may prove a new validity candidate first tells the prover where the live
+    // channels' exit kits are anchored, so the candidate ends at such a state
+    // (`validity_prover_service::candidate_span_end`).
+    if matches!(
+        &command,
+        ServiceCommand::Validity(ValidityCommand::ProveValidity { .. })
+            | ServiceCommand::Live(LiveCommand::LiveBurnPayoutArtifacts { .. })
+    ) {
+        if let (Some(validity), Some(live)) = (validity.as_deref_mut(), live.as_deref_mut()) {
+            validity.set_exit_kit_anchors(live.exit_kit_anchors(producer));
+        }
+    }
     match command {
         ServiceCommand::Live(command) => {
             let live = live.ok_or_else(|| {
@@ -1067,6 +1273,38 @@ fn candidate_ends_at(candidate: &ValidityCandidateReceipt, anchor: &BlockProduce
 /// older validity candidate must be acknowledged on L1 before a new one can cover the burn.
 const BURN_PAYOUT_PENDING_CANDIDATE: &str = "validity candidate pending L1 acknowledgement";
 
+/// The producer head carries the L1-finalized ROOT, possibly at a later journal generation.
+///
+/// A journal entry that produces no block (an off-chain head sync: an in-channel send, a delegate
+/// join, an inter-channel credit import) advances the producer's generation and entry hash and
+/// leaves the block number, the extended state commitment and the block-producer signature chain
+/// exactly as they were. L1 pays a withdrawal proof against the ROOT
+/// (`IntmaxRollup.isFinalizedStateRoot`), so such a head is as payable as the finalized anchor
+/// itself, and there is nothing to prove past it: `prove_candidate` refuses with "has not
+/// advanced past finalized block".
+///
+/// Found by the 2026-12-18 public-chain rehearsal: since an inter-channel credit is imported
+/// AFTER its source block is finalized (hunt-2 T1-5), that import is a sync entry on top of a
+/// finalized head, and a burn payout requested then waited for good.
+fn finalized_root_at(status: &ValidityProverStatus, head: &BlockProducerAnchor) -> bool {
+    status.finalized_block_number == head.block_number
+        && status.finalized_extended_state_commitment == head.extended_state_commitment
+        && status.finalized_anchor.block_number == head.block_number
+        && status.finalized_anchor.bp_sig_chain == head.bp_sig_chain
+}
+
+/// The pending candidate ends at the producer head's ROOT, possibly at an earlier journal
+/// generation (see [`finalized_root_at`]): acknowledging it makes the head's root payable.
+fn candidate_root_ends_at(
+    candidate: &ValidityCandidateReceipt,
+    head: &BlockProducerAnchor,
+) -> bool {
+    candidate.final_block_number == head.block_number
+        && candidate.final_extended_state_commitment == head.extended_state_commitment
+        && candidate.producer_anchor.block_number == head.block_number
+        && candidate.producer_anchor.bp_sig_chain == head.bp_sig_chain
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum BurnPayoutAnchorPlan {
     /// The current head is the L1-finalized cursor: its root is already payable.
@@ -1090,11 +1328,11 @@ fn burn_payout_anchor_plan(
     head: &BlockProducerAnchor,
     prepared: Option<&BlockProducerAnchor>,
 ) -> Result<BurnPayoutAnchorPlan, ValidityProverServiceError> {
-    if finalized_at(status, head) {
+    if finalized_root_at(status, head) {
         return Ok(BurnPayoutAnchorPlan::Finalized);
     }
     if let Some(candidate) = &status.candidate {
-        if candidate_ends_at(candidate, head) {
+        if candidate_root_ends_at(candidate, head) {
             return Ok(BurnPayoutAnchorPlan::PendingCandidate);
         }
         return Err(ValidityProverServiceError::Conflict(format!(
@@ -1150,10 +1388,12 @@ fn execute_finalizable_burn_payout(
         ))
     })?;
     let producer: &BlockProducerService = producer;
+    let mut finalized = None;
     let head = (|| {
         validity.bind_or_revalidate_l1_authority(l1)?;
         validity.reconcile(producer)?;
         let status = validity.status()?;
+        finalized = Some(status.finalized_anchor.clone());
         let head = producer.current_anchor()?;
         let prepared = producer.prepared_anchor()?;
         match burn_payout_anchor_plan(&status, &head, prepared.as_ref())? {
@@ -1161,17 +1401,53 @@ fn execute_finalizable_burn_payout(
             BurnPayoutAnchorPlan::ProveCandidate { request_id } => {
                 let candidate = validity.prove_candidate(request_id, producer)?;
                 if !candidate_ends_at(&candidate, &head) {
-                    return Err(ValidityProverServiceError::ProducerReconciliation(format!(
-                        "validity candidate {:?} does not end at the producer head (generation {} \
-                         block {}) the burn payout is proved against",
-                        candidate.request_id, head.generation, head.block_number
+                    // A candidate ends at the first pending signed block (hunt-2 T1-6), so an
+                    // older channel block ahead of the burn is proved first. Same refusal, and
+                    // same remedy, as a candidate that was already pending.
+                    return Err(ValidityProverServiceError::Conflict(format!(
+                        "{BURN_PAYOUT_PENDING_CANDIDATE}: candidate {:?} ends at producer \
+                         generation {} block {}, before the head (generation {} block {}) the \
+                         burn payout is proved against; publish and acknowledge that candidate, \
+                         then retry",
+                        candidate.request_id,
+                        candidate.producer_anchor.generation,
+                        candidate.producer_anchor.block_number,
+                        head.generation,
+                        head.block_number
                     )));
                 }
             }
         }
         Ok(head)
-    })()
-    .map_err(validity_error)?;
+    })();
+    // The head is not payable while an older candidate is pending, and other channels can keep
+    // one pending for ever (one new block per round). The L1-finalized root is payable now: use
+    // it when it already includes the burn. When it does not, the answer is the refusal above.
+    let head = match (head, finalized) {
+        (Err(pending), Some(finalized))
+            if pending.to_string().contains(BURN_PAYOUT_PENDING_CANDIDATE) =>
+        {
+            match live.service(channel_id, producer).and_then(|service| {
+                service.burn_payout_artifacts_at(
+                    producer,
+                    &finalized,
+                    producer_request_id,
+                    descriptor,
+                    prover,
+                )
+            }) {
+                Ok(artifacts) if artifacts.producer_anchor == finalized => {
+                    return serde_json::to_value(artifacts).map_err(|e| {
+                        live_error(LiveBalanceServiceError::Snapshot(format!(
+                            "serialize live response: {e}"
+                        )))
+                    });
+                }
+                _ => return Err(validity_error(pending)),
+            }
+        }
+        (head, _) => head.map_err(validity_error)?,
+    };
     let artifacts = live
         .service(channel_id, producer)
         .and_then(|service| {
@@ -1347,6 +1623,36 @@ fn read_bounded_line(reader: &mut impl io::BufRead) -> io::Result<BoundedLine> {
 mod tests {
     use super::*;
 
+    /// The deployment pin is process configuration of every producer, not of the validity prover:
+    /// both flags parse without `--validity-snapshot`, and never one without the other.
+    #[test]
+    fn deployment_pin_flags_do_not_need_a_validity_snapshot() {
+        let rollup = "0x1111111111111111111111111111111111111111";
+        let args = Args::try_parse_from([
+            "block-producer-service",
+            "--journal",
+            "journal.json",
+            "--l1-chain-id",
+            "11155111",
+            "--l1-rollup",
+            rollup,
+        ])
+        .expect("pin flags without --validity-snapshot");
+        assert_eq!(args.l1_chain_id, Some(11155111));
+        assert_eq!(args.l1_rollup.as_deref(), Some(rollup));
+        assert!(args.validity_snapshot.is_none());
+        for lone in [["--l1-chain-id", "1"], ["--l1-rollup", rollup]] {
+            assert!(
+                Args::try_parse_from(
+                    ["block-producer-service", "--journal", "journal.json"]
+                        .into_iter()
+                        .chain(lone)
+                )
+                .is_err()
+            );
+        }
+    }
+
     #[test]
     fn public_ack_command_cannot_supply_a_caller_asserted_l1_ack() {
         let candidate = "0x1111111111111111111111111111111111111111111111111111111111111111";
@@ -1469,6 +1775,35 @@ mod tests {
                 request_id: "burn-payout:7:7".into()
             }
         );
+        // A head that only moved by block-free journal entries (off-chain head syncs: same block,
+        // same root, later generation) over the finalized cursor is payable now; over the pending
+        // candidate's end it is payable on acknowledgement. Neither needs, or can have, a new
+        // candidate ("has not advanced past finalized block").
+        use intmax3_zkp::ethereum_types::u32limb_trait::U32LimbTrait as _;
+        let mut synced = head.clone();
+        synced.generation += 2;
+        synced.entry_hash = Bytes32::from_u32_slice(&[9; 8]).unwrap();
+        assert_ne!(synced, head);
+        assert_eq!(
+            burn_payout_anchor_plan(&status(&head, None), &synced, None).unwrap(),
+            BurnPayoutAnchorPlan::Finalized
+        );
+        assert_eq!(
+            burn_payout_anchor_plan(
+                &status(&finalized, Some(candidate("relay-7", &head))),
+                &synced,
+                None
+            )
+            .unwrap(),
+            BurnPayoutAnchorPlan::PendingCandidate
+        );
+        // Another root at the same block number is NOT the finalized root.
+        let mut other_root = synced.clone();
+        other_root.extended_state_commitment = Bytes32::from_u32_slice(&[7; 8]).unwrap();
+        assert!(matches!(
+            burn_payout_anchor_plan(&status(&head, None), &other_root, None).unwrap(),
+            BurnPayoutAnchorPlan::ProveCandidate { .. }
+        ));
         // A staged (non-authoritative) block would become the candidate target instead: refuse.
         let staged = anchor(8);
         assert!(matches!(

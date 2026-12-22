@@ -576,12 +576,15 @@ fn claim_refuses_a_slot_whose_key_this_host_does_not_hold() {
         "the refusal must name WHO CANNOT use this path — the browser delegate whose funds these \
          are — instead of leaving them to guess:\n{out}"
     );
-    // Since 5ba4e3e4 the delegate HAS a path (`wallet_withdrawal_claim` proves inside WASM); the
-    // refusal must name the structural cause (the key never leaves the WASM session) and that path.
+    // The delegate HAS a path: it exports a claim delegation from the WASM session and a native
+    // prover proves it. The refusal must name the structural cause (the browser holds the key) and
+    // that path.
     assert!(
-        out.contains("wallet_keygen") && out.contains("wallet_withdrawal_claim"),
+        out.contains("wallet_keygen")
+            && out.contains("wallet_claim_delegation")
+            && out.contains("prove-claim-delegation"),
         "the refusal must point at the structural cause (the browser holds the key) and at the \
-         WASM claim entry point the delegate must use instead:\n{out}"
+         delegated claim path the delegate must use instead:\n{out}"
     );
     // Refused BEFORE any proving: the claim prover announces itself with "(HEAVY)".
     assert!(

@@ -31,4 +31,26 @@ function writeTicketsFile(file, tickets) {
     fs.rmSync(temp, {force:true});
   }
 }
-module.exports = {readTicketsFile, writeTicketsFile};
+
+// A deposit ticket is a display-only recovery note, but the relay stores it and returns it to
+// every user of the channel, so each field is reduced to its one legal shape before it is saved:
+// a decimal base-unit amount, a 20-byte address, a 32-byte transaction hash, a slot index. Returns
+// the params object, or null when a field has another shape (the caller answers 400).
+const MAX_SLOT_INDEX = 0xffffffff;
+function depositTicketParams(body) {
+  const { amount, depositor, txHash, recipientSlot, tokenIndex } = body || {};
+  const amountText = typeof amount === 'string' ? amount
+    : (Number.isSafeInteger(amount) && amount >= 0) || typeof amount === 'bigint' ? String(amount) : '';
+  if (!/^[0-9]{1,78}$/.test(amountText)) return null;
+  if (typeof depositor !== 'string' || !/^0x[0-9a-fA-F]{40}$/.test(depositor)) return null;
+  if (typeof txHash !== 'string' || !/^0x[0-9a-fA-F]{64}$/.test(txHash)) return null;
+  let slot = 0;
+  if (recipientSlot !== undefined && recipientSlot !== null) {
+    if (!Number.isInteger(recipientSlot) || recipientSlot < 0 || recipientSlot > MAX_SLOT_INDEX) return null;
+    slot = recipientSlot;
+  }
+  const params = { amount: amountText, depositor, recipientSlot: slot, txHash };
+  if (Number.isInteger(tokenIndex) && tokenIndex >= 0 && tokenIndex <= 0xffffffff) params.tokenIndex = tokenIndex;
+  return params;
+}
+module.exports = {readTicketsFile, writeTicketsFile, depositTicketParams};

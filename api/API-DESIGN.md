@@ -170,7 +170,12 @@ Client-side computation. No server endpoint needed — the client calls WASM dir
 
 **Current status:**
 - CLI: `init` — implemented
-- Relay: `POST /api/init` — implemented
+- Relay: `POST /api/init` — implemented. Off the devnet the body also carries `joinProof`:
+  `{ signature, issued }`, an EIP-191 `personal_sign` by the contribution's `recipient` over the
+  join text (`joinProofMessage` in node/common/wallet-join-identity.js: chain id, rollup, channel,
+  `pkG`, exit address, site host, issue time in unix seconds; refused when older than 10 minutes);
+  without it the relay answers 403 `JOIN_PROOF_REQUIRED` and writes nothing
+  (`INTMAX_JOIN_PROOF=0|1` overrides the default). The proof is not passed to the CLI.
 - WASM: client calls `importChannel` after receiving the snapshot
 
 **API implementation:**
@@ -379,12 +384,23 @@ Requires extending `build_inter_channel_send` to handle `Vec<TransferEntry>`.
 ```
 POST /api/v1/channel/{ch}/inter-channel/send
 Request:  { debitPayload, transferDescriptor }
-Response: { sourceHead: <Snapshot>, destSnapshot: <Snapshot> }
+Response: { sourceHead: <Snapshot>, destSnapshot: null,
+            credit: { status: "pending" | "imported", destinationChannelId, txHash, sourceBlockNumber },
+            blockReceipt, liveReceipt }
 ```
 
-**Crash recovery:** the native two-channel commit retains both the destination's signed
-`incoming_inter_transfer.json` and immutable `incoming_inter_transfer_recovery.json` (source
-channel, original producer request ID, debit payload and descriptor). A destination-only head
+Since 2026-12-18 the send returns once the SOURCE debit is durable and its block is admitted by
+the block producer. The destination imports the credit later (A17): its sig-cluster signs the
+import only after its own signer reads on L1 that the source block is posted
+(`IntmaxRollup.postedHeadDigest`). There is no destination snapshot at send time. An identical
+retry returns the journaled response with the current `credit.status`.
+
+**Crash recovery:** phase 1 leaves the destination a pending-credit package and a handoff record
+(`pending_inter_credits/<txHash>.json`, `<txHash>.handoff.json`); `POST …/inter-channel/receive`
+(and the host's periodic sweep) resumes from those alone. Once the destination has signed, its
+commit retains both the signed `incoming_inter_transfer.json` and the immutable
+`incoming_inter_transfer_recovery.json` (source channel, original producer request ID, debit
+payload and descriptor). A destination-only head
 flush replays the exact producer admission and source live settlement, obtains the retained source
 proof, receives it into destination backing, and installs the destination's exact-head exit kit
 before binding or publishing the two credit states. It needs neither new channel signatures nor
@@ -404,8 +420,11 @@ Conflicting recovery copies are retained and refused, never guessed or silently 
 
 **Current status:**
 - wallet_core: `build_inter_channel_credit(...)` — implemented
-- CLI: handled inside `cosign-inter-transfer` (credit leg)
-- The receive side is currently implicit — the co-signer applies the credit during `cosignInterTransfer`.
+- CLI: `cosign-inter-credit <pending_credit.json> [--source-block=<n>]`, run in the DESTINATION
+  channel after the source block is posted on L1 (exit status 3 while it is not; idempotent)
+- API: `POST /api/v1/channel/{destination}/inter-channel/receive` imports every pending credit that
+  is importable now and reports the rest (`awaiting_source`, `awaiting_post`, `importing`). The
+  request body is ignored: nothing a caller sends is an input of the credit gate.
 
 **API implementation:**
 For the API, this remains internal to the co-signer for now. If channels span multiple co-signers in the future, this becomes a separate endpoint:
@@ -998,7 +1017,8 @@ Response: [ <Ticket>, ... ]
 **Overview:** Get the L1 deposit parameters (rollup address, chain ID, RPC).
 
 **Current status:**
-- Relay: `GET /api/deposit-info` — implemented
+- Relay: `GET /api/deposit-info` — implemented. Its `rpc` (and `/api/deployment`'s) is
+  `PUBLIC_RPC` when set, the relay's own RPC only on the devnet, and absent otherwise.
 
 **API implementation:**
 ```
@@ -1170,8 +1190,16 @@ A6 importSnapshot
 ```
 POST /api/v1/channel/{ch}/inter-channel/send
 Request:  { debitPayload, transferDescriptor }
-Response: { sourceHead: <Snapshot>, destSnapshot: <Snapshot> }
+Response: { sourceHead: <Snapshot>, destSnapshot: null,
+            credit: { status: "pending" | "imported", destinationChannelId, txHash, sourceBlockNumber },
+            blockReceipt, liveReceipt }
 ```
+
+Since 2026-12-18 the send returns once the SOURCE debit is durable and its block is admitted by
+the block producer. The destination imports the credit later (A17): its sig-cluster signs the
+import only after its own signer reads on L1 that the source block is posted
+(`IntmaxRollup.postedHeadDigest`). There is no destination snapshot at send time. An identical
+retry returns the journaled response with the current `credit.status`.
 
 ---
 
@@ -1516,4 +1544,13 @@ Operations currently embedded in the co-signer that should be separated for prod
 - `GET /api/v1/channel/{ch}/tokens` — the channel's verified token registry.
 - `POST /api/v1/channel/{ch}/full-withdrawal/close-funding/*` (five routes) — close-funding proposal/sign/publish family.
 - Relay only: `GET /api/inter/pending`, `POST /api/exit-kit/install`, `/api/cluster/{propose,signature,missing,halt,status}`.
-- Reads that mutate: `GET /snapshot` and `GET /backing` replay pending producer/live work first, so they require the bearer token like a POST (api/lib/security.js).
+  The four cluster POST routes need `x-intmax-cluster-timestamp` and `x-intmax-cluster-signature`
+  (HMAC-SHA256 under `INTMAX_CLUSTER_SECRET` over `<route>|<timestamp>|<JSON body>`, 5-minute window);
+  without the secret they answer 503.
+- Relay `POST /api/inter/send` off the devnet: 501 `NOT_AVAILABLE` while validity publication is not
+  configured / funded or the source channel's candidate is withheld, and 429 `PUBLICATION_BACKLOG`
+  for a NEW debit while more than `INTMAX_INTER_MAX_UNPUBLISHED_BLOCKS` (16) producer blocks are
+  not finalized on L1. A descriptor `txHash` that is not `0x` + 64 hex is a 400 on both servers.
+- `POST /api/v1/channel/{ch}/tickets` (deposit): `amount`, `depositor`, `txHash`, `recipientSlot` must
+  have the relay ticket store's shapes (decimal base units, 20-byte address, 32-byte hash, slot index); else 400.
+- Reads that mutate: `GET /snapshot` and `GET /backing` replay pending producer/live work first, so they require the bearer token like a POST (api/lib/security.js), in every spelling the router accepts (trailing slash, letter case).

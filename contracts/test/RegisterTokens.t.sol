@@ -50,7 +50,8 @@ contract RegisterTokensTest is Test {
             withdrawalMle,
             bytes32(0),
             0.1 ether,
-            0.001 ether
+            0.001 ether,
+            0
         );
         assertEq(rollup.deployer(), address(script), "the script must be the rollup deployer");
     }

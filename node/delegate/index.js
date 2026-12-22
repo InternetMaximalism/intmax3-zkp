@@ -25,6 +25,8 @@ const { SnapshotVault } = require('./snapshot-vault');
 const { BackingVault } = require('./backing-vault');
 const { makePublicBackingVerifier } = require('./public-backing-verifier');
 const { makePublicClosePublisher } = require('./public-close-publisher');
+const { makeDelegateCancelSender } = require('./cancel-close');
+const { makeCli } = require('../common/cli');
 const log = require('../common/log');
 const alert = require('../common/alert');
 const { makeRuntime } = require('./loop');
@@ -34,6 +36,14 @@ const DEFAULT_DELEGATE_BODY_LIMIT = 64 * 1024;
 function isLoopbackHost(host) {
   const normalized = String(host || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
   return normalized === '127.0.0.1' || normalized === '::1' || normalized === 'localhost';
+}
+
+// Without a bearer token the listener is loopback-only and trusts whoever can reach it. A web
+// page whose name is re-pointed at 127.0.0.1 (DNS rebinding) reaches it too, as a same-origin
+// request, so the name the client used must itself be a loopback name.
+function loopbackRequest(req) {
+  const named = String(req.headers.host || '').trim().toLowerCase();
+  return isLoopbackHost(named.startsWith('[') ? named.replace(/\]:\d+$/, ']') : named.replace(/:\d+$/, ''));
 }
 
 function resolveHttpSecurity(cfg, env = process.env) {
@@ -183,6 +193,11 @@ function createDelegateHttpHandler({ runtime, store, account, httpSecurity, logg
       req.resume();
       return;
     }
+    if (!httpSecurity.bearerToken && !loopbackRequest(req)) {
+      writeJson(res, 403, { error: 'forbidden host' });
+      req.resume();
+      return;
+    }
     if (!bearerAuthorized(req.headers.authorization, httpSecurity.bearerToken)) {
       writeJson(res, 401, { error: 'unauthorized' });
       req.resume();
@@ -324,7 +339,10 @@ async function main() {
     throw new Error('WASM wallet unavailable: refusing to start a delegate that cannot verify or prove');
   }
   await wallet.initialize(cfg.wasmThreads);
-  wallet.keygen(seed);
+  wallet.keygen(seed, { chainId: cfg.chainId, rollup: account.rollup, channel: account.id });
+  // hunt-3 H1-C3: from this daemon's OWN configuration, before any head is imported: the session
+  // then refuses a head of another chain or Rollup instead of pinning whichever it sees first.
+  wallet.setDeployment({ chainId: cfg.chainId, rollup: account.rollup });
   log.info({ event: 'KEYGEN_OK', channel: account.id, slot: account.slot });
 
   // requestCloseAsParticipant must be signed by the exact recipient committed in the signed slot
@@ -414,6 +432,30 @@ async function main() {
     process.exit(1);
   }
 
+  // hunt-2 T1-2: the delegate's cancel sender (see delegate/cancel-close.js). It runs the
+  // `channel_member cancel-close` command in its detached mode, on the delegate's own archived
+  // signed head; the L1 signer is whatever that binary is configured with (INTMAX_L1_ACCOUNT, a
+  // Foundry keystore, off-devnet). Absent configuration is observable: a stale close this
+  // delegate could only answer with a cancel raises STALE_CLOSE_NO_CANCEL_SENDER.
+  let cancelSender = null;
+  if (cfg.cancelClose && cfg.cancelClose.enabled !== false) {
+    cancelSender = makeDelegateCancelSender({
+      cli: makeCli({
+        binPath: cfg.cancelClose.channelMemberBin || process.env.CHANNEL_MEMBER_BIN,
+        repoRoot: path.join(__dirname, '..', '..'),
+        defaultTimeoutMs: cfg.cancelClose.timeoutMs || 3_600_000,
+      }),
+      workDir: cfg.cancelClose.workDir || path.join(account.workDir || '.', 'delegate-cancel-close', String(account.id)),
+      rpc: cfg.rpcUrl,
+      verifier: account.verifier || cfg.cancelClose.verifier || '',
+      // A DEDICATED Foundry keystore account: the publisher's and the delegate's own L1 keys
+      // each own a journaled nonce lane, and a transaction signed outside that journal would
+      // race it.
+      account: cfg.cancelClose.account || '',
+      reservedAccounts: [cfg.publicClosePublisherAccount],
+    });
+  }
+
   const chainReadiness = createChainReadiness();
   const rt = makeRuntime(account, {
     api,
@@ -429,6 +471,7 @@ async function main() {
     backingVault,
     backingVerifier,
     publicClosePublisher,
+    cancelSender,
     // Pin close reconciliation to the exact cursor-1 checkpoint whose complete log batch was
     // already dispatched.  A newer finalized head may appear between poll completion and this
     // recovery tick; acting on that unprocessed block would skip its close/challenge events.

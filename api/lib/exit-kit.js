@@ -29,6 +29,17 @@ const INSTALL_FILE = 'installed_exit_kit.json';
 const OPERATION_FILE = 'exit_kit_operation.json';
 const PROPOSE_FLAG = '--propose-exit-kit';
 const ENVELOPE_ENV = 'INTMAX_PREPARED_EXIT_KIT';
+// Exit-kit anchor (hunt-2 T1-4). Before it accepts a kit the CLI ties the kit's backing root to
+// the real chain: the Rollup reports the root finalized, or the root is a state of the producer
+// journal the SIGNER replays itself and that journal extends the Rollup's finalized and posted
+// chain and names only deposits and registrations the Rollup recorded. This host's signer replays
+// the journal of its own resident daemon. An operator-set INTMAX_SIGNER_PRODUCER_JOURNAL (a
+// replica obtained from the block producer on a host without a daemon) is kept as is; the value
+// never comes from a request or from the party that proposes the transition.
+const JOURNAL_ENV = 'INTMAX_SIGNER_PRODUCER_JOURNAL';
+function signerJournalEnv() {
+  return { [JOURNAL_ENV]: process.env[JOURNAL_ENV] || producer.JOURNAL };
+}
 
 // The transport context is a security binding consumed by the CLI's verifier: the configured RPC
 // chain and the setup-time rollup, never a caller-supplied value.
@@ -104,6 +115,13 @@ async function cliWithPreparedExitKit(ch, args, extraEnv, options = {}) {
     writeJson(wc(ch, OPERATION_FILE), operation);
   }
   if (!operation.envelope) {
+    // A debit stages a producer block: the block producer reads the channel's L1 close state
+    // first and stages nothing for a frozen or exited channel (lib/producer-admission.js). No
+    // member has signed at this point.
+    if (operation.proposal.kind === 'interChannelDebit') {
+      require('./producer-admission').assertAdmissible(ch, 'stage');
+      await require('./producer-admission').assertQueueDrains(ch, 'stage', producer.status);
+    }
     // An interrupted daemon request is replayed with the exact saved proposal/request id.
     const artifact = await producer.livePrepareExitKit(ch, operation.proposal);
     operation = { ...operation, status: 'prepared', envelope: envelopeFor(ch, artifact) };
@@ -115,7 +133,8 @@ async function cliWithPreparedExitKit(ch, args, extraEnv, options = {}) {
   // After invocation begins, timeout/ENOSPC/nonzero exit cannot prove that no signature escaped.
   // Keep the exact proposal, kit, cursor and producer reservation. An identical retry resumes
   // the native signing/recovery command without reproposing against an already-advanced head.
-  const result = cliModule.cli(ch, signingArgs, { ...operation.extraEnv, [ENVELOPE_ENV]: ENVELOPE_FILE });
+  const result = cliModule.cli(ch, signingArgs,
+    { ...operation.extraEnv, ...signerJournalEnv(), [ENVELOPE_ENV]: ENVELOPE_FILE });
   writeJson(wc(ch, OPERATION_FILE), { ...operation, status: 'complete' });
   return result;
 }
@@ -124,7 +143,7 @@ async function cliWithPreparedExitKit(ch, args, extraEnv, options = {}) {
 // for kit-pending heads (a destination credit) and any head whose receipt was lost.
 async function installHeadExitKit(ch) {
   await writeHeadExitKitEnvelope(ch);
-  return cliModule.cli(ch, ['install-exit-kit', INSTALL_FILE]);
+  return cliModule.cli(ch, ['install-exit-kit', INSTALL_FILE], signerJournalEnv());
 }
 
 // The public backing envelope of the CURRENT head, without installing it. On a public chain the
@@ -158,6 +177,7 @@ module.exports = {
   writeHeadExitKitEnvelope,
   acknowledgePreparedExitKit,
   debitRequestId,
+  signerJournalEnv,
   envelopeFor,
   PROPOSAL_FILE,
   ENVELOPE_FILE,
@@ -165,4 +185,5 @@ module.exports = {
   OPERATION_FILE,
   PROPOSE_FLAG,
   ENVELOPE_ENV,
+  JOURNAL_ENV,
 };

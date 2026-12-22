@@ -29,15 +29,15 @@ use crate::{
         },
     },
     common::{
-        balance_state::{settled_tx_chain_push, settled_tx_chain_push_circuit},
+        balance_state::{
+            SettledEntryKind, settled_receive_entry, settled_tx_chain_entry_circuit,
+            settled_tx_chain_push, settled_tx_chain_push_circuit,
+        },
         salt::{Salt, SaltTarget},
         transfer::{SettledTransfer, SettledTransferTarget},
         u63::{BlockNumber, BlockNumberTarget},
     },
-    ethereum_types::{
-        bytes32::{Bytes32, Bytes32Target},
-        u32limb_trait::U32LimbTargetTrait,
-    },
+    ethereum_types::u32limb_trait::U32LimbTargetTrait,
     utils::{
         conversion::ToU64,
         cyclic::add_const_gate,
@@ -342,14 +342,13 @@ where
         }
         let new_private_commitment = self.update_private_state.new_private_state.commitment();
 
-        // detail2 §C-6/§F-1: for inter-channel transfers the merkle-bound `aux_data` carries the
-        // tx leaf hash and is folded into the settled-tx chain; legacy / intra transfers carry
-        // aux_data == 0 and leave the chain unchanged.
-        let new_settled_tx_chain = if transfer.aux_data == Bytes32::default() {
-            prev_balance_pis.settled_tx_chain
-        } else {
-            settled_tx_chain_push(prev_balance_pis.settled_tx_chain, transfer.aux_data)
-        };
+        // detail2 §C-6/§F-1 (Immunefi #105989/#106725/#106841): every consumed transfer pushes
+        // one `IMTR` entry over its nullifier, token and amount — unconditionally. See the
+        // in-circuit twin.
+        let new_settled_tx_chain = settled_tx_chain_push(
+            prev_balance_pis.settled_tx_chain,
+            settled_receive_entry(&settled_transfer),
+        );
 
         let new_full_pis = BalanceFullPublicInputs {
             pis: BalancePublicInputs {
@@ -539,30 +538,34 @@ impl<const D: usize> ReceiveTransferTarget<D> {
         prev_private_commitment.connect(builder, receiver_prev_pis.private_commitment);
         let new_private_commitment = update_private_state.new_private_state.commitment(builder);
 
-        // detail2 §C-6/§F-1 chain fold over the consumed transfer's aux_data, gated on
-        // aux_data != 0 (legacy / intra-channel transfers leave the chain unchanged).
+        // detail2 §C-6/§F-1 chain fold of the consumed transfer.
         //
-        // SECURITY: the circuit only guarantees that the chain PI is a faithful fold of the
-        // merkle-bound `aux_data` of the exact transfer leaf this proof consumed
-        // (transfer_witness verifies the leaf — including aux_data — against
-        // tx.transfer_tree_root, which is bound to the sender's settled tx). The *semantic*
-        // correctness of `aux_data == tx_leaf_hash(...)` for inter-channel transfers is enforced
-        // off-circuit at co-sign time (threat model F3-A), multi-layered with the §E-2
-        // channelUpdateZKP verification and the receiving channel's independent recomputation.
-        // The sender's own chain PI is NOT constrained here — the sender folds the same leaf in
-        // their send step.
-        let transfer_aux_data = transfer_witness.transfer.aux_data;
-        let aux_is_zero = transfer_aux_data.is_zero::<F, D, Bytes32>(builder);
-        let pushed_chain = settled_tx_chain_push_circuit::<F, C, D>(
+        // SECURITY (Immunefi #105989, #106725, #106841): the entry is
+        // `keccak([IMTR, settled_nullifier, token_index, amount])`, pushed UNCONDITIONALLY.
+        // It used to be the bare, sender-chosen `aux_data`, skipped when zero. That let
+        // * a zero-amount transfer whose `aux_data` was a deposit nullifier or a send's tx leaf
+        //   stand in for that deposit or send (#105989, #106841),
+        // * a transfer of another amount or token that reused a tx leaf stand in for the signed
+        //   receipt (#106725, #106841), and
+        // * an `aux_data == 0` transfer credit the asset tree with no entry at all (#105989).
+        // `settled_nullifier` is the value inserted into this account's nullifier tree just
+        // above and the receive nullifier the L1 late-incoming lane spends; it commits the
+        // transfer leaf (recipient, token, amount, aux_data), the sending channel, the transfer
+        // index and the sender's nonce, so one entry names exactly one settled transfer.
+        // `token_index` / `amount` are the wires that drive the asset-tree update above.
+        // The *semantic* correctness of `aux_data == tx_leaf_hash(...)` for inter-channel
+        // transfers is still enforced off-circuit at co-sign time (threat model F3-A).
+        let receive_entry = settled_tx_chain_entry_circuit::<F, C, D>(
             builder,
-            receiver_prev_pis.settled_tx_chain,
-            transfer_aux_data,
+            SettledEntryKind::ReceivedTransfer,
+            settled_nullifier,
+            transfer_witness.transfer.token_index,
+            &transfer_witness.transfer.amount,
         );
-        let new_settled_tx_chain = Bytes32Target::select(
+        let new_settled_tx_chain = settled_tx_chain_push_circuit::<F, C, D>(
             builder,
-            aux_is_zero,
             receiver_prev_pis.settled_tx_chain,
-            pushed_chain,
+            receive_entry,
         );
 
         let new_pis = BalancePublicInputsTarget {
@@ -863,6 +866,107 @@ mod tests {
         sender_block_r: u64,
         expect_rejected: bool,
     ) {
+        receive_transfer_case_shaped(tail, late, sender_block_r, expect_rejected, None);
+    }
+
+    /// What the received transfer at index 0 carries in an Immunefi #105989 / #106841 forgery,
+    /// and the chain entries the forger needs this `ReceiveTransfer` step to produce.
+    struct ForgedReceive {
+        amount: U256,
+        aux_data: Bytes32,
+        /// `(what the entry stands for, entry)`: every one must differ from the step's own entry
+        /// and must be refused as the step's chain public input.
+        wanted_entries: Vec<(&'static str, Bytes32)>,
+    }
+
+    /// SECURITY regression (Immunefi #105989): the reported forgery receives a ZERO-amount
+    /// transfer whose sender-chosen `aux_data` is the nullifier of a deposit the forger wants to
+    /// keep claimable. At 8a126b95 that step folded the bare `aux_data`, i.e. exactly the word a
+    /// genuine `ReceiveDeposit` of that deposit folds, without inserting the deposit nullifier.
+    /// The step must now produce its own `IMTR` entry and refuse the deposit's entry.
+    #[cfg_attr(debug_assertions, ignore = "run with --release")]
+    #[test]
+    fn immunefi_105989_zero_amount_transfer_cannot_stand_in_for_a_deposit() {
+        use crate::common::{balance_state::settled_deposit_entry, deposit::Deposit, u63::U63};
+        let deposit = Deposit {
+            deposit_index: U63::new(1).unwrap(),
+            block_number: BlockNumber::new(1).unwrap(),
+            depositor: crate::ethereum_types::address::Address::from_u32_slice(&[
+                0x2222_2222,
+                4,
+                5,
+                6,
+                0xbbbb_0002,
+            ])
+            .unwrap(),
+            recipient: Bytes32::from_u32_slice(&[7; 8]).unwrap(),
+            token_index: 0,
+            amount: U256::from(100u32),
+            aux_data: Bytes32::default(),
+        };
+        let nullifier = deposit.nullifier();
+        receive_transfer_case_shaped(
+            false,
+            false,
+            3,
+            false,
+            Some(ForgedReceive {
+                amount: U256::default(),
+                aux_data: nullifier,
+                wanted_entries: vec![
+                    ("the deposit's IMTD entry", settled_deposit_entry(&deposit)),
+                    ("the bare deposit nullifier (pre-fix fold)", nullifier),
+                ],
+            }),
+        );
+    }
+
+    /// SECURITY regression (Immunefi #106841): a received transfer that reuses the tx leaf of
+    /// one of the channel's OWN sends as its `aux_data` reproduced that send's chain step, so a
+    /// head whose send block never reached L1 could be backed. The step must refuse the send's
+    /// `IMTS` entry (and the bare leaf).
+    #[cfg_attr(debug_assertions, ignore = "run with --release")]
+    #[test]
+    fn immunefi_106841_receipt_cannot_stand_in_for_a_send() {
+        use crate::common::balance_state::{settled_send_entry, tx_leaf_hash};
+        let word = |seed: u32| Bytes32::from_u32_slice(&[seed; 8]).unwrap();
+        let send_tx_leaf = tx_leaf_hash(word(1), word(2), word(3), word(4), word(5));
+        // The victim channel's signed (never posted) send: one transfer carrying that leaf.
+        let sent = Transfer {
+            recipient: word(6),
+            token_index: 0,
+            amount: U256::from(37u32),
+            aux_data: send_tx_leaf,
+        };
+        let mut sent_tree = TransferTree::new(TRANSFER_TREE_HEIGHT);
+        sent_tree.push(sent.clone());
+        let sent_tx = Tx {
+            transfer_tree_root: sent_tree.get_root(),
+            nonce: 0,
+        };
+        receive_transfer_case_shaped(
+            false,
+            false,
+            3,
+            false,
+            Some(ForgedReceive {
+                amount: U256::default(),
+                aux_data: send_tx_leaf,
+                wanted_entries: vec![
+                    ("the send's IMTS entry", settled_send_entry(&sent_tx, &sent)),
+                    ("the bare tx leaf (pre-fix fold)", send_tx_leaf),
+                ],
+            }),
+        );
+    }
+
+    fn receive_transfer_case_shaped(
+        tail: bool,
+        late: bool,
+        sender_block_r: u64,
+        expect_rejected: bool,
+        forged: Option<ForgedReceive>,
+    ) {
         let mut rng = rand::thread_rng();
 
         let binding_witness =
@@ -898,12 +1002,16 @@ mod tests {
                 receiver_key_digest,
                 binding_witness.receiver_delta_digest,
             )
+        } else if let Some(forged) = &forged {
+            forged.aux_data
         } else {
             Bytes32::from_u32_slice(&[11, 22, 33, 44, 55, 66, 77, 88]).unwrap()
         };
         for i in 0..MAX_NUM_TRANSFERS_PER_TX {
             let amount = if late && i == 0 {
                 U256::from(binding_witness.public_inputs.amount)
+            } else if let (Some(forged), 0) = (&forged, i) {
+                forged.amount
             } else {
                 U256::from((i as u32) + 1)
             };
@@ -1406,14 +1514,96 @@ mod tests {
             expected.pis.private_commitment,
             update_private_state.new_private_state.commitment(),
         );
-        // detail2 §C-6/§F-1: the nonzero aux_data of the consumed transfer is folded.
+        // detail2 §C-6/§F-1 (Immunefi #105989/#106725/#106841): the consumed transfer is folded
+        // as its own `IMTR` entry over (nullifier, token, amount) — never as the bare `aux_data`.
+        use crate::common::balance_state::{settled_receive_entry, settled_tx_chain_push};
+        let own_entry = settled_receive_entry(&settled_transfer);
         assert_eq!(
             expected.pis.settled_tx_chain,
-            crate::common::balance_state::settled_tx_chain_push(
-                receiver_prev_chain,
-                inter_channel_aux
-            ),
+            settled_tx_chain_push(receiver_prev_chain, own_entry),
         );
+        // The entry names exactly this transfer: the same leaf fields (same `aux_data`) at
+        // another amount, in another token, at another sender nonce or from another channel are
+        // different entries (#106725 token swap, #106841 reused tx leaf at another amount).
+        let received = settled_transfer.inner.clone();
+        let mut wanted_entries = vec![
+            (
+                "the same leaf fields at another amount",
+                settled_receive_entry(&SettledTransfer::new(
+                    Transfer {
+                        amount: received.amount + U256::from(1u32),
+                        ..received.clone()
+                    },
+                    sender_user_id,
+                    0,
+                    settled_transfer.nonce,
+                )),
+            ),
+            (
+                "the same leaf fields in another token",
+                settled_receive_entry(&SettledTransfer::new(
+                    Transfer {
+                        token_index: received.token_index + 1,
+                        ..received.clone()
+                    },
+                    sender_user_id,
+                    0,
+                    settled_transfer.nonce,
+                )),
+            ),
+            (
+                "the same transfer at another sender nonce",
+                settled_receive_entry(&SettledTransfer::new(
+                    received.clone(),
+                    sender_user_id,
+                    0,
+                    settled_transfer.nonce + 1,
+                )),
+            ),
+            (
+                "the same transfer from another channel",
+                settled_receive_entry(&SettledTransfer::new(
+                    received.clone(),
+                    receiver_user_id,
+                    0,
+                    settled_transfer.nonce,
+                )),
+            ),
+            ("the bare aux_data (pre-fix fold)", inter_channel_aux),
+        ];
+        let shaped = forged.is_some();
+        if let Some(forged) = forged {
+            wanted_entries.extend(forged.wanted_entries);
+        }
+        for (what, entry) in &wanted_entries {
+            assert_ne!(*entry, own_entry, "{what} equals the step's own entry");
+        }
+        if !shaped {
+            return;
+        }
+        // The circuit refuses every one of them as this step's chain public input.
+        for (what, entry) in wanted_entries {
+            let mut forged_pis = expected.clone();
+            forged_pis.pis.settled_tx_chain = settled_tx_chain_push(receiver_prev_chain, entry);
+            let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut pw = PartialWitness::<F>::new();
+                circuit
+                    .target
+                    .set_witness::<F, C, _>(&mut pw, &witness, &forged_pis);
+                circuit.public_inputs.set_witness(&mut pw, &forged_pis);
+                circuit.data.prove(pw)
+            }));
+            let rejected = match attempt {
+                Err(_) | Ok(Err(_)) => true,
+                Ok(Ok(proof)) => circuit.data.verify(proof).is_err(),
+            };
+            assert!(
+                rejected,
+                "ReceiveTransfer produced {what} as its chain entry"
+            );
+        }
+        // A step with `aux_data == 0` no longer leaves the chain untouched either.
+        assert_ne!(expected.pis.settled_tx_chain, receiver_prev_chain);
     }
 
     #[test]

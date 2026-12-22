@@ -17,7 +17,7 @@ use p3_commit::{Pcs, PolynomialSpace};
 use p3_field::{Algebra, BasedVectorSpace, PrimeCharacteristicRing};
 use p3_lookup::AirWithLookups;
 use p3_lookup::folder::VerifierConstraintFolderWithLookups;
-use p3_lookup::lookup_traits::{Lookup, LookupGadget};
+use p3_lookup::lookup_traits::{Kind, Lookup, LookupGadget};
 use p3_matrix::dense::RowMajorMatrixView;
 use p3_matrix::stack::VerticalPair;
 use p3_uni_stark::{VerificationError, VerifierConstraintFolder, recompose_quotient_from_chunks};
@@ -73,6 +73,58 @@ where
         || airs.len() != global_lookup_data.len()
     {
         return Err(VerificationError::InvalidProofShape);
+    }
+
+    // VENDOR EDIT (Immunefi #105020): everything below that is read from the proof has a shape
+    // fixed by the AIRs and the configuration, and is checked BEFORE it is absorbed into the
+    // transcript or handed to the PCS.
+    //
+    // A hiding PCS appends its random codewords to every committed matrix except a
+    // preprocessed one, and its verifier cannot tell the two kinds of round apart (it now pins
+    // the codeword count of every round). No AIR of this crate has preprocessed columns, so the
+    // combination is refused instead of being verified under a guessed layout.
+    if SC::Pcs::ZK && common.preprocessed.is_some() {
+        return Err(VerificationError::InvalidProofShape);
+    }
+    if all_lookups.len() != airs.len() {
+        return Err(VerificationError::InvalidProofShape);
+    }
+    // `degree_bits` counts the randomized trace: below `is_zk()` it would underflow.
+    if degree_bits.iter().any(|&ext_db| ext_db < config.is_zk()) {
+        return Err(VerificationError::InvalidProofShape);
+    }
+    for (inst_lookups, (inst_lookup_data, inst_opened_vals)) in all_lookups
+        .iter()
+        .zip(global_lookup_data.iter().zip(opened_values.instances.iter()))
+    {
+        // One published value per global lookup, in lookup order, labelled as the prover
+        // labels it (`prove_batch` derives name and column from the lookup itself): neither
+        // the count nor the free-form name is the prover's to choose.
+        let expected_global = inst_lookups.iter().filter_map(|lookup| match &lookup.kind {
+            Kind::Global(name) => Some((name, lookup.columns[0])),
+            _ => None,
+        });
+        if expected_global.clone().count() != inst_lookup_data.len()
+            || expected_global
+                .zip(inst_lookup_data)
+                .any(|((name, aux_idx), data)| *name != data.name || aux_idx != data.aux_idx)
+        {
+            return Err(VerificationError::InvalidProofShape);
+        }
+        // The permutation trace is `aux_width` extension columns flattened to the base field,
+        // opened at `zeta` and its successor. (An instance without lookups opens nothing.)
+        let aux_width = inst_lookups
+            .iter()
+            .flat_map(|ctx| ctx.columns.iter().cloned())
+            .max()
+            .map(|m| m + 1)
+            .unwrap_or(0);
+        let expected_perm_len = aux_width * Challenge::<SC>::DIMENSION;
+        if inst_opened_vals.permutation_local.len() != expected_perm_len
+            || inst_opened_vals.permutation_next.len() != expected_perm_len
+        {
+            return Err(VerificationError::InvalidProofShape);
+        }
     }
 
     // Check that the random commitments are/are not present depending on the ZK setting.

@@ -33,12 +33,16 @@ router.post('/burn', (req, res) => {
 async function settle(ch) {
   const live = require('../lib/partial-withdrawal-live');
   const walletL1 = require('../lib/wallet-l1');
+  // A validity candidate ends at the first pending block that applied a channel signature
+  // (hunt-2 T1-6), so each older channel block ahead of this burn is one candidate to publish
+  // before the payout can be anchored at the burn's own head. Bounded: every round finalizes one.
   let artifacts;
-  try { artifacts = await live.stagePayoutArtifacts(ch); }
-  catch (e) {
-    if (!/validity candidate pending L1 acknowledgement/.test(String(e.stderr || e.message || e))) throw e;
-    await walletL1.publish(ch, { prove: false });
-    artifacts = await live.stagePayoutArtifacts(ch);
+  for (let round = 0; ; round++) {
+    try { artifacts = await live.stagePayoutArtifacts(ch); break; }
+    catch (e) {
+      if (round >= 32 || !/validity candidate pending L1 acknowledgement/.test(String(e.stderr || e.message || e))) throw e;
+      await walletL1.publish(ch, { prove: false });
+    }
   }
   await walletL1.publish(ch, { prove: false });
   cli(ch, ['pw-finalize', RPC]);

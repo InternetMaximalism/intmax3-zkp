@@ -7,6 +7,7 @@ import {BlobKZGVerifierExt} from "../src/BlobKZGVerifier.sol";
 import {FixtureLib} from "../script/FixtureLib.sol";
 import {TestProofDaVerifier} from "./helpers/ProofDaTestHelper.sol";
 import {MockPinnedMleVerifierV2} from "./helpers/MockPinnedMleVerifierV2.sol";
+import {PostedHeads} from "./helpers/PostedHeads.sol";
 
 /// @title Cheap on-chain validation of the c2c block-hash chain (no proofs).
 /// @notice De-risks the Sepolia c2c run before spending 5x postBlock stakes: replays the exact
@@ -37,7 +38,8 @@ contract C2CBlockHashTest is Test {
             new MockPinnedMleVerifierV2(31337),
             genesis,
             0.1 ether,
-            0.001 ether
+            0.001 ether,
+            0
         );
         rollup.setKzgVerifier(BlobKZGVerifierExt(address(new TestProofDaVerifier())));
         rollup.setBlockProducer(poster, true); // permissioned posting
@@ -104,7 +106,19 @@ contract C2CBlockHashTest is Test {
             keyIds: keyIds
         });
         bytes32 pin = rollup.pendingChainsPin();
+        PostedHeads.Head memory postHead1 = PostedHeads.read(rollup);
+        // Read before `vm.prank`: the fixture's own head digest for this block (Immunefi #104962).
+        bytes32[] memory postHeads = PostedHeads.fromLifecycle(lc, base);
         vm.prank(poster);
-        rollup.postBlockAndSubmit{value: 1 ether}(sb, bytes32(0), 0, bytes32(0), pin);
+        rollup.postBlockAndSubmitWithHeads{value: 1 ether}(
+            sb,
+            postHeads,
+            bytes32(0),
+            0,
+            bytes32(0),
+            pin,
+            postHead1.number,
+            postHead1.chain
+        );
     }
 }

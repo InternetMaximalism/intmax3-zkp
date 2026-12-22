@@ -1,6 +1,7 @@
 //! The genesis backing deposit and the producer's journaled deposit must be the SAME instance.
 //!
-//! `settled_tx_chain` advances as `push(chain, deposit.nullifier())`, and `Deposit::nullifier()`
+//! `settled_tx_chain` advances as `push(chain, IMTD entry over deposit.nullifier(), token,
+//! amount)` (`settled_deposit_entry`, Immunefi #105989), and `Deposit::nullifier()`
 //! hashes `deposit_index` and `block_number` along with the payment fields. Two provers that agree
 //! on depositor/recipient/token/amount/aux but disagree on either number therefore produce
 //! different settle chains for one on-chain deposit — and
@@ -18,7 +19,11 @@
 //! rather than as an opaque "settle chain differs" at runtime.
 
 use intmax3_zkp::{
-    common::{balance_state::settled_tx_chain_push, deposit::Deposit, u63::U63},
+    common::{
+        balance_state::{settled_deposit_entry, settled_tx_chain_push},
+        deposit::Deposit,
+        u63::U63,
+    },
     ethereum_types::{
         address::Address, bytes32::Bytes32, u32limb_trait::U32LimbTrait as _, u256::U256,
     },
@@ -40,7 +45,7 @@ fn deposit_at(deposit_index: u64, block_number: u64) -> Deposit {
 }
 
 fn genesis_chain(deposit: &Deposit) -> Bytes32 {
-    settled_tx_chain_push(Bytes32::default(), deposit.nullifier())
+    settled_tx_chain_push(Bytes32::default(), settled_deposit_entry(deposit))
 }
 
 #[test]

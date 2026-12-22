@@ -57,6 +57,13 @@ function mergeSigs(stateAJson, stateBJson) {
   console.log('→ [CLI] init channel');
   cli('init', 'contribution.json', 'genesis_to_sign.json');
 
+  // hunt-2 T1-7: the wallet signs a genesis only for a deployment it was told to work on. This
+  // harness runs against the local devnet (chain 31337, where the Rollup address is not part of
+  // the deployment digest); override both for any other chain.
+  await W('setDeployment', {
+    chainId: process.env.INTMAX_L1_CHAIN_ID || '31337',
+    rollup: process.env.INTMAX_L1_ROLLUP || '0x' + '00'.repeat(20),
+  });
   console.log('→ [browser] sign genesis (slot 0)');
   writeJson('browser_sig.json', await W('signState', { slot: 0, stateJson: readJson('genesis_to_sign.json') }));
 

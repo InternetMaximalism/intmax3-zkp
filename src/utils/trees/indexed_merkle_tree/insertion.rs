@@ -1,4 +1,7 @@
-use crate::utils::trees::error::IndexedMerkleTreeError;
+use crate::utils::{
+    leafable_hasher::{LeafableHasher as _, PoseidonLeafableHasher},
+    trees::error::{IndexedMerkleTreeError, MerkleProofError},
+};
 use plonky2::{
     field::{extension::Extendable, types::Field},
     hash::hash_types::RichField,
@@ -37,6 +40,10 @@ pub struct IndexedInsertionProof {
     pub leaf_proof: IndexedMerkleProof,
     pub low_leaf_index: u64,
     pub prev_low_leaf: IndexedMerkleLeaf,
+    /// Opening, against the root before the insertion, of the occupied leaf at `index - 1`:
+    /// its hash and its Merkle path. See [`IndexedInsertionProof::get_new_root`].
+    pub prev_leaf_hash: PoseidonHashOut,
+    pub prev_leaf_proof: IndexedMerkleProof,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -46,6 +53,8 @@ pub struct IndexedInsertionProofTarget {
     pub leaf_proof: IndexedMerkleProofTarget,
     pub low_leaf_index: Target,
     pub prev_low_leaf: IndexedMerkleLeafTarget,
+    pub prev_leaf_hash: PoseidonHashOutTarget,
+    pub prev_leaf_proof: IndexedMerkleProofTarget,
 }
 
 impl IndexedMerkleTree {
@@ -64,7 +73,7 @@ impl IndexedMerkleTree {
             next_key: prev_low_leaf.next_key,
             value,
         };
-        self.0.update(low_index, new_low_leaf);
+        self.0.update(low_index, new_low_leaf)?;
         self.0.push(leaf);
         Ok(())
     }
@@ -89,7 +98,10 @@ impl IndexedMerkleTree {
             value,
         };
         let low_leaf_proof = self.0.prove(low_index);
-        self.0.update(low_index, new_low_leaf);
+        // The sentinel occupies index 0, so `index >= 1` and `index - 1` is the last leaf.
+        let prev_leaf_hash = self.0.get_leaf(index - 1).hash();
+        let prev_leaf_proof = self.0.prove(index - 1);
+        self.0.update(low_index, new_low_leaf)?;
         self.0.push(leaf);
         let leaf_proof = self.0.prove(index);
         Ok(IndexedInsertionProof {
@@ -98,6 +110,8 @@ impl IndexedMerkleTree {
             leaf_proof,
             low_leaf_index: low_index,
             prev_low_leaf,
+            prev_leaf_hash,
+            prev_leaf_proof,
         })
     }
 
@@ -108,9 +122,11 @@ impl IndexedMerkleTree {
         IndexedInsertionProof {
             index: 0,
             low_leaf_proof: dummy_proof.clone(),
-            leaf_proof: dummy_proof,
+            leaf_proof: dummy_proof.clone(),
             low_leaf_index: dummy_low_index,
             prev_low_leaf,
+            prev_leaf_hash: PoseidonHashOut::default(),
+            prev_leaf_proof: dummy_proof,
         }
     }
 }
@@ -123,9 +139,21 @@ impl IndexedInsertionProof {
             leaf_proof: IndexedMerkleProof::dummy(height),
             low_leaf_index: 0,
             prev_low_leaf: IndexedMerkleLeaf::default(),
+            prev_leaf_hash: PoseidonHashOut::default(),
+            prev_leaf_proof: IndexedMerkleProof::dummy(height),
         }
     }
 
+    /// The root after inserting `(key, value)` into the tree with root `prev_root`.
+    ///
+    /// APPEND ORDER: the new leaf must go to the first empty index. Besides "the leaf at `index`
+    /// is empty", the proof opens the leaf at `index - 1` and requires it occupied. A tree that
+    /// starts as the sentinel alone and only grows through this check keeps its occupied leaves
+    /// in a prefix `[0, n)`: an empty leaf at `index` gives `index >= n`, an occupied leaf at
+    /// `index - 1` gives `index <= n`, so `index == n` and the prefix becomes `[0, n + 1)`.
+    /// Without it a prover could insert at any empty index and reach a root that the
+    /// append-only client tree (`IndexedMerkleTree`) can never reproduce, which would leave the
+    /// owner of that state unable to build further insertion proofs.
     pub fn get_new_root(
         &self,
         key: U256,
@@ -163,6 +191,35 @@ impl IndexedInsertionProof {
             self.index,
             temp_root,
         )?;
+
+        let append_error = |reason: &str| {
+            IndexedMerkleTreeError::MerkleProofError(MerkleProofError::VerificationFailed(format!(
+                "insertion at index {} is not an append: {reason}",
+                self.index
+            )))
+        };
+        let prev_index = self
+            .index
+            .checked_sub(1)
+            .ok_or_else(|| append_error("index 0 holds the sentinel"))?;
+        if self.prev_leaf_hash == <IndexedMerkleLeaf as Leafable>::empty_leaf().hash() {
+            return Err(append_error("the leaf before it is empty"));
+        }
+        // `leaf_proof.verify` above bounded `index`, hence `prev_index`, by its own height.
+        if self.prev_leaf_proof.0.siblings.len() != self.leaf_proof.0.siblings.len() {
+            return Err(append_error("the opening before it has another height"));
+        }
+        let mut prev_leaf_root = self.prev_leaf_hash;
+        for (level, sibling) in self.prev_leaf_proof.0.siblings.iter().enumerate() {
+            prev_leaf_root = if (prev_index >> level) & 1 == 1 {
+                PoseidonLeafableHasher::two_to_one(*sibling, prev_leaf_root)
+            } else {
+                PoseidonLeafableHasher::two_to_one(prev_leaf_root, *sibling)
+            };
+        }
+        if prev_leaf_root != prev_root {
+            return Err(append_error("the leaf before it is not opened"));
+        }
 
         let leaf = IndexedMerkleLeaf {
             next_index: self.prev_low_leaf.next_index,
@@ -217,6 +274,8 @@ impl IndexedInsertionProofTarget {
             leaf_proof: IndexedMerkleProofTarget::new(builder, height),
             low_leaf_index: builder.add_virtual_target(),
             prev_low_leaf: IndexedMerkleLeafTarget::new(builder, is_checked),
+            prev_leaf_hash: PoseidonHashOutTarget::new(builder),
+            prev_leaf_proof: IndexedMerkleProofTarget::new(builder, height),
         }
     }
 
@@ -230,6 +289,8 @@ impl IndexedInsertionProofTarget {
             leaf_proof: IndexedMerkleProofTarget::constant(builder, &value.leaf_proof),
             low_leaf_index: builder.constant(F::from_canonical_u64(value.low_leaf_index)),
             prev_low_leaf: IndexedMerkleLeafTarget::constant(builder, &value.prev_low_leaf),
+            prev_leaf_hash: PoseidonHashOutTarget::constant(builder, value.prev_leaf_hash),
+            prev_leaf_proof: IndexedMerkleProofTarget::constant(builder, &value.prev_leaf_proof),
         }
     }
 
@@ -248,6 +309,10 @@ impl IndexedInsertionProofTarget {
         );
         self.prev_low_leaf
             .set_witness(witness, &value.prev_low_leaf);
+        self.prev_leaf_hash
+            .set_witness(witness, value.prev_leaf_hash);
+        self.prev_leaf_proof
+            .set_witness(witness, &value.prev_leaf_proof);
     }
 
     pub fn verify<
@@ -310,6 +375,27 @@ impl IndexedInsertionProofTarget {
         let empty_leaf = <IndexedMerkleLeafTarget as LeafableTarget>::empty_leaf(builder);
         self.leaf_proof
             .verify::<F, C, D>(builder, &empty_leaf, self.index, temp_root);
+
+        // APPEND ORDER (see the native `get_new_root`): the leaf at `index - 1` is occupied in
+        // `prev_root`. `index == 0` has no satisfying witness: `index - 1` wraps to `p - 1`,
+        // which `split_le` cannot decompose into `height` bits. Only the leaf hash is opened,
+        // "occupied" being "hashes differently from the empty leaf".
+        let one = builder.one();
+        let prev_index = builder.sub(self.index, one);
+        let prev_index_bits = builder.split_le(prev_index, self.prev_leaf_proof.0.height());
+        let mut prev_leaf_root = self.prev_leaf_hash;
+        for (bit, sibling) in prev_index_bits.iter().zip(&self.prev_leaf_proof.0.siblings) {
+            prev_leaf_root =
+                PoseidonHashOutTarget::two_to_one_swapped(builder, prev_leaf_root, *sibling, *bit);
+        }
+        prev_leaf_root.connect(builder, prev_root);
+        let empty_leaf_hash = PoseidonHashOutTarget::constant(
+            builder,
+            <IndexedMerkleLeaf as Leafable>::empty_leaf().hash(),
+        );
+        let prev_leaf_is_empty = self.prev_leaf_hash.is_equal(builder, &empty_leaf_hash);
+        builder.assert_zero(prev_leaf_is_empty.target);
+
         let leaf = IndexedMerkleLeafTarget {
             next_index: self.prev_low_leaf.next_index,
             key,
@@ -320,6 +406,11 @@ impl IndexedInsertionProofTarget {
             .get_root::<F, C, D>(builder, &leaf, self.index)
     }
 
+    /// Unlike [`Self::get_new_root`] this does NOT constrain append order (`prev_leaf_hash` /
+    /// `prev_leaf_proof` stay unconstrained). Use it only for a tree that lives inside one
+    /// proof and whose root is discarded, where the index of a leaf has no meaning (the
+    /// sig-cluster key distinctness chains). A tree whose root is carried in state must use
+    /// [`Self::get_new_root`].
     pub fn conditional_get_new_root<
         F: RichField + Extendable<D>,
         C: GenericConfig<D, F = F> + 'static,
@@ -555,5 +646,140 @@ mod tests {
             "re-inserting a key already in the tree must be UNPROVABLE in-circuit (A5 soundness): a \
              forged non-membership proof for a present key cannot satisfy the chained low-leaf verify"
         );
+    }
+
+    /// A proof that passes every check except append order: the new leaf goes to the empty
+    /// index `sparse_index` past the end of `tree`. `open_empty` picks what the prover claims
+    /// about the leaf before it: a true opening of the (empty) leaf at `sparse_index - 1`, or
+    /// the opening of the real last leaf presented for that index.
+    fn sparse_insertion_proof(
+        tree: &IndexedMerkleTree,
+        key: U256,
+        sparse_index: u64,
+        open_empty: bool,
+    ) -> super::IndexedInsertionProof {
+        use crate::utils::leafable::Leafable as _;
+        let low_index = tree.low_index(key).unwrap();
+        let prev_low_leaf = tree.0.get_leaf(low_index);
+        let low_leaf_proof = tree.0.prove(low_index);
+        let opened_index = if open_empty {
+            sparse_index - 1
+        } else {
+            tree.0.len() as u64 - 1
+        };
+        let prev_leaf_hash = tree.0.get_leaf(opened_index).hash();
+        let prev_leaf_proof = tree.0.prove(opened_index);
+        let mut after_low_leaf = tree.0.clone();
+        after_low_leaf
+            .update(
+                low_index,
+                super::IndexedMerkleLeaf {
+                    next_index: sparse_index,
+                    next_key: key,
+                    ..prev_low_leaf.clone()
+                },
+            )
+            .unwrap();
+        super::IndexedInsertionProof {
+            index: sparse_index,
+            low_leaf_proof,
+            leaf_proof: after_low_leaf.prove(sparse_index),
+            low_leaf_index: low_index,
+            prev_low_leaf,
+            prev_leaf_hash,
+            prev_leaf_proof,
+        }
+    }
+
+    /// Immunefi #108458: the native verifier accepts an insertion only at the first empty
+    /// index, from the first insertion (the leaf before it is the sentinel) onwards.
+    #[test]
+    fn test_sparse_index_insertion_is_rejected_natively() {
+        let height = 8;
+        let mut tree = IndexedMerkleTree::new(height);
+        for round in 0..3u32 {
+            let key = U256::from(1000 - round);
+            let prev_root = tree.get_root();
+            let len = tree.len() as u64;
+            for sparse_index in [len + 1, len + 2, 200] {
+                for open_empty in [true, false] {
+                    let sparse = sparse_insertion_proof(&tree, key, sparse_index, open_empty);
+                    assert!(
+                        sparse.get_new_root(key, 0, prev_root).is_err(),
+                        "insertion at {sparse_index} into a tree of {len} leaves must be refused"
+                    );
+                }
+            }
+            // The same construction at the append index is the honest proof.
+            let at_end = sparse_insertion_proof(&tree, key, len, false);
+            let appended_root = at_end.get_new_root(key, 0, prev_root).unwrap();
+            let honest = tree.prove_and_insert(key, 0).unwrap();
+            assert_eq!(honest.index, len);
+            honest.verify(key, 0, prev_root, tree.get_root()).unwrap();
+            assert_eq!(appended_root, tree.get_root());
+        }
+        // Index 0 always holds the sentinel.
+        let mut at_zero = sparse_insertion_proof(&tree, U256::from(5u32), tree.len() as u64, false);
+        at_zero.index = 0;
+        assert!(
+            at_zero
+                .get_new_root(U256::from(5u32), 0, tree.get_root())
+                .is_err()
+        );
+    }
+
+    /// Immunefi #108458, in circuit: `get_new_root` has no satisfying witness for a sparse
+    /// index, and proves the append.
+    #[cfg_attr(debug_assertions, ignore = "run with --release")]
+    #[test]
+    fn test_sparse_index_insertion_is_unprovable_in_circuit() {
+        use plonky2::plonk::circuit_data::CircuitConfig;
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let height = 8usize;
+        let mut builder = CircuitBuilder::<F, D>::new(CircuitConfig::standard_recursion_config());
+        let proof_t = IndexedInsertionProofTarget::new::<F, D>(&mut builder, height, true);
+        let key_t = U256Target::new(&mut builder, true);
+        let prev_root_t = PoseidonHashOutTarget::new(&mut builder);
+        let value_t = builder.zero();
+        let new_root_t = proof_t.get_new_root::<F, C, D>(&mut builder, key_t, value_t, prev_root_t);
+        builder.register_public_inputs(&new_root_t.to_vec());
+        let circuit = builder.build::<C>();
+
+        let mut tree = IndexedMerkleTree::new(height);
+        // First insertion (only the sentinel before it) and a later one.
+        for round in 0..2u32 {
+            let key = U256::from(1000 - round);
+            let prev_root = tree.get_root();
+            let len = tree.len() as u64;
+            let prove = |proof: &super::IndexedInsertionProof| {
+                let mut pw = PartialWitness::new();
+                proof_t.set_witness(&mut pw, proof);
+                key_t.set_witness(&mut pw, key);
+                prev_root_t.set_witness(&mut pw, prev_root);
+                catch_unwind(AssertUnwindSafe(|| circuit.prove(pw)))
+            };
+            for open_empty in [true, false] {
+                let sparse = sparse_insertion_proof(&tree, key, len + 1, open_empty);
+                let result = prove(&sparse);
+                assert!(
+                    result.is_err() || result.unwrap().is_err(),
+                    "insertion at {} into a tree of {len} leaves must be unprovable \
+                     (open_empty = {open_empty})",
+                    len + 1
+                );
+            }
+            let honest = tree.prove_and_insert(key, 0).unwrap();
+            let proof = prove(&honest).unwrap().expect("the append must prove");
+            assert_eq!(
+                proof.public_inputs,
+                tree.get_root()
+                    .to_u64_vec()
+                    .into_iter()
+                    .map(F::from_canonical_u64)
+                    .collect::<Vec<_>>()
+            );
+            circuit.verify(proof).unwrap();
+        }
     }
 }

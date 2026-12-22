@@ -230,6 +230,23 @@ where
         degree_bits,
     } = proof;
 
+    // VENDOR EDIT (Immunefi #105020, sibling shape freedoms): `degree_bits` is read from the
+    // proof. It counts the randomized trace, so a value below `is_zk()` would underflow the
+    // subtractions below, and a value that does not fit a shift would wrap. (A value beyond the
+    // field's two-adicity still panics in `natural_domain_for_degree`; callers that take
+    // proofs from untrusted parties pin the expected height before calling, as the Regev
+    // verifiers do.)
+    if *degree_bits < config.is_zk() || *degree_bits >= usize::BITS as usize {
+        return Err(VerificationError::InvalidProofShape);
+    }
+    // A hiding PCS appends its random codewords to every committed matrix except a
+    // preprocessed one, and its verifier pins the codeword count of every round it is handed
+    // because it cannot tell the two kinds of round apart. The combination is refused rather
+    // than verified under a layout the prover could choose.
+    if SC::Pcs::ZK && preprocessed_vk.is_some() {
+        return Err(VerificationError::InvalidProofShape);
+    }
+
     let pcs = config.pcs();
     let degree = 1 << degree_bits;
     let trace_domain = pcs.natural_domain_for_degree(degree);

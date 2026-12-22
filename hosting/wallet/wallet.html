@@ -108,7 +108,7 @@
 
 <script type="module">
 const $ = (id) => document.getElementById(id);
-const log = (m, cls='') => { const l=$('log'); l.innerHTML += `\n${cls?`[${cls}] `:''}${m}`; l.scrollTop = l.scrollHeight; };
+const log = (m, cls='') => { const l=$('log'); l.appendChild(document.createTextNode(`\n${cls?`[${cls}] `:''}${m}`)); l.scrollTop = l.scrollHeight; };
 const worker = new Worker('./wallet-worker.js', { type: 'module' });
 const buttons = ['btnKeygen','btnGenesis','btnSign','btnImport','btnBalance','btnSend','btnCosign','btnFinalize'];
 const setEnabled = (on) => buttons.forEach(b => { $(b).disabled = !on; });
@@ -153,6 +153,9 @@ $('btnGenesis').onclick = async () => {
   $('outGenesis').value = j;
 };
 $('btnSign').onclick = async () => {
+  // hunt-2 T1-7: this dev page signs genesis states of the LOCAL DEVNET deployment only (chain
+  // 31337; the Rollup address is not part of the deployment digest there).
+  await call('setDeployment', { chainId: 31337, rollup: '0x' + '00'.repeat(20) });
   const j = await call('signState', { slot: +$('signSlot').value, stateJson: $('inSignState').value });
   $('outSign').value = j;
 };

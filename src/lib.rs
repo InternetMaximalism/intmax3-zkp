@@ -9,6 +9,7 @@ pub mod block_producer;
 pub mod block_producer_service;
 pub mod channel_credit_safety;
 pub mod circuits;
+pub mod claim_delegation;
 pub mod close_funding;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod close_funding_publisher;
@@ -35,6 +36,12 @@ pub(crate) mod l1_signer_reservation;
 pub mod late_deposit;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod late_incoming;
+#[cfg(all(
+    test,
+    feature = "authenticated-tail-receive",
+    not(target_arch = "wasm32")
+))]
+mod late_incoming_signed_head_wallet_tests;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod live_balance_service;
 #[cfg(not(target_arch = "wasm32"))]

@@ -116,6 +116,8 @@ fn main() -> anyhow::Result<()> {
         deposit_salt: None,
         erc20_lane: None,
         burn_aux_data: Some(burn_aux),
+        // Fixtures live on the local devnet deployment (hunt-2 T1-7).
+        deployment: intmax3_zkp::common::channel::devnet_deployment(),
     };
     eprintln!(
         "[burn-wd] recipient (L1) = {}  aux_data = {}",

@@ -15,6 +15,7 @@ use intmax3_zkp::{
         validity::block_hash_chain::{
             block_chain_pis::BlockChainPublicInputs,
             block_hash_chain_processor::BlockHashChainProcessor,
+            posted_head::posted_block_hash_chain,
             validity_circuit::{ValidityCircuit, ValidityPublicInputs},
         },
     },
@@ -233,7 +234,18 @@ fn main() -> anyhow::Result<()> {
     // (prev_hash = genesis blockHashChainAt[0] = 0). This must equal
     // vpis.final_block_chain; if not, the emitter and the proof disagree and the
     // on-chain test would fail — we fail loud here instead.
-    let recomputed = block.hash_with_prev_hash(Bytes32::default())?;
+    //
+    // Immunefi #104962: a block that applies a member signature is sealed with the digest of
+    // the head its members signed (`posted_block_hash_chain`) and must be posted with that
+    // digest through `postBlockAndSubmitWithHeads`. This fixture's block is all-padding, so it
+    // carries no head digest and its chain value is the plain block hash; the consumer
+    // (`MleFinalizeE2E.t.sol`) posts it without a digest. Assert that rather than assume it.
+    let posted_head = generator.posted_head(block_number);
+    assert!(
+        posted_head.is_none() && block.key_ids.iter().all(|&key_id| key_id == 0),
+        "the e2e fixture block must not apply a member signature (it is posted without a head digest)"
+    );
+    let recomputed = posted_block_hash_chain(block, Bytes32::default(), posted_head)?;
     assert_eq!(
         recomputed.to_string(),
         vpis.final_block_chain.to_string(),

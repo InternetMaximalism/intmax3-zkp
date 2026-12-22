@@ -20,6 +20,7 @@ const { bootstrapTokenRegistry } = require('../common/token-registry');
 const log = require('../common/log');
 const alert = require('../common/alert');
 const { makeRuntime, makeLock } = require('./loop');
+const { importPendingInterCredits } = require('./inter-credit');
 
 const DEFAULT_COSIGNER_BODY_LIMIT = 1024 * 1024;
 const COSIGNER_ROUTE_RE = /^\/api\/v1\/channel\/(\d+)\/(cosign|cosign-refresh|inter-channel\/send|burn\/cosign|close\/claim|snapshot)$/;
@@ -28,9 +29,24 @@ function matchCosignerRoute(url) {
   return String(url || '').replace(/\?.*$/, '').match(COSIGNER_ROUTE_RE);
 }
 
+// H5-11: every POST route signs. A browser can send a cross-origin POST without a preflight only
+// with a "simple" content type (text/plain, form encodings), so requiring application/json keeps
+// a page open on the signer's host from reaching the loopback listener (the delegate daemon's rule).
+function jsonContentType(value) {
+  return /^application\/json(?:\s*;|$)/i.test(String(value || ''));
+}
+
 function isLoopbackHost(host) {
   const normalized = String(host || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
   return normalized === '127.0.0.1' || normalized === '::1' || normalized === 'localhost';
+}
+
+// Without a bearer token the listener is loopback-only and trusts whoever can reach it. A web
+// page whose name is re-pointed at 127.0.0.1 (DNS rebinding) reaches it too, as a same-origin
+// request, so the name the client used must itself be a loopback name.
+function loopbackRequest(req) {
+  const named = String(req.headers.host || '').trim().toLowerCase();
+  return isLoopbackHost(named.startsWith('[') ? named.replace(/\]:\d+$/, ']') : named.replace(/:\d+$/, ''));
 }
 
 function resolveHttpSecurity(cfg, env = process.env) {
@@ -232,8 +248,18 @@ async function main() {
       req.resume();
       return;
     }
+    if (!httpSecurity.bearerToken && !loopbackRequest(req)) {
+      res.writeHead(403).end(JSON.stringify({ error: 'forbidden host' }));
+      req.resume();
+      return;
+    }
     if (!bearerAuthorized(req.headers.authorization, httpSecurity.bearerToken)) {
       res.writeHead(401).end(JSON.stringify({ error: 'unauthorized' }));
+      req.resume();
+      return;
+    }
+    if (expectedMethod === 'POST' && !jsonContentType(req.headers['content-type'])) {
+      res.writeHead(415).end(JSON.stringify({ error: 'content-type must be application/json' }));
       req.resume();
       return;
     }
@@ -365,12 +391,21 @@ async function main() {
   // --- timer tick: derive settle_due / pw_finalize_due from tickets + on-chain deadlines ---
   async function tick() {
     if (!chainReadiness.isReady()) return;
-    for (const { runtime, lock, store } of runtimes.values()) {
+    for (const { runtime, lock, store, ch } of runtimes.values()) {
       if (store.get('chainSafetyHalt')) continue;
+      // Inter-channel credits addressed to this channel (hunt-2 T1-5): present each pending
+      // package to the CLI again; it signs only once it reads the source block as posted on L1.
+      await lock(() => importPendingInterCredits({ ch, cli, log }));
       const fw = store.findTicket((t) => t.type === 'full_withdrawal' && t.status === 'close_submitted_finalizable');
       if (fw) await lock(() => runtime.dispatch({ source: 'timer', kind: 'settle_due', closeIntentDigest: fw.params && fw.params.closeIntentDigest }));
       const pw = store.findTicket((t) => t.type === 'partial_withdrawal' && t.status === 'settle_finalizable');
       if (pw) await lock(() => runtime.dispatch({ source: 'timer', kind: 'pw_finalize_due', authDigest: pw.params && pw.params.authDigest }));
+      // A stale-close cancel the Manager deferred (CancelTooEarly, Immunefi #104920) is resumed at
+      // the L1 time it named, once, here: never by the chain watcher re-running the event.
+      const deferred = store.get('staleCloseDeferred');
+      if (deferred && Date.now() / 1000 >= Number(deferred.retryAt)) {
+        await lock(() => runtime.dispatch({ source: 'timer', kind: 'stale_close_due' }));
+      }
     }
   }
 
@@ -407,6 +442,7 @@ module.exports = {
   isLoopbackHost,
   resolveHttpSecurity,
   bearerAuthorized,
+  jsonContentType,
   propagateExistingChainSafetyHalt,
   createChainReadiness,
   startAfterInitialChainPoll,

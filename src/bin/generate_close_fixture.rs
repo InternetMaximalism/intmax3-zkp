@@ -38,7 +38,7 @@
 //!      `OutputManifest` shape `DeployCloseCli._readBackingMle` authenticates).
 //!
 //! SECURITY: every exported value is pulled PROGRAMMATICALLY from PROVED public inputs
-//! (`ChannelClosePublicInputs::from_u64_slice` over the 103 raw close limbs,
+//! (`ChannelClosePublicInputs::from_u64_slice` over the 111 raw close limbs,
 //! `CloseAssetBackingPublicInputs::from_pis` over the 34 raw backing limbs). Nothing is hardcoded.
 //! The generator additionally asserts the cross-bindings the contracts enforce (state root
 //! finalized-by-this-lifecycle, anchor == last block, token_funds_digest / settled_tx_chain equal
@@ -334,6 +334,8 @@ fn main() -> anyhow::Result<()> {
         deposit_salt: None,
         erc20_lane: None,
         burn_aux_data: None,
+        // Fixtures live on the local devnet deployment (hunt-2 T1-7).
+        deployment: intmax3_zkp::common::channel::devnet_deployment(),
     };
     eprintln!(
         "[close] Step 0b: build the close_ lifecycle (channel {CLOSE_FIXTURE_CHANNEL_ID}, deposit \
@@ -483,7 +485,7 @@ fn main() -> anyhow::Result<()> {
     );
 
     // -----------------------------------------------------------------------
-    // Step 2: reconstruct the 103-limb public inputs from the PROVED proof and decode them.
+    // Step 2: reconstruct the 111-limb public inputs from the PROVED proof and decode them.
     // The close circuit registers exactly `CHANNEL_CLOSE_PUBLIC_INPUTS_LEN` raw Goldilocks limbs
     // (see ChannelClosePublicInputsTarget::to_vec); these are what the on-chain verifier re-binds.
     // -----------------------------------------------------------------------
@@ -511,7 +513,7 @@ fn main() -> anyhow::Result<()> {
     // -----------------------------------------------------------------------
     // Step 3: wrap (WrapperCircuit) + MLE/WHIR commit-open + verify. Mirrors
     // generate_withdrawal_fixture.rs "Step 5" exactly. WrapperCircuit re-registers the inner PIs
-    // verbatim, so the wrapped proof's MLE `publicInputs` equal the 103 close limbs above.
+    // verbatim, so the wrapped proof's MLE `publicInputs` equal the 111 close limbs above.
     // -----------------------------------------------------------------------
     eprintln!("[close] Step 3: wrap + MLE (close proof)");
     let close_wrapped = close_wrapper.prove(&close_proof)?;

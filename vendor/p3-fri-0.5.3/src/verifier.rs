@@ -14,7 +14,7 @@ use thiserror::Error;
 
 use crate::{
     CommitPhaseProofStep, CommitmentWithOpeningPoints, FriFoldingStrategy, FriParameters, FriProof,
-    QueryProof,
+    QueryProof, compute_log_arity_for_round,
 };
 
 #[derive(Debug, Error)]
@@ -73,9 +73,71 @@ pub(crate) fn checked_log_global_max_height(
     Some(log_global_max_height)
 }
 
+/// VENDOR EDIT (Immunefi #105020, sibling shape freedom): the folding schedule an honest prover
+/// uses is a function of the input heights and the FRI parameters alone
+/// (`prover::commit_phase` calls [`compute_log_arity_for_round`] with exactly these arguments),
+/// so the verifier recomputes it and requires the proof to carry that schedule instead of
+/// accepting any schedule that happens to sum to the right height.
+///
+/// `input_log_heights` are the distinct LDE log-heights of the opened matrices, tallest first.
+/// Returns `None` when no schedule exists for them (a zero maximum arity, or a matrix that is
+/// never reached by the folding).
+pub(crate) fn canonical_log_arities(
+    input_log_heights: &[usize],
+    log_final_height: usize,
+    max_log_arity: usize,
+) -> Option<Vec<usize>> {
+    let mut heights = input_log_heights.iter().copied().peekable();
+    let mut log_current_height = heights.next()?;
+    let mut log_arities = Vec::new();
+    while log_current_height > log_final_height {
+        let next_input_log_height = heights.peek().copied();
+        if next_input_log_height.is_some_and(|next| next >= log_current_height) {
+            return None;
+        }
+        let log_arity = compute_log_arity_for_round(
+            log_current_height,
+            next_input_log_height,
+            log_final_height,
+            max_log_arity,
+        );
+        if log_arity == 0 {
+            return None;
+        }
+        log_arities.push(log_arity);
+        log_current_height -= log_arity;
+        // The input at the new height, if any, is rolled in here (as in `verify_query`).
+        let _ = heights.next_if_eq(&log_current_height);
+    }
+    // Every input must have been rolled in on the way down.
+    heights.next().is_none().then_some(log_arities)
+}
+
 #[cfg(test)]
 mod schedule_tests {
-    use super::checked_log_global_max_height;
+    use alloc::vec;
+
+    use super::{canonical_log_arities, checked_log_global_max_height};
+
+    /// Immunefi #105020 (sibling shape freedom): the schedule is fixed by the input heights.
+    #[test]
+    fn canonical_schedule_matches_the_prover_rule() {
+        // One input of LDE height 2^13, blowup 2, final poly of length 1, maximum arity 16:
+        // 13 - 2 = 11 bits to fold = 4 + 4 + 3.
+        assert_eq!(canonical_log_arities(&[13], 2, 4), Some(vec![4, 4, 3]));
+        // A second, smaller input forces a commitment at its own height.
+        assert_eq!(canonical_log_arities(&[13, 11], 2, 4), Some(vec![2, 4, 4, 1]));
+        // Binary folding.
+        assert_eq!(canonical_log_arities(&[6], 2, 1), Some(vec![1; 4]));
+        // An input already at the final height needs no folding round.
+        assert_eq!(canonical_log_arities(&[2], 2, 4), Some(vec![]));
+        // No schedule: zero maximum arity, unsorted heights, an input below the final height,
+        // no input at all.
+        assert_eq!(canonical_log_arities(&[13], 2, 0), None);
+        assert_eq!(canonical_log_arities(&[11, 13], 2, 4), None);
+        assert_eq!(canonical_log_arities(&[13, 1], 2, 4), None);
+        assert_eq!(canonical_log_arities(&[], 2, 4), None);
+    }
 
     #[test]
     fn schedule_bounds_refuse_oversized_zero_and_overflowing_arities() {
@@ -184,6 +246,34 @@ where
         Val::TWO_ADICITY,
     )
     .ok_or(FriError::InvalidProofShape)?;
+
+    // VENDOR EDIT (Immunefi #105020, sibling shape freedom): pin the whole schedule, not only
+    // its sum. The input heights come from the verifier's own domains; a domain that does not
+    // fit the field (the height is proof-derived in the callers that do not pin it) is a
+    // malformed proof, not a reason to reach `two_adic_generator` with it.
+    let mut input_log_heights = Vec::new();
+    for (_, mats) in commitments_with_opening_points {
+        for (domain, _) in mats {
+            let log_height = log2_strict_usize(domain.size())
+                .checked_add(params.log_blowup)
+                .filter(|&log_height| log_height <= Val::TWO_ADICITY)
+                .ok_or(FriError::InvalidProofShape)?;
+            input_log_heights.push(log_height);
+        }
+    }
+    input_log_heights.sort_unstable_by(|a, b| b.cmp(a));
+    input_log_heights.dedup();
+    if input_log_heights.first() != Some(&log_global_max_height)
+        || canonical_log_arities(
+            &input_log_heights,
+            params.log_blowup + params.log_final_poly_len,
+            params.max_log_arity,
+        )
+        .as_ref()
+            != Some(&log_arities)
+    {
+        return Err(FriError::InvalidProofShape);
+    }
 
     if proof.commit_pow_witnesses.len() != proof.commit_phase_commits.len() {
         return Err(FriError::InvalidProofShape);
@@ -509,15 +599,39 @@ where
             .iter()
             .map(|(domain, _)| domain.size() << params.log_blowup)
             .collect_vec();
-        let batch_dims = batch_heights
-            .iter()
-            // TODO: MMCS doesn't really need width; we put 0 for now.
-            .map(|&height| Dimensions { width: 0, height })
-            .collect_vec();
+        // VENDOR EDIT (Immunefi #105020): the width of every committed matrix is part of the
+        // statement, namely the number of values the caller expects at each opening point.
+        // Upstream passed `width: 0` here ("MMCS doesn't really need width") and only compared
+        // the opened row with the claimed evaluations, which let the two prover-supplied
+        // vectors agree on any width. The width is now taken from the verifier's own claim,
+        // handed to the MMCS (which enforces it against the opened row) and re-checked below.
+        // A matrix that is opened at no point, or at points with different numbers of values,
+        // has no well-defined width and is refused.
+        let batch_dims = zip_eq(mats, &batch_heights, FriError::InvalidProofShape)?
+            .map(|((_, points_and_values), &height)| {
+                let width = points_and_values.first().map(|(_, values)| values.len())?;
+                points_and_values
+                    .iter()
+                    .all(|(_, values)| values.len() == width)
+                    .then_some(Dimensions { width, height })
+            })
+            .collect::<Option<Vec<_>>>()
+            .ok_or(FriError::InvalidProofShape)?;
+        if batch_opening.opened_values.len() != batch_dims.len()
+            || zip_eq(
+                &batch_opening.opened_values,
+                &batch_dims,
+                FriError::InvalidProofShape,
+            )?
+            .any(|(row, dims)| row.len() != dims.width)
+        {
+            return Err(FriError::InvalidProofShape);
+        }
 
         // If the maximum height of the batch is smaller than the global max height,
         // we need to correct the index by right shifting it.
         // If the batch is empty, we set the index to 0.
+        // (`verify_fri` checked that no matrix is taller than `log_global_max_height`.)
         let reduced_index = batch_heights
             .iter()
             .max()

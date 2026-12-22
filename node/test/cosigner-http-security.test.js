@@ -7,6 +7,7 @@ const {
   isLoopbackHost,
   resolveHttpSecurity,
   bearerAuthorized,
+  jsonContentType,
   DEFAULT_COSIGNER_BODY_LIMIT,
 } = require('../cosigner');
 const { actionIdFrom, actionFile } = require('../cosigner/branches/cosign');
@@ -78,3 +79,27 @@ test('ApiClient sends the configured co-signer bearer without putting it in the 
   }
 });
 
+
+// hunt-3 H5-11: a "simple" cross-origin POST (no preflight) must not reach a signing route.
+test('the co-signer accepts a POST only as application/json, and its own client sends that', async () => {
+  for (const ok of ['application/json', 'application/json; charset=utf-8', 'APPLICATION/JSON']) assert.equal(jsonContentType(ok), true, ok);
+  for (const no of [undefined, '', 'text/plain', 'application/x-www-form-urlencoded', 'multipart/form-data; boundary=x', 'application/jsonp', 'text/plain; application/json']) {
+    assert.equal(jsonContentType(no), false, String(no));
+  }
+  const source = require('node:fs').readFileSync(require.resolve('../cosigner/index.js'), 'utf8');
+  const auth = source.indexOf("res.writeHead(401).end(JSON.stringify({ error: 'unauthorized' }))");
+  const gate = source.indexOf("if (expectedMethod === 'POST' && !jsonContentType(req.headers['content-type'])) {");
+  const read = source.indexOf("req.on('data'");
+  assert.ok(auth > 0 && gate > auth && read > gate, 'checked before any body byte is read');
+  assert.match(source.slice(gate, gate + 200), /res\.writeHead\(415\)/);
+  const oldFetch = global.fetch;
+  let headers;
+  global.fetch = async (_url, options) => { headers = options.headers; return { ok: true, status: 200, text: async () => '{}' }; };
+  try {
+    const client = new ApiClient({ baseUrl: 'http://127.0.0.1:8200', maxRetries: 0 });
+    for (const send of [() => client.cosign(7, { a: 1 }), () => client.cosignRefresh(7, { a: 1 }), () => client.interChannelSend(7, { a: 1 }), () => client.burnCosign(7, { a: 1 }), () => client.closeClaim(7, { a: 1 })]) {
+      await send();
+      assert.equal(jsonContentType(headers['content-type']), true);
+    }
+  } finally { global.fetch = oldFetch; }
+});

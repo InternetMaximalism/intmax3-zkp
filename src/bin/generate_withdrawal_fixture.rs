@@ -122,6 +122,8 @@ fn main() -> anyhow::Result<()> {
         deposit_salt: None,
         erc20_lane: None,
         burn_aux_data: None,
+        // Fixtures live on the local devnet deployment (hunt-2 T1-7).
+        deployment: intmax3_zkp::common::channel::devnet_deployment(),
     };
     if let Some(d) = params.depositor {
         eprintln!("[wd] depositor = {}", d.to_string());

@@ -27,7 +27,9 @@ use intmax3_zkp::{
     ethereum_types::{bytes32::Bytes32, u32limb_trait::U32LimbTrait as _, u256::U256},
     utils::trees::{
         incremental_merkle_tree::IncrementalMerkleTree,
-        indexed_merkle_tree::{insertion::IndexedInsertionProof, leaf::IndexedMerkleLeaf},
+        indexed_merkle_tree::{
+            IndexedMerkleProof, insertion::IndexedInsertionProof, leaf::IndexedMerkleLeaf,
+        },
     },
 };
 
@@ -108,6 +110,8 @@ fn regression_duplicate_nullifier_insertion_blocked() {
         leaf_proof: malicious_leaf_proof,
         low_leaf_index: bogus_low_leaf_index,
         prev_low_leaf: pseudo_sentinel,
+        prev_leaf_hash: intmax3_zkp::utils::leafable::Leafable::hash(&leaf_for_n1),
+        prev_leaf_proof: legit_tree.prove(1),
     };
 
     // ---- Phase C: Assert the native check REJECTS the malicious proof.
@@ -153,6 +157,8 @@ fn regression_duplicate_nullifier_insertion_blocked() {
         leaf_proof: adapted_leaf_proof,
         low_leaf_index: bogus_low_leaf_index,
         prev_low_leaf: adapted_pseudo_sentinel,
+        prev_leaf_hash: intmax3_zkp::utils::leafable::Leafable::hash(&leaf_for_n1),
+        prev_leaf_proof: legit_tree.prove(1),
     };
     let adapted_outcome = adapted_proof.get_new_root(n1_key, 0, root_after_legit);
     assert!(
@@ -231,6 +237,8 @@ fn regression_duplicate_insertion_blocked_for_any_nonzero_key() {
                 leaf_proof,
                 low_leaf_index: low_empty,
                 prev_low_leaf: IndexedMerkleLeaf::default(),
+                prev_leaf_hash: Default::default(),
+                prev_leaf_proof: IndexedMerkleProof::dummy(NULLIFIER_TREE_HEIGHT),
             };
             let outcome = proof.get_new_root(k, 0, root);
             assert!(

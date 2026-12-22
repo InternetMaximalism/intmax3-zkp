@@ -100,10 +100,25 @@ async function join(user) {
   wallet.keygen(read('seed-' + user));
   const contribution = await once('join-input-' + user, async () => wallet.genesisContribution('0', u.address));
   const t0 = Date.now();
-  await once('join-' + user, () => api(u.ch, '/api/init', contribution));
+  // J1-05: off the devnet a join carries the exit address's personal_sign over the join text
+  // (anvil signs for its unlocked dev accounts, as a browser wallet does for the user).
+  // The proof names this site and its time and expires after ten minutes: made with the join.
+  await once('join-' + user, async () => {
+    const { joinProofMessage } = require('../../../node/common/wallet-join-identity');
+    const issued = Math.floor(Date.now() / 1000);
+    const message = joinProofMessage({ chainId: Number(cast('chain-id')), rollup: (await api(u.ch, '/api/deployment')).rollup, channel: u.ch, pkG: contribution.pkG,
+      recipient: u.address, site: new URL(base).host, issued });
+    const signature = JSON.parse(cast('rpc', 'personal_sign', '0x' + Buffer.from(message, 'utf8').toString('hex'), u.address));
+    return api(u.ch, '/api/init', { ...contribution, joinProof: { signature, issued } });
+  });
   const report = await load(user);
   log(`join ${user} -> ch${u.ch} slot ${report.slot} (${((Date.now() - t0) / 1000).toFixed(1)}s)`);
   return report;
+}
+
+// msg.value of a native deposit: the amount plus the rollup's non-refundable `depositFee()`.
+function depositValue(rollup, amount) {
+  return String(BigInt(amount) + BigInt(cast('call', rollup, 'depositFee()(uint256)').split(/\s+/)[0]));
 }
 
 async function deposit(user, amount, tag) {
@@ -112,7 +127,7 @@ async function deposit(user, amount, tag) {
   const info = await api(u.ch, '/api/deposit-info');
   if (Number(info.chainId) !== Number(cast('chain-id'))) throw Error('deposit-info chainId differs from the chain');
   const tx = await once(tag + '-tx', async () => JSON.parse(cast('send', info.rollup, 'deposit(bytes32,uint32,uint256,bytes32)',
-    info.depositRecipient, '0', amount, '0x' + '00'.repeat(32), '--value', amount, '--unlocked', '--from', u.address, '--json')));
+    info.depositRecipient, '0', amount, '0x' + '00'.repeat(32), '--value', depositValue(info.rollup, amount), '--unlocked', '--from', u.address, '--json')));
   if (tx.status !== '0x1') throw Error(`${tag}: L1 deposit reverted`);
   await once(tag + '-ticket', () => api(u.ch, '/api/ticket/deposit', { amount, depositor: u.address, txHash: tx.transactionHash, recipientSlot: report.slot, tokenIndex: 0 }).catch(e => ({ ticketError: e.message })));
   const t0 = Date.now();
@@ -135,7 +150,7 @@ async function deposit(user, amount, tag) {
 async function depositWithoutImport(from, recipient, amount, tag) {
   const info = await api(7, '/api/deposit-info');
   const tx = await once(tag + '-tx', async () => JSON.parse(cast('send', info.rollup, 'deposit(bytes32,uint32,uint256,bytes32)',
-    recipient, '0', amount, '0x' + '00'.repeat(32), '--value', amount, '--unlocked', '--from', from, '--json')));
+    recipient, '0', amount, '0x' + '00'.repeat(32), '--value', depositValue(info.rollup, amount), '--unlocked', '--from', from, '--json')));
   if (tx.status !== '0x1') throw Error(`${tag}: L1 deposit reverted`);
   log(`deposit ${tag}: ${amount} to ${recipient.slice(0, 10)}… from ${from.slice(0, 10)}… (no import request)`);
   return tx.transactionHash;
@@ -261,6 +276,19 @@ async function sendInter(from, to, amount, tag) {
   });
   const t0 = Date.now();
   await once(tag + '-result', () => untilBacked(() => api(f.ch, '/api/inter/send', payload), `send ${tag}`));
+  // Since 2026-12-18 the send returns once the SOURCE debit is durable; the destination imports
+  // the credit only after the source block is posted on L1 (minutes here). Everything below is
+  // about the destination, so wait for the import first.
+  await once(tag + '-imported', async () => {
+    const txHash = payload.transferDescriptor.txHash;
+    const deadline = Date.now() + 40 * 60 * 1000;
+    for (;;) {
+      const pending = await api(t.ch, '/api/inter/pending');
+      if (!(pending.incomingCredits || []).some(c => c.txHash === txHash)) return { at: Date.now() };
+      if (Date.now() > deadline) throw Error(`send ${tag}: credit ${txHash} was not imported by channel ${t.ch} within 40 min (is the source block posted?)`);
+      await sleep(5000);
+    }
+  });
   // A repeated delivery of the same transfer must not credit twice (checked once, right after it
   // landed: a resumed run may meet the channel paused by a later withdrawal).
   await once(tag + '-replayed', async () => {
@@ -311,6 +339,9 @@ async function restartRelay() {
   log('relay', JSON.stringify(health));
   if (health.capabilities.deposit !== true) throw Error('the relay offers no deposits on a verified rollup: ' + health.unavailable.deposit);
   await wallet.initialize();
+  // hunt-3 H1-C3: bind the wallet session to the deployment (this chain, the relay's rollup)
+  // before it imports any head, as wallet-live.html does.
+  wallet.setDeployment({ chainId: cast('chain-id'), rollup: (await api(7, '/api/deployment')).rollup });
 
   // Users join operator-bootstrapped, settlement-ACTIVE channels (none creates one).
   await join('A');

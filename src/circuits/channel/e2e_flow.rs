@@ -136,18 +136,116 @@ impl ChannelProofVerifier for StructuralTransportVerifier {
 /// A member's SPHINCS+ pubkey hash, deterministic in (channel_id, member value). One key per
 /// member: this IS the member identity (no KeyId/UserId).
 fn user(channel_id: ChannelId, value: u64) -> Bytes32 {
-    let ch = channel_id.as_u64() as u32;
-    Bytes32::from_u32_slice(&[
-        0xdead_0000 ^ ch,
-        value as u32,
-        ch,
-        value as u32 + 1,
-        ch + 1,
-        value as u32 + 2,
-        ch + 2,
-        value as u32 + 3,
-    ])
-    .unwrap()
+    member_keys(channel_id, value).pk_g()
+}
+
+/// The full key set behind `user(channel_id, value)`: a real Falcon identity (so a channel head
+/// can carry real N-of-N signatures), a hash-signature key (the sender signature of an
+/// inter-channel tx) — deterministic in `(channel_id, value)` and generated once.
+fn member_keys(
+    channel_id: ChannelId,
+    value: u64,
+) -> std::sync::Arc<crate::wallet_core::MemberKeys> {
+    static KEYS: OnceLock<
+        std::sync::Mutex<
+            std::collections::HashMap<(u64, u64), std::sync::Arc<crate::wallet_core::MemberKeys>>,
+        >,
+    > = OnceLock::new();
+    let mut keys = KEYS.get_or_init(Default::default).lock().unwrap();
+    keys.entry((channel_id.as_u64(), value))
+        .or_insert_with(|| {
+            let mut rng = rand010::rngs::StdRng::seed_from_u64(
+                0x6b65_7900_0000_0000 ^ (channel_id.as_u64() << 32) ^ value,
+            );
+            std::sync::Arc::new(crate::wallet_core::MemberKeys::generate(&mut rng))
+        })
+        .clone()
+}
+
+/// Anchor the record's `member_pubkeys_root` to its members' real `(pk_g, pk_b, regev_pk)`
+/// leaves and return the `pk_b` list in slot order (`InterChannelSendUpdateWitness::
+/// member_pk_bs`). `member_values[slot]` is the `user(...)` value of the slot.
+fn anchor_member_root(
+    record: &mut ChannelRecord,
+    member_values: [u64; E2E_ACTIVE],
+    pks: &[RegevPk],
+) -> Vec<Bytes32> {
+    let members: Vec<crate::wallet_core::MemberInfo> = (0..E2E_ACTIVE)
+        .map(|slot| crate::wallet_core::MemberInfo {
+            slot: slot as u32,
+            pk_g: record.member_pk_gs[slot],
+            pk_b: member_keys(record.channel_id, member_values[slot]).pk_b(),
+            regev_pk: pks[slot].clone(),
+        })
+        .collect();
+    record.member_pubkeys_root = crate::wallet_core::member_pubkeys_root(record, &members).unwrap();
+    members.iter().map(|member| member.pk_b).collect()
+}
+
+/// Replace the structural placeholders of `state` with the members' REAL Falcon signatures.
+fn sign_head(state: &mut ChannelState, member_values: [u64; E2E_ACTIVE]) {
+    state.member_signatures = (0..E2E_ACTIVE)
+        .map(|slot| {
+            crate::wallet_core::sign_state(
+                &member_keys(state.channel_id, member_values[slot]),
+                slot as u8,
+                state,
+            )
+            .unwrap()
+        })
+        .collect();
+}
+
+/// The canonical base transfer of a C2C descriptor in this module (token 0, zero salt), its
+/// commitment, the root of its 1-leaf `TxV2` tree at base nonce 1 and the leaf's inclusion.
+fn c2c_tx_tree(
+    source: ChannelId,
+    destination: ChannelId,
+    tx_leaf: Bytes32,
+    amount: u64,
+) -> (
+    Bytes32,
+    Bytes32,
+    crate::common::trees::tx_v2_tree::TxV2MerkleProof,
+) {
+    let transfer = crate::common::transfer::Transfer {
+        recipient: crate::circuits::balance::common::recipient::calculate_recipient_from_user_id(
+            destination,
+            crate::common::salt::Salt::default(),
+        ),
+        token_index: 0,
+        amount: u256_from_u64(amount),
+        aux_data: tx_leaf,
+    };
+    let (_tx_v2, tree) = crate::wallet_core::inter_channel_tx_v2(source, &transfer, 1);
+    (
+        Bytes32::from(transfer.poseidon_hash()),
+        Bytes32::from(tree.get_root()),
+        tree.prove(source.as_u64()),
+    )
+}
+
+/// Sign the inter-channel tx as its sender (detail2 §P-2).
+fn sign_as_sender(tx: &mut InterChannelTx, sender_value: u64) {
+    let keys = member_keys(tx.source_channel_id, sender_value);
+    tx.sender_pk_b = keys.pk_b();
+    tx.sender_hash_sig =
+        crate::wallet_core::sign_channel_tx_sender(&keys, &tx.signing_digest(), LEVEL).unwrap();
+}
+
+/// The append of `leaf` at position 0 of an empty settled-tx accumulator: `(next root, proof)`.
+fn first_accumulator_append(
+    leaf: Bytes32,
+) -> (
+    Bytes32,
+    crate::circuits::channel::state_update_verifier::AccumulatorAppendProof,
+) {
+    let mut tree = crate::wallet_core::default_settled_tx_accumulator();
+    tree.push(leaf);
+    (
+        Bytes32::from(tree.get_root()),
+        crate::circuits::channel::state_update_verifier::AccumulatorAppendProof::open(&tree, 0),
+    )
 }
 
 fn bytes32_word(word: u32) -> Bytes32 {
@@ -263,7 +361,9 @@ fn genesis_state(
                     .collect::<Vec<_>>(),
             ),
             settled_tx_chain: Bytes32::default(),
-            settled_tx_accumulator_root: Bytes32::default(),
+            settled_tx_accumulator_root: Bytes32::from(
+                crate::wallet_core::default_settled_tx_accumulator().get_root(),
+            ),
             state_version: 0,
             pending_adds: BalanceState::pad_pending_adds_token0(&[0; E2E_ACTIVE]),
             token_registry: BalanceState::single_token_registry(0),
@@ -273,11 +373,45 @@ fn genesis_state(
         shared_native_nullifier_root: nullifier_root,
         unallocated_confirmed_incoming: U256::zero(),
         prev_digest: Bytes32::default(),
+        deployment: crate::common::channel::devnet_deployment(),
         digest: Bytes32::default(),
         member_signatures: signatures_for(record),
     }
     .with_computed_digest();
     (state, [w0, w1, w2])
+}
+
+/// The settled-tx-chain entries of one canonical C2C transfer (token 0, zero transfer salt, base
+/// nonce 1, as every descriptor in this module): `(the source's IMTS entry, the destination's
+/// IMTR entry)`. Rebuilt here from the base-layer objects, independently of
+/// `InterChannelTx::settled_send_entry` / `settled_receive_entry`, which the gates under test
+/// call (Immunefi #105989 / #106841).
+fn c2c_chain_entries(
+    source: ChannelId,
+    destination: ChannelId,
+    tx_leaf: Bytes32,
+    amount: u64,
+) -> (Bytes32, Bytes32) {
+    use crate::{
+        circuits::balance::common::recipient::calculate_recipient_from_user_id,
+        common::{
+            balance_state::{settled_receive_entry, settled_send_entry_for_transfers},
+            transfer::{SettledTransfer, Transfer},
+        },
+    };
+    let transfer = Transfer {
+        recipient: calculate_recipient_from_user_id(
+            destination,
+            crate::common::salt::Salt::default(),
+        ),
+        token_index: 0,
+        amount: u256_from_u64(amount),
+        aux_data: tx_leaf,
+    };
+    (
+        settled_send_entry_for_transfers(&[transfer.clone()], 1),
+        settled_receive_entry(&SettledTransfer::new(transfer, source, 0, 1)),
+    )
 }
 
 fn u256_from_u64(value: u64) -> U256 {
@@ -320,12 +454,13 @@ fn build_flow() -> FlowFixture {
     let (a_pk1, a_sk1) = channel_keygen(&mut rng);
     let (a_pk2, a_sk2) = channel_keygen(&mut rng);
     let a_pks = pad_pks(&[a_pk0, a_pk1, a_pk2]);
-    let sender_record = channel_record(
+    let mut sender_record = channel_record(
         a_id,
         0,
         [user(a_id, 10), user(a_id, 11), user(a_id, 12)],
         crate::regev::channel_regev_pk_root(&a_pks),
     );
+    let a_pk_bs = anchor_member_root(&mut sender_record, [10, 11, 12], &a_pks);
 
     // Channel B: dave (key 21, slot 0), erin (key 22, slot 1), frank (key 23, slot 2).
     let (b_pk0, b_sk0) = channel_keygen(&mut rng);
@@ -389,7 +524,7 @@ fn build_flow() -> FlowFixture {
             // B-1b: recipients are carried UNCHANGED across a transition.
             recipients: a0.balance_state.recipients.clone(),
             settled_tx_chain: a0.balance_state.settled_tx_chain,
-            settled_tx_accumulator_root: Bytes32::default(),
+            settled_tx_accumulator_root: a0.balance_state.settled_tx_accumulator_root,
             state_version: 1,
             pending_adds: BalanceState::pad_pending_adds_token0(&[0, 1, 0]),
             token_registry: BalanceState::single_token_registry(0),
@@ -456,9 +591,15 @@ fn build_flow() -> FlowFixture {
         Bytes32::from(b_pks[0].poseidon_digest()),
         receiver_delta.0.digest(),
     );
-    let tx_tree_root = bytes32_word(301);
+    // H2 is the root of the canonical 1-leaf TxV2 tree of this transfer.
+    let (transfer_commitment, tx_tree_root, tx_v2_merkle_proof) =
+        c2c_tx_tree(a_id, b_id, tx_leaf, INTER_CHANNEL_AMOUNT);
+    let tx_hash =
+        crate::common::channel::inter_channel_tx_hash(a_id, b_id, 0, tx_tree_root, tx_leaf);
+    let (a2_accumulator_root, a2_accumulator_append) = first_accumulator_append(tx_hash);
+    let (send_entry, receive_entry) = c2c_chain_entries(a_id, b_id, tx_leaf, INTER_CHANNEL_AMOUNT);
 
-    let a2 = ChannelState {
+    let mut a2 = ChannelState {
         epoch: 3,
         small_block_number: 1,
         channel_fund: ChannelFund {
@@ -479,8 +620,8 @@ fn build_flow() -> FlowFixture {
             regev_pk_digests: a1.balance_state.regev_pk_digests.clone(),
             // B-1b: recipients are carried UNCHANGED across a transition.
             recipients: a1.balance_state.recipients.clone(),
-            settled_tx_chain: settled_tx_chain_push(a1.balance_state.settled_tx_chain, tx_leaf),
-            settled_tx_accumulator_root: Bytes32::default(),
+            settled_tx_chain: settled_tx_chain_push(a1.balance_state.settled_tx_chain, send_entry),
+            settled_tx_accumulator_root: a2_accumulator_root,
             state_version: 2,
             pending_adds: a1.balance_state.pending_adds.clone(),
             token_registry: BalanceState::single_token_registry(0),
@@ -493,6 +634,9 @@ fn build_flow() -> FlowFixture {
         ..a1.clone()
     }
     .with_computed_digest();
+    // The source head carries its members' REAL signatures: the destination's import and
+    // bundle witnesses verify them N-of-N.
+    sign_head(&mut a2, [10, 11, 12]);
 
     let signed_small_block = SignedSmallBlock {
         message: SmallBlockRootMessage {
@@ -513,7 +657,7 @@ fn build_flow() -> FlowFixture {
         confirmation_proof: vec![],
     };
     let transport = transport_envelope();
-    let inter_channel_tx = InterChannelTx {
+    let mut inter_channel_tx = InterChannelTx {
         tx_inclusion_proof: MerkleInclusionProof::default(),
         signed_small_block,
         sender_delta_ct: sender_delta.0.clone(),
@@ -526,14 +670,8 @@ fn build_flow() -> FlowFixture {
         seal: Bytes32::default(),
         // TM-16: the REAL token-bearing tx_hash (the witnesses now refuse a descriptor whose
         // carried hash is not the recompute over its own fields).
-        tx_hash: crate::common::channel::inter_channel_tx_hash(
-            a_id,
-            b_id,
-            0,
-            tx_tree_root,
-            tx_leaf,
-        ),
-        intmax_transfer_commitment: bytes32_word(503),
+        tx_hash,
+        intmax_transfer_commitment: transfer_commitment,
         recipient_memo: vec![],
         receiver_deltas: vec![ReceiverBalanceDelta {
             receiver_pk_g: user(b_id, 21),
@@ -545,15 +683,20 @@ fn build_flow() -> FlowFixture {
         sender_hash_sig: Vec::new(),
         sender_pk_b: Bytes32::default(),
     };
+    sign_as_sender(&mut inter_channel_tx, 10);
     let send = InterChannelSendUpdateWitness {
         channel_record: sender_record,
         regev_pks: a_pks.clone(),
         destination_recipient_pk: b_pks[0].clone(),
         prev_state: a1,
-        next_state: a2,
+        next_state: a2.clone(),
         inter_channel_tx: inter_channel_tx.clone(),
         amount: INTER_CHANNEL_AMOUNT,
         transport_proof: transport.clone(),
+        member_pk_bs: a_pk_bs,
+        aggregate_manifest: None,
+        foreign_members: Vec::new(),
+        accumulator_append: a2_accumulator_append,
     };
 
     // -- step (c): fund import on channel B (confirmed incoming; balances untouched) ----------
@@ -565,7 +708,7 @@ fn build_flow() -> FlowFixture {
     ));
     let incoming_proof = incoming_tree.prove(0);
     let pending_root = Bytes32::from(incoming_tree.get_root());
-    incoming_tree.update(0, inter_channel_tx.tx_hash);
+    incoming_tree.update(0, inter_channel_tx.tx_hash).unwrap();
     let applied_root = Bytes32::from(incoming_tree.get_root());
     let b1 = ChannelState {
         epoch: 2,
@@ -577,8 +720,11 @@ fn build_flow() -> FlowFixture {
             ..b0.channel_fund.clone()
         },
         balance_state: BalanceState {
-            // One base receive folds the same tx leaf carried in Transfer.aux_data.
-            settled_tx_chain: settled_tx_chain_push(b0.balance_state.settled_tx_chain, tx_leaf),
+            // One base receive folds the IMTR entry of the transfer carrying the tx leaf.
+            settled_tx_chain: settled_tx_chain_push(
+                b0.balance_state.settled_tx_chain,
+                receive_entry,
+            ),
             state_version: 1,
             settled_tx_accumulator_root: pending_root,
             ..b0.balance_state.clone()
@@ -591,12 +737,19 @@ fn build_flow() -> FlowFixture {
     .with_computed_digest();
     let import = InterChannelFundImportUpdateWitness {
         source_channel_record: send.channel_record.clone(),
+        source_signed_head: a2.clone(),
+        tx_v2_merkle_proof: tx_v2_merkle_proof.clone(),
         receiver_channel_record: receiver_record.clone(),
         prev_state: b0,
         next_state: b1.clone(),
         inter_channel_tx: inter_channel_tx.clone(),
         amount: INTER_CHANNEL_AMOUNT,
         transport_proof: transport,
+        accumulator_append:
+            crate::circuits::channel::state_update_verifier::AccumulatorAppendProof::open(
+                &incoming_tree,
+                0,
+            ),
     };
 
     // -- step (d): receiver bundle apply on channel B (abstract2 §3.4 flowReceive3) -----------
@@ -635,6 +788,15 @@ fn build_flow() -> FlowFixture {
         // Witness-only sender-side ciphertexts shared off-chain (bound by the E-2 transcript).
         sender_before_ct: alice_after_tx.0.clone(),
         sender_after_ct: alice_after_send.0.clone(),
+        source_pre_debit:
+            crate::circuits::channel::state_update_verifier::SourcePreDebitOpening::of(
+                &send.prev_state,
+                0,
+                0,
+            ),
+        source_channel_record: send.channel_record.clone(),
+        source_signed_head: a2,
+        tx_v2_merkle_proof,
         prev_state: b1,
         next_state: b2.clone(),
         inter_channel_tx,
@@ -771,11 +933,22 @@ fn channel_native_regev_full_flow_e2e() {
         "H2 = own small block tx_tree_root"
     );
     assert_eq!(f.send.inter_channel_tx.tx_leaf_hash().unwrap(), f.tx_leaf);
+    let (send_entry, receive_entry) = c2c_chain_entries(
+        f.send.inter_channel_tx.source_channel_id,
+        f.send.inter_channel_tx.destination_channel_id,
+        f.tx_leaf,
+        INTER_CHANNEL_AMOUNT,
+    );
     assert_eq!(
         pis.next_settled_tx_chain,
-        settled_tx_chain_push(pis.prev_settled_tx_chain, f.tx_leaf),
-        "the sender chain absorbs the tx leaf"
+        settled_tx_chain_push(pis.prev_settled_tx_chain, send_entry),
+        "the sender chain absorbs the IMTS entry of its base send"
     );
+    // Immunefi #106841: the send and the receipt of ONE transfer are different chain steps,
+    // and neither is the bare tx leaf both sides used to fold.
+    assert_ne!(send_entry, receive_entry);
+    assert_ne!(send_entry, f.tx_leaf);
+    assert_ne!(receive_entry, f.tx_leaf);
     assert_eq!(
         decrypt_amount(
             &f.a_sks[0],
@@ -792,8 +965,8 @@ fn channel_native_regev_full_flow_e2e() {
     assert_eq!(pis.unallocated_after, u256_from_u64(INTER_CHANNEL_AMOUNT));
     assert_eq!(
         pis.next_settled_tx_chain,
-        settled_tx_chain_push(pis.prev_settled_tx_chain, f.tx_leaf),
-        "the import chains the merkle-bound base transfer tag"
+        settled_tx_chain_push(pis.prev_settled_tx_chain, receive_entry),
+        "the import chains the IMTR entry of the received base transfer"
     );
 
     // (d) Receiver bundle apply on channel B, first as a co-signer, then as dave (recipient).
@@ -855,7 +1028,7 @@ fn channel_native_regev_full_flow_e2e() {
     assert_eq!(close_intent.final_state_version, 3);
     assert_eq!(
         close_intent.final_settled_tx_chain,
-        settled_tx_chain_push(Bytes32::default(), f.tx_leaf),
+        settled_tx_chain_push(Bytes32::default(), receive_entry),
         "the close intent pins one base settle event for channel B"
     );
     // IMCS identity stability: rebuilding the intent from the same state reproduces the ID.
@@ -1433,6 +1606,178 @@ fn inter_channel_send_rejects_wrong_chain_leaf() {
     ));
 }
 
+/// The chain-push rejection text of `require_chain_push`, so the regressions below cannot pass
+/// on another `InvalidSettledTxChain` (the TM-16 recompute raises the same variant).
+const CHAIN_PUSH_GATE: &str = "settled_tx_chain must equal push(prev_chain, leaf)";
+
+/// The send gate with `entry` as the next state's chain step (H1 binding kept consistent).
+fn send_gate_with_chain_entry(entry: Bytes32) -> Result<(), ChannelStateUpdateError> {
+    let mut witness = flow().send.clone();
+    witness.next_state.balance_state.settled_tx_chain =
+        settled_tx_chain_push(witness.prev_state.balance_state.settled_tx_chain, entry);
+    witness
+        .inter_channel_tx
+        .signed_small_block
+        .message
+        .state_commitment_root = witness.next_state.balance_state.h1();
+    witness.next_state = witness.next_state.clone().with_computed_digest();
+    witness
+        .verify(&StructuralTransportVerifier, &VERIFIER)
+        .map(|_| ())
+}
+
+/// The fund-import gate with `entry` as the next state's chain step.
+fn import_gate_with_chain_entry(entry: Bytes32) -> Result<(), ChannelStateUpdateError> {
+    let mut witness = flow().import.clone();
+    witness.next_state.balance_state.settled_tx_chain =
+        settled_tx_chain_push(witness.prev_state.balance_state.settled_tx_chain, entry);
+    witness.next_state = witness.next_state.clone().with_computed_digest();
+    witness.verify(&StructuralTransportVerifier).map(|_| ())
+}
+
+fn assert_chain_push_refused(result: Result<(), ChannelStateUpdateError>, what: &str) {
+    match result {
+        Err(ChannelStateUpdateError::InvalidSettledTxChain(message))
+            if message.contains(CHAIN_PUSH_GATE) => {}
+        other => panic!("{what}: expected the chain-push rejection, got {other:?}"),
+    }
+}
+
+/// SECURITY regression (Immunefi #106841): the co-signers no longer sign the same chain step for
+/// "this channel sent L" and "this channel received L". At 8a126b95 both gates accepted the bare
+/// tx leaf, so a forged Balance history that RECEIVED a transfer reusing the leaf matched a head
+/// that had SENT it (a head whose send block never reached L1 became closable). Each gate now
+/// accepts only its own kind-tagged entry.
+#[test]
+#[cfg_attr(debug_assertions, ignore = "run with --release")]
+fn immunefi_106841_send_and_receipt_are_distinct_signed_chain_steps() {
+    let f = flow();
+    let tx = &f.send.inter_channel_tx;
+    let (send_entry, receive_entry) = c2c_chain_entries(
+        tx.source_channel_id,
+        tx.destination_channel_id,
+        f.tx_leaf,
+        INTER_CHANNEL_AMOUNT,
+    );
+    // Controls: each gate accepts its own entry, and the descriptor methods the gates call agree
+    // with the independent base-layer rebuild.
+    assert_eq!(
+        tx.settled_send_entry(INTER_CHANNEL_AMOUNT).unwrap(),
+        send_entry
+    );
+    assert_eq!(
+        tx.settled_receive_entry(INTER_CHANNEL_AMOUNT).unwrap(),
+        receive_entry
+    );
+    send_gate_with_chain_entry(send_entry).expect("the send gate accepts the IMTS entry");
+    import_gate_with_chain_entry(receive_entry).expect("the import gate accepts the IMTR entry");
+
+    assert_chain_push_refused(
+        send_gate_with_chain_entry(receive_entry),
+        "send gate, receipt entry",
+    );
+    assert_chain_push_refused(
+        send_gate_with_chain_entry(f.tx_leaf),
+        "send gate, bare tx leaf",
+    );
+    assert_chain_push_refused(
+        import_gate_with_chain_entry(send_entry),
+        "import gate, send entry",
+    );
+    assert_chain_push_refused(
+        import_gate_with_chain_entry(f.tx_leaf),
+        "import gate, bare tx leaf",
+    );
+}
+
+/// SECURITY regression (Immunefi #106725, #106841, #105989): the signed receipt step names the
+/// transfer's token, amount, sender nonce and source. The bare tx leaf named none of them, so a
+/// Balance history that received the same leaf fields in ANOTHER token (token swap), at ANOTHER
+/// amount (10 ETH signed, 6.3 ETH + 0 ETH received) or as a zero-amount transfer matched the
+/// signed head. Every such receipt is a different entry and the import gate refuses it.
+#[test]
+#[cfg_attr(debug_assertions, ignore = "run with --release")]
+fn immunefi_106725_receipt_entry_binds_token_amount_nonce_and_source() {
+    use crate::{
+        circuits::balance::common::recipient::calculate_recipient_from_user_id,
+        common::{
+            balance_state::settled_receive_entry,
+            transfer::{SettledTransfer, Transfer},
+        },
+    };
+    let f = flow();
+    let tx = &f.import.inter_channel_tx;
+    let signed = tx.settled_receive_entry(INTER_CHANNEL_AMOUNT).unwrap();
+    let canonical = Transfer {
+        recipient: calculate_recipient_from_user_id(
+            tx.destination_channel_id,
+            tx.destination_base_transfer_salt,
+        ),
+        token_index: tx.token_index,
+        amount: u256_from_u64(INTER_CHANNEL_AMOUNT),
+        aux_data: f.tx_leaf,
+    };
+    let entry = |transfer: Transfer, from: ChannelId, nonce: u32| {
+        settled_receive_entry(&SettledTransfer::new(transfer, from, 0, nonce))
+    };
+    assert_eq!(
+        entry(canonical.clone(), tx.source_channel_id, tx.base_nonce),
+        signed
+    );
+    // The id word is the base-layer receive nullifier the late-incoming lane spends.
+    assert_eq!(
+        tx.base_receive_nullifier(INTER_CHANNEL_AMOUNT).unwrap(),
+        SettledTransfer::new(canonical.clone(), tx.source_channel_id, 0, tx.base_nonce).nullifier()
+    );
+    let forged = [
+        (
+            "token swap",
+            entry(
+                Transfer {
+                    token_index: tx.token_index + 1,
+                    ..canonical.clone()
+                },
+                tx.source_channel_id,
+                tx.base_nonce,
+            ),
+        ),
+        (
+            "another amount",
+            entry(
+                Transfer {
+                    amount: u256_from_u64(INTER_CHANNEL_AMOUNT - 1),
+                    ..canonical.clone()
+                },
+                tx.source_channel_id,
+                tx.base_nonce,
+            ),
+        ),
+        (
+            "zero amount",
+            entry(
+                Transfer {
+                    amount: U256::default(),
+                    ..canonical.clone()
+                },
+                tx.source_channel_id,
+                tx.base_nonce,
+            ),
+        ),
+        (
+            "another sender nonce",
+            entry(canonical.clone(), tx.source_channel_id, tx.base_nonce + 1),
+        ),
+        (
+            "another source channel",
+            entry(canonical.clone(), tx.destination_channel_id, tx.base_nonce),
+        ),
+    ];
+    for (what, forged_entry) in forged {
+        assert_ne!(forged_entry, signed, "{what} equals the signed entry");
+        assert_chain_push_refused(import_gate_with_chain_entry(forged_entry), what);
+    }
+}
+
 /// A `ChannelTx` (and its E-1 proof) is bound to the prev state it was authored against: the
 /// E-1 transcript absorbs the sender's prev-slot ciphertext, so replaying the same signed tx
 /// against any other prev state (here: same balance, different encryption) fails verification.
@@ -1591,6 +1936,7 @@ fn degenerate_sender_e2_witnesses() -> (
         receiver_delta.0.digest(),
     );
     let tx_tree_root = bytes32_word(301);
+    let (send_entry, receive_entry) = c2c_chain_entries(a_id, b_id, tx_leaf, DEGENERATE_AMOUNT);
     let a1 = ChannelState {
         epoch: 2,
         small_block_number: 1,
@@ -1611,8 +1957,8 @@ fn degenerate_sender_e2_witnesses() -> (
             ]),
             regev_pk_digests: a0.balance_state.regev_pk_digests.clone(),
             recipients: a0.balance_state.recipients.clone(),
-            settled_tx_chain: settled_tx_chain_push(a0.balance_state.settled_tx_chain, tx_leaf),
-            settled_tx_accumulator_root: Bytes32::default(),
+            settled_tx_chain: settled_tx_chain_push(a0.balance_state.settled_tx_chain, send_entry),
+            settled_tx_accumulator_root: a0.balance_state.settled_tx_accumulator_root,
             state_version: 1,
             pending_adds: a0.balance_state.pending_adds.clone(),
             token_registry: BalanceState::single_token_registry(0),
@@ -1678,10 +2024,16 @@ fn degenerate_sender_e2_witnesses() -> (
         regev_pks: a_pks.clone(),
         destination_recipient_pk: b_pks[0].clone(),
         prev_state: a0,
-        next_state: a1,
+        next_state: a1.clone(),
         inter_channel_tx: inter_channel_tx.clone(),
         amount: DEGENERATE_AMOUNT,
         transport_proof: transport,
+        // Both gates refuse this fixture at the E-2 purpose check, before the sender
+        // signature, tx tree, accumulator and source-head checks: these are placeholders.
+        member_pk_bs: Vec::new(),
+        aggregate_manifest: None,
+        foreign_members: Vec::new(),
+        accumulator_append: first_accumulator_append(inter_channel_tx.tx_hash).1,
     };
 
     // Channel B: the import (balances untouched) and the bundle apply that re-verifies the E-2.
@@ -1693,7 +2045,7 @@ fn degenerate_sender_e2_witnesses() -> (
     ));
     let incoming_proof = incoming_tree.prove(0);
     let pending_root = Bytes32::from(incoming_tree.get_root());
-    incoming_tree.update(0, inter_channel_tx.tx_hash);
+    incoming_tree.update(0, inter_channel_tx.tx_hash).unwrap();
     let applied_root = Bytes32::from(incoming_tree.get_root());
     let b1 = ChannelState {
         epoch: 2,
@@ -1705,7 +2057,10 @@ fn degenerate_sender_e2_witnesses() -> (
             ..b0.channel_fund.clone()
         },
         balance_state: BalanceState {
-            settled_tx_chain: settled_tx_chain_push(b0.balance_state.settled_tx_chain, tx_leaf),
+            settled_tx_chain: settled_tx_chain_push(
+                b0.balance_state.settled_tx_chain,
+                receive_entry,
+            ),
             state_version: 1,
             settled_tx_accumulator_root: pending_root,
             ..b0.balance_state.clone()
@@ -1748,6 +2103,17 @@ fn degenerate_sender_e2_witnesses() -> (
         source_sender_pk: a_pks[0].clone(),
         sender_before_ct: zero,
         sender_after_ct: alice_after.0,
+        source_pre_debit:
+            crate::circuits::channel::state_update_verifier::SourcePreDebitOpening::of(
+                &send.prev_state,
+                0,
+                0,
+            ),
+        source_channel_record: send.channel_record.clone(),
+        source_signed_head: a1,
+        tx_v2_merkle_proof: crate::common::trees::tx_v2_tree::TxV2MerkleProof::dummy(
+            crate::constants::TX_TREE_HEIGHT,
+        ),
         prev_state: b1,
         next_state: b2,
         inter_channel_tx,

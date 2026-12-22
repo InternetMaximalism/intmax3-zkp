@@ -386,6 +386,19 @@ mod tests {
                 "IMTC SETTLED_TX_CHAIN_DOMAIN (balance_state.rs)",
                 0x494d_5443,
             ),
+            // Settled-tx-chain entry kinds (Immunefi #105989) — referenced via the pub consts.
+            (
+                "IMTD SETTLED_DEPOSIT_ENTRY_DOMAIN (balance_state.rs)",
+                crate::common::balance_state::SETTLED_DEPOSIT_ENTRY_DOMAIN,
+            ),
+            (
+                "IMTR SETTLED_RECEIVE_ENTRY_DOMAIN (balance_state.rs)",
+                crate::common::balance_state::SETTLED_RECEIVE_ENTRY_DOMAIN,
+            ),
+            (
+                "IMTS SETTLED_SEND_ENTRY_DOMAIN (balance_state.rs)",
+                crate::common::balance_state::SETTLED_SEND_ENTRY_DOMAIN,
+            ),
             ("IMRC REGEV_CT_DOMAIN (regev/encrypt.rs)", 0x494d_5243),
             ("IMRK REGEV_PK_DOMAIN (regev/keys.rs)", 0x494d_524b),
             ("IMRR REGEV_PK_ROOT_DOMAIN (regev/keys.rs)", 0x494d_5252),
@@ -523,6 +536,16 @@ mod tests {
             (
                 "IMFB DOMAIN_FALCON_BATCH (falcon_sig/mod.rs)",
                 crate::falcon_sig::DOMAIN_FALCON_BATCH,
+            ),
+            // hunt-2 T1-7: the deployment digest every channel state names, and the
+            // posted-head seal that carries it on the validity lane (both keccak preimages).
+            (
+                "IMDP DEPLOYMENT_DOMAIN (channel.rs)",
+                crate::common::channel::DEPLOYMENT_DOMAIN,
+            ),
+            (
+                "IMPH POSTED_HEAD_SEAL_DOMAIN (posted_head.rs)",
+                crate::circuits::validity::block_hash_chain::posted_head::POSTED_HEAD_SEAL_DOMAIN,
             ),
         ];
         for (i, (name_a, a)) in domains.iter().enumerate() {
