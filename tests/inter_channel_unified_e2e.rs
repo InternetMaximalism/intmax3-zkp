@@ -19,8 +19,8 @@ use intmax3_zkp::{
             common::recipient::calculate_recipient_from_user_id, spend_circuit::SpendCircuit,
         },
         channel::state_update_verifier::{
-            ChannelProofEnvelope, ChannelProofVerifier, ChannelStateUpdateError,
-            ChannelStateUpdatePublicInputs, InterChannelSendUpdateWitness,
+            AccumulatorAppendProof, ChannelProofEnvelope, ChannelProofVerifier,
+            ChannelStateUpdateError, ChannelStateUpdatePublicInputs, InterChannelSendUpdateWitness,
         },
         test_utils::{
             balance_witness_generator::{BalanceWitnessGenerator, ReceiveDepositData},
@@ -385,7 +385,15 @@ fn unified_inter_channel_transfer_e2e() {
     );
 
     // The inter-channel tx's small block carries the channel's own 1-tx TxV2 tree (detail2 §A-2).
-    let base_transfer = inter_channel_base_transfer(a_keys[1].pk_g(), 0, AMT, tx_leaf);
+    // The CANONICAL base transfer of the descriptor below: the UID recipient of the destination
+    // channel (7) under the zero salt. The send witness rebuilds it from the signed tx and
+    // refuses a commitment or tx tree root over any other transfer (Immunefi #107891 / #108128).
+    let base_transfer = inter_channel_base_transfer(
+        calculate_recipient_from_user_id(ChannelId::new(7).unwrap(), Salt::default()),
+        0,
+        AMT,
+        tx_leaf,
+    );
     let mut tt = TransferTree::init();
     tt.push(base_transfer.clone());
     let tx_v2 = TxV2 {
@@ -399,6 +407,19 @@ fn unified_inter_channel_transfer_e2e() {
     let tx_v2_root_h = tv2.get_root();
     let tx_tree_root: Bytes32 = tx_v2_root_h.into(); // = H2
     let tx_v2_proof = tv2.prove(a_id.as_u64());
+
+    // SECURITY (TM-16): `tx_hash` is a DERIVED field, never a free-floating identifier — it is the
+    // canonical token-bearing fold over `(ids(source, dest, token_index), tx_tree_root, tx_leaf)`.
+    // All three inter-channel gates recompute it from the descriptor's own fields and refuse a
+    // mismatch fail-closed, so the test builds it with the canonical helper (a synthetic constant
+    // is not a legal descriptor and is rejected before the E-2 statement is ever reached).
+    let dest_id = ChannelId::new(7).unwrap();
+    let inter_tx_hash = inter_channel_tx_hash(a_id, dest_id, 0, tx_tree_root, tx_leaf);
+    // The debit appends its `tx_hash` to channel A's (empty) settled-tx accumulator; the send
+    // witness checks the append against the signed previous root (Immunefi #106282).
+    let mut a_accumulator = intmax3_zkp::wallet_core::default_settled_tx_accumulator();
+    a_accumulator.push(inter_tx_hash);
+    let a_accumulator_append = AccumulatorAppendProof::open(&a_accumulator, 0);
 
     // a_send = post-debit channel A state; its h1() is the H1' bound into BOTH the channelStateSig
     // and the validity-proof IMSB (THE stitch).
@@ -435,6 +456,7 @@ fn unified_inter_channel_transfer_e2e() {
                     0,
                 ),
             ),
+            settled_tx_accumulator_root: Bytes32::from(a_accumulator.get_root()),
             state_version: 1,
             ..a_genesis.balance_state.clone()
         },
@@ -448,15 +470,7 @@ fn unified_inter_channel_transfer_e2e() {
     .with_computed_digest();
     let h1_prime = a_send.balance_state.h1();
 
-    // SECURITY (TM-16): `tx_hash` is a DERIVED field, never a free-floating identifier — it is the
-    // canonical token-bearing fold over `(ids(source, dest, token_index), tx_tree_root, tx_leaf)`.
-    // All three inter-channel gates recompute it from the descriptor's own fields and refuse a
-    // mismatch fail-closed, so the test builds it with the canonical helper (a synthetic constant
-    // is not a legal descriptor and is rejected before the E-2 statement is ever reached).
-    let dest_id = ChannelId::new(7).unwrap();
-    let inter_tx_hash = inter_channel_tx_hash(a_id, dest_id, 0, tx_tree_root, tx_leaf);
-
-    let inter_tx = InterChannelTx {
+    let mut inter_tx = InterChannelTx {
         tx_inclusion_proof: MerkleInclusionProof::default(),
         signed_small_block: SignedSmallBlock {
             message: SmallBlockRootMessage {
@@ -500,6 +514,15 @@ fn unified_inter_channel_transfer_e2e() {
         sender_hash_sig: Vec::new(),
         sender_pk_b: Bytes32::default(),
     };
+    // detail2 §P-2: the sender signs the tx digest with its registered hash-signature key; the
+    // send witness verifies it (Immunefi #108195).
+    inter_tx.sender_pk_b = a_keys[0].pk_b();
+    inter_tx.sender_hash_sig = intmax3_zkp::wallet_core::sign_channel_tx_sender(
+        &a_keys[0],
+        &inter_tx.signing_digest(),
+        LEVEL,
+    )
+    .expect("sender hash-signature");
     for (slot, k) in a_keys.iter().enumerate() {
         let s = sign_state(k, slot as u8, &a_send).unwrap();
         add_signature(&mut a_send, s);
@@ -520,6 +543,10 @@ fn unified_inter_channel_transfer_e2e() {
             backend: ProofBackend::Plonky2,
             proof: vec![],
         },
+        member_pk_bs: a_members.iter().map(|m| m.pk_b).collect(),
+        aggregate_manifest: None,
+        foreign_members: Vec::new(),
+        accumulator_append: a_accumulator_append,
     };
     let pis = icw
         .verify(&StructuralTransport, &VERIFIER)

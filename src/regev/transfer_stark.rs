@@ -43,7 +43,8 @@
 //! (hidden) plaintext under the same key, and `new_ct` is a fresh well-formed encryption". One
 //! combined instance: the decryption core decodes `old_ct`'s digits and normalizes them into a
 //! bit column `m`, and that very column is the message of the encryption constraints for
-//! `new_ct` — the plaintext-equality link is structural and fully in-circuit.
+//! `new_ct` — the plaintext-equality link is structural and fully in-circuit. The bit column is
+//! range-bound to u64 in the AIR (row counter + selector, as in the decrypted AIRs below).
 //!
 //! **Decrypted send / update ([`DecryptedDualKeyAir`], refresh-free spend):** the same
 //! public statement as E-1 (`before`/`after` under the SENDER key, `enc_amount` under the
@@ -56,7 +57,10 @@
 //! (deposits, received transfers) is spendable directly, without a prior balance refresh. The
 //! same AIR in its E-2 shape (`after`, `sender_delta`, `receiver_delta`, both deltas' message
 //! evaluations published and pinned to the PUBLIC amount exactly as in E-2) is the refresh-free
-//! inter-channel debit.
+//! inter-channel debit. Every plaintext of the statement — `m_before` and each fresh block's
+//! message — is range-bound to u64 in the AIR (a row counter and a selector column zero the
+//! message bits on rows `>= 64`), so a slot whose plaintext is at or above 2^64 cannot be
+//! debited and no debit can mint a credit or a remainder that a u64 reader cannot open.
 //!
 //! SECURITY (why this adds no assumption): the `before` opening is exactly the decryption core
 //! the E-3 withdraw claim and the balance refresh already rely on, with the same
@@ -1566,15 +1570,24 @@ const RF_E2U: usize = RF_E1V + 1;
 const RF_E2V: usize = RF_E2U + 1;
 const RF_K1: usize = RF_E2V + 1;
 const RF_K2: usize = RF_K1 + 1;
-const RF_COLS: usize = RF_K2 + 1;
+// The two columns of the u64 range check on the hidden bit column (row counter, selector): the
+// same construction as `DecShape::range_cnt_col` / `DecShape::range_sel_col`.
+const RF_RANGE_CNT: usize = RF_K2 + 1;
+const RF_RANGE_SEL: usize = RF_RANGE_CNT + 1;
+const RF_COLS: usize = RF_RANGE_SEL + 1;
 
 // Decrypted dual-key AIRs (`DecryptedDualKeyAir`): the decryption core opens `before` under the
 // SENDER key `(a, b)`; then come the recipient key pair, `num_cts` E-1-style fresh ciphertext
-// blocks (`OFF_*` offsets, `CT_COLS` wide, each WITH its own message column), and the
-// conservation carry. The core's `DEC_BIT` column is `m_before`.
+// blocks (`OFF_*` offsets, `CT_COLS` wide, each WITH its own message column), the
+// conservation carry, and the two columns of the u64 range check (row counter, selector).
+// The core's `DEC_BIT` column is `m_before`.
 const DD_A_R: usize = DEC_CORE_COLS;
 const DD_B_R: usize = DD_A_R + 1;
 const DD_CT_BASE: usize = DD_B_R + 1;
+
+/// Rows that carry an amount bit (one bit of a u64 per coefficient, D1); every hidden plaintext
+/// of a decrypted dual-key statement is zero on all rows from this one up.
+const AMOUNT_BITS: usize = u64::BITS as usize;
 
 /// Static shape of a decrypted dual-key statement (mirrors [`AirShape`] for the E-1/E-2
 /// family): how many fresh ciphertext blocks follow the decryption core, which of them bind to
@@ -1599,8 +1612,19 @@ impl DecShape {
         self.ct_col(self.num_cts)
     }
 
-    const fn num_cols(&self) -> usize {
+    /// Row counter of the u64 range check: `i` on row `i`.
+    const fn range_cnt_col(&self) -> usize {
         self.carry_col() + 1
+    }
+
+    /// Selector of the u64 range check: 0 on the `AMOUNT_BITS` amount rows, 1 on every row
+    /// above them.
+    const fn range_sel_col(&self) -> usize {
+        self.carry_col() + 2
+    }
+
+    const fn num_cols(&self) -> usize {
+        self.range_sel_col() + 1
     }
 
     const fn ct_aux(&self, j: usize) -> usize {
@@ -1879,13 +1903,40 @@ where
 
 /// Refresh-only constraints: `new_ct` is a fresh well-formed encryption of the core's
 /// normalized bit column under the SAME key `(a, b)` — this in-circuit reuse of the bit column
-/// IS the plaintext-equality link.
+/// IS the plaintext-equality link — and that bit column is below 2^64.
 fn eval_refresh_encryption<AB>(builder: &mut AB, n: usize, delta: AB::F)
 where
     AB: PermutationAirBuilder,
 {
     let main = builder.main();
     let local: &[AB::Var] = main.current_slice();
+    let next: &[AB::Var] = main.next_slice();
+
+    // --- u64 range of the hidden plaintext ---------------------------------------------------
+    // SECURITY: the bit column is hidden, and it is both the value `old_ct` decrypts to and the
+    // message of `new_ct`. The normalization adder runs over all n rows, so without a range
+    // bound a refresh could install a fresh ciphertext whose plaintext has up to n bits, which
+    // no u64 reader (`decrypt_amount`, the withdraw claim, a decrypted send, the credit bounds
+    // of the co-signers) can open. Same selector as `eval_decrypted_dual_key` (Immunefi
+    // #107738): `cnt` is the row index, `sel` is 0 on the first row, 1 on the last and may
+    // change only on the transition out of row `AMOUNT_BITS - 1`, so `sel * bit = 0` zeroes
+    // the bit column on every row from `AMOUNT_BITS` up.
+    let cnt: AB::Expr = local[RF_RANGE_CNT].into();
+    let cnt_next: AB::Expr = next[RF_RANGE_CNT].into();
+    let sel: AB::Expr = local[RF_RANGE_SEL].into();
+    let sel_next: AB::Expr = next[RF_RANGE_SEL].into();
+    builder.when_first_row().assert_zero(cnt.clone());
+    builder
+        .when_transition()
+        .assert_zero(cnt_next - cnt.clone() - AB::Expr::ONE);
+    builder.when_first_row().assert_zero(sel.clone());
+    builder.when_transition().assert_zero(
+        (sel_next - sel.clone()) * (cnt - AB::Expr::from(AB::F::from_usize(AMOUNT_BITS - 1))),
+    );
+    builder
+        .when_last_row()
+        .assert_zero(sel.clone() - AB::Expr::ONE);
+    builder.assert_zero(sel * Into::<AB::Expr>::into(local[DEC_BIT]));
 
     let r: AB::Expr = local[RF_R].into();
     builder.assert_zero(r.clone() * (r.clone() - AB::Expr::ONE) * (r + AB::Expr::ONE));
@@ -1988,6 +2039,8 @@ pub struct RefreshAir<Fld> {
 impl<Fld: Field> RefreshAir<Fld> {
     pub fn new(n: usize) -> Self {
         assert!(n.is_power_of_two());
+        // The range selector needs at least one row above the amount bits.
+        assert!(n > AMOUNT_BITS);
         Self {
             n,
             delta: Fld::from_u32(DELTA_U32),
@@ -2007,7 +2060,9 @@ impl<Fld: Field> BaseAir<Fld> for RefreshAir<Fld> {
     }
 
     fn main_next_row_columns(&self) -> Vec<usize> {
-        (DEC_CARRY..DEC_CARRY + CARRY_BITS).collect()
+        (DEC_CARRY..DEC_CARRY + CARRY_BITS)
+            .chain([RF_RANGE_CNT, RF_RANGE_SEL])
+            .collect()
     }
 
     fn max_constraint_degree(&self) -> Option<usize> {
@@ -2033,9 +2088,9 @@ where
 
 /// Constraints of a decrypted dual-key statement beyond the decryption core: every fresh block
 /// is a well-formed encryption under its key (`after`/sender-side blocks under the core's
-/// `(a, b)`, recipient blocks under `(a_r, b_r)`), and the plaintexts satisfy
-/// `m_before = m_after + m_delta` over the integers, where `m_before` is the core's normalized
-/// bit column.
+/// `(a, b)`, recipient blocks under `(a_r, b_r)`), every plaintext (including `m_before`) is
+/// below 2^64, and the plaintexts satisfy `m_before = m_after + m_delta` over the integers,
+/// where `m_before` is the core's normalized bit column.
 fn eval_decrypted_dual_key<AB>(builder: &mut AB, n: usize, delta: AB::F, shape: &DecShape)
 where
     AB: PermutationAirBuilder,
@@ -2043,6 +2098,32 @@ where
     let main = builder.main();
     let local: &[AB::Var] = main.current_slice();
     let next: &[AB::Var] = main.next_slice();
+
+    // --- u64 range selector -------------------------------------------------------------------
+    // SECURITY (Immunefi #107738): the conservation chain below runs over all n rows, so
+    // without a range bound a proof could carry hidden plaintexts of up to n bits, which no
+    // u64 reader (`decrypt_amount`, the withdraw claim, the credit bounds of the co-signers)
+    // can open. `cnt` is the row index (0 on the first row, +1 per transition; n < p, so it
+    // equals `AMOUNT_BITS - 1` on exactly one row). `sel` is 0 on the first row, 1 on the last,
+    // and may change only on the transition out of row `AMOUNT_BITS - 1`; it is therefore 0 on
+    // rows `< AMOUNT_BITS` and 1 on every row above, and `sel * m = 0` zeroes each message
+    // column there.
+    let cnt: AB::Expr = local[shape.range_cnt_col()].into();
+    let cnt_next: AB::Expr = next[shape.range_cnt_col()].into();
+    let sel: AB::Expr = local[shape.range_sel_col()].into();
+    let sel_next: AB::Expr = next[shape.range_sel_col()].into();
+    builder.when_first_row().assert_zero(cnt.clone());
+    builder
+        .when_transition()
+        .assert_zero(cnt_next - cnt.clone() - AB::Expr::ONE);
+    builder.when_first_row().assert_zero(sel.clone());
+    builder.when_transition().assert_zero(
+        (sel_next - sel.clone()) * (cnt - AB::Expr::from(AB::F::from_usize(AMOUNT_BITS - 1))),
+    );
+    builder
+        .when_last_row()
+        .assert_zero(sel.clone() - AB::Expr::ONE);
+    builder.assert_zero(sel.clone() * Into::<AB::Expr>::into(local[DEC_BIT]));
 
     // --- Per-ciphertext smallness (E-1's constraints) for every fresh block -----------------
     for j in 0..shape.num_cts {
@@ -2054,7 +2135,8 @@ where
             builder.assert_zero(x.clone() * (x.clone() - AB::Expr::ONE) * (x - AB::Expr::TWO));
         }
         let m: AB::Expr = local[base + OFF_M].into();
-        builder.assert_bool(m);
+        builder.assert_bool(m.clone());
+        builder.assert_zero(sel.clone() * m);
     }
 
     // --- Ripple-carry conservation: before = after + delta ----------------------------------
@@ -2132,6 +2214,8 @@ pub struct DecryptedDualKeyAir<Fld> {
 impl<Fld: Field> DecryptedDualKeyAir<Fld> {
     fn new(n: usize, shape: DecShape) -> Self {
         assert!(n.is_power_of_two());
+        // The range selector needs at least one row above the amount bits.
+        assert!(n > AMOUNT_BITS);
         Self {
             n,
             delta: Fld::from_u32(DELTA_U32),
@@ -2167,7 +2251,11 @@ impl<Fld: Field> BaseAir<Fld> for DecryptedDualKeyAir<Fld> {
 
     fn main_next_row_columns(&self) -> Vec<usize> {
         (DEC_CARRY..DEC_CARRY + CARRY_BITS)
-            .chain([self.shape.carry_col()])
+            .chain([
+                self.shape.carry_col(),
+                self.shape.range_cnt_col(),
+                self.shape.range_sel_col(),
+            ])
             .collect()
     }
 
@@ -2428,6 +2516,8 @@ fn generate_refresh_trace(
         row[RF_E2V] = F::from_u8(enc.e2v[i]);
         row[RF_K1] = enc.k1[i];
         row[RF_K2] = enc.k2[i];
+        row[RF_RANGE_CNT] = F::from_usize(i);
+        row[RF_RANGE_SEL] = F::from_bool(i >= AMOUNT_BITS);
     }
     RowMajorMatrix::new(values, RF_COLS)
 }
@@ -2477,6 +2567,8 @@ fn generate_decrypted_dual_key_trace(
         fill_decryption_core_row(row, i, sender_pk, before_ct, core);
         row[DD_A_R] = recipient_pk.a[i];
         row[DD_B_R] = recipient_pk.b[i];
+        row[shape.range_cnt_col()] = F::from_usize(i);
+        row[shape.range_sel_col()] = F::from_bool(i >= AMOUNT_BITS);
         for (j, (ct, w)) in cts.iter().zip(wits).enumerate() {
             fill_ct_block(row, shape.ct_col(j), i, ct, w);
         }
@@ -3987,6 +4079,164 @@ mod tests {
         verify_withdraw_claim(LEVEL, &pk, &new_ct, total, &claim).unwrap();
     }
 
+    /// A refresh whose hidden plaintext is 2^64: `old_ct` is the homomorphic sum of two honest
+    /// encryptions of 2^63 (digit 2 at row 63, which normalizes to the single bit 64) and
+    /// `new_ct` encrypts the bit-64 message. `decrypt_amount` and the honest prover refuse
+    /// `old_ct`, so the core witness is rebuilt by hand with the normalization run over all n
+    /// rows. Returns the trace and everything needed to verify a proof of it.
+    fn above_u64_refresh() -> (
+        RowMajorMatrix<F>,
+        Vec<F>,
+        RegevPk,
+        RegevCiphertext,
+        RegevCiphertext,
+    ) {
+        let mut rng = SmallRng::seed_from_u64(2_250);
+        let (pk, sk) = channel_keygen(&mut rng);
+        let half = 1u64 << 63;
+        let (narrow, _) = encrypt_amount(&mut rng, &pk, half).unwrap();
+        let (other, _) = encrypt_amount(&mut rng, &pk, half).unwrap();
+        let old_ct = add_ciphertexts(&narrow, &other).unwrap();
+        assert!(matches!(
+            decrypt_amount(&sk, &old_ct),
+            Err(RegevError::DecryptOverflow)
+        ));
+        let upk = to_upstream_pk(&pk).unwrap();
+        let uold = to_upstream_ct(&old_ct).unwrap();
+        let mut core =
+            build_decryption_witness(&upk, &sk, &to_upstream_ct(&narrow).unwrap()).unwrap();
+        let (c1s_lo, k_v) = negacyclic_mul_with_quotient(&uold.c1, &core.s_field);
+        core.v = uold
+            .c2
+            .iter()
+            .zip(&c1s_lo)
+            .map(|(&c2, &x)| c2 - x)
+            .collect();
+        core.k_v = k_v;
+        let mut carry = 0u16;
+        for i in 0..REGEV_N {
+            let w = (core.v[i].as_canonical_u32() as u64 + HALF_DELTA_U32 as u64) % REGEV_Q as u64;
+            core.digits[i] = (w / DELTA_U32 as u64) as u8;
+            core.noise_shifted[i] = (w % DELTA_U32 as u64) as u32;
+            core.carries[i] = carry;
+            let t = core.digits[i] as u16 + carry;
+            core.bits[i] = (t & 1) as u8;
+            carry = t >> 1;
+        }
+        assert_eq!(carry, 0);
+        let set: Vec<usize> = (0..REGEV_N).filter(|&i| core.bits[i] == 1).collect();
+        assert_eq!(set, vec![64], "old_ct must normalize to exactly 2^64");
+
+        let mut m = vec![0u8; REGEV_N];
+        m[64] = 1;
+        let (unew, new_w) = regev_plonky3::encrypt(&mut rng, &channel_regev_params(), &upk, &m);
+        let new_ct = RegevCiphertext {
+            c1: unew.c1.iter().map(|x| x.as_canonical_u32()).collect(),
+            c2: unew.c2.iter().map(|x| x.as_canonical_u32()).collect(),
+        };
+        let trace = generate_refresh_trace(&upk, &uold, &unew, &core, &new_w);
+        let pvs = refresh_public_values(BALANCE_REFRESH_ZKP_DOMAIN, &upk, &uold, &unew);
+        (trace, pvs, pk, old_ct, new_ct)
+    }
+
+    /// A refresh proof whose hidden plaintext carries bit 64 must not verify: the refreshed
+    /// cell would hold a balance no u64 reader (the withdraw claim, a decrypted send, the
+    /// co-signers' credit bounds) can open. Every other constraint of the statement holds for
+    /// this trace, so only the u64 range constraint refuses it.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "run with --release")]
+    fn balance_refresh_rejects_a_plaintext_above_u64() {
+        let (trace, pvs, pk, old_ct, new_ct) = above_u64_refresh();
+        let air = RefreshAir::<F>::new(REGEV_N);
+        type Forge = Box<dyn Fn(&mut RowMajorMatrix<F>)>;
+        let cases: Vec<(&str, Forge)> = vec![
+            // Honest range columns: `sel * bit` fails on row 64.
+            ("honest range columns", Box::new(|_| {})),
+            // The selector never rises: its last-row value is not 1.
+            (
+                "selector held at zero",
+                Box::new(|t| {
+                    for row in 0..REGEV_N {
+                        t.values[row * RF_COLS + RF_RANGE_SEL] = F::ZERO;
+                    }
+                }),
+            ),
+            // The selector rises one row late: it changes on a transition other than 63 -> 64.
+            (
+                "selector rises at row 65",
+                Box::new(|t| t.values[64 * RF_COLS + RF_RANGE_SEL] = F::ZERO),
+            ),
+            // The counter stalls for one row so that it reads 63 on row 64, and the selector
+            // rises there: the counter increment fails.
+            (
+                "counter delayed by one row",
+                Box::new(|t| {
+                    for row in 63..REGEV_N {
+                        t.values[row * RF_COLS + RF_RANGE_CNT] = F::from_usize(row - 1);
+                    }
+                    t.values[64 * RF_COLS + RF_RANGE_SEL] = F::ZERO;
+                }),
+            ),
+        ];
+        for (label, forge) in cases {
+            let mut forged = trace.clone();
+            forge(&mut forged);
+            if let Ok(proof) = prove_one(&LEVEL.config(), &air, &forged, pvs.clone()) {
+                assert!(
+                    verify_balance_refresh(LEVEL, &pk, &old_ct, &new_ct, &proof).is_err(),
+                    "a refresh with plaintext bit 64 set must not verify ({label})"
+                );
+            }
+        }
+    }
+
+    /// The range columns are pinned for an honest refresh too: a refresh of `u64::MAX` (all 64
+    /// amount bits set) verifies, and the same trace with a selector or counter cell off the
+    /// fixed pattern does not.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "run with --release")]
+    fn balance_refresh_rejects_forged_range_columns() {
+        let mut rng = SmallRng::seed_from_u64(2_260);
+        let (pk, sk) = channel_keygen(&mut rng);
+        let (old_ct, _) = encrypt_amount(&mut rng, &pk, u64::MAX).unwrap();
+        let (new_ct, new_w) = encrypt_amount(&mut rng, &pk, u64::MAX).unwrap();
+        let upk = to_upstream_pk(&pk).unwrap();
+        let uold = to_upstream_ct(&old_ct).unwrap();
+        let unew = to_upstream_ct(&new_ct).unwrap();
+        let core = build_decryption_witness(&upk, &sk, &uold).unwrap();
+        let honest = generate_refresh_trace(&upk, &uold, &unew, &core, &new_w.witness);
+        let pvs = refresh_public_values(BALANCE_REFRESH_ZKP_DOMAIN, &upk, &uold, &unew);
+        let air = RefreshAir::<F>::new(REGEV_N);
+        let ok = prove_one(&LEVEL.config(), &air, &honest, pvs.clone()).unwrap();
+        verify_balance_refresh(LEVEL, &pk, &old_ct, &new_ct, &ok).unwrap();
+        for (label, row, col, value) in [
+            ("selector set on row 63", 63, RF_RANGE_SEL, F::ONE),
+            ("selector cleared on row 64", 64, RF_RANGE_SEL, F::ZERO),
+            (
+                "selector cleared on the last row",
+                REGEV_N - 1,
+                RF_RANGE_SEL,
+                F::ZERO,
+            ),
+            ("counter nonzero on row 0", 0, RF_RANGE_CNT, F::ONE),
+            (
+                "counter skips on row 100",
+                100,
+                RF_RANGE_CNT,
+                F::from_usize(63),
+            ),
+        ] {
+            let mut forged = honest.clone();
+            forged.values[row * RF_COLS + col] = value;
+            if let Ok(proof) = prove_one(&LEVEL.config(), &air, &forged, pvs.clone()) {
+                assert!(
+                    verify_balance_refresh(LEVEL, &pk, &old_ct, &new_ct, &proof).is_err(),
+                    "forged range column ({label}) must not verify"
+                );
+            }
+        }
+    }
+
     /// Adversarial E-3: a proof for amount A must not verify against A±1 or any other amount,
     /// against a different pk, or against a tampered ciphertext.
     #[test]
@@ -4868,6 +5118,245 @@ mod tests {
                     "forged trace ({label}) must not verify"
                 ),
                 Err(_) => { /* prover refused — also acceptable */ }
+            }
+        }
+    }
+
+    /// A decrypted send whose hidden plaintexts are at or above 2^64 (Immunefi #107738).
+    ///
+    /// `before` is the homomorphic sum of two honest encryptions of 2^63: digit 2 at row 63,
+    /// which normalizes to the single bit 64. `decrypt_amount` and the honest prover refuse it,
+    /// so the core witness is rebuilt by hand; `after` encrypts the bit-64 message, the amount
+    /// is 0. Returns the trace (with honest range columns) and everything needed to verify it.
+    #[allow(clippy::type_complexity)]
+    fn above_u64_send() -> (
+        RowMajorMatrix<F>,
+        Vec<F>,
+        RegevPk,
+        RegevPk,
+        RegevCiphertext,
+        RegevCiphertext,
+        RegevCiphertext,
+    ) {
+        let mut rng = SmallRng::seed_from_u64(3_750);
+        let (sender_pk, sender_sk) = channel_keygen(&mut rng);
+        let (recipient_pk, _) = channel_keygen(&mut rng);
+        let half = 1u64 << 63;
+        let (narrow, _) = encrypt_amount(&mut rng, &sender_pk, half).unwrap();
+        let (other, _) = encrypt_amount(&mut rng, &sender_pk, half).unwrap();
+        let before = add_ciphertexts(&narrow, &other).unwrap();
+        assert!(matches!(
+            decrypt_amount(&sender_sk, &before),
+            Err(RegevError::DecryptOverflow)
+        ));
+
+        let spk = to_upstream_pk(&sender_pk).unwrap();
+        let rpk = to_upstream_pk(&recipient_pk).unwrap();
+        let ubefore = to_upstream_ct(&before).unwrap();
+        assert!(matches!(
+            build_decryption_witness(&spk, &sender_sk, &ubefore),
+            Err(RegevError::DecryptOverflow)
+        ));
+
+        // The key half of the core witness does not depend on the ciphertext; the decryption
+        // half is recomputed for `before` with the normalization run over all n rows.
+        let mut core =
+            build_decryption_witness(&spk, &sender_sk, &to_upstream_ct(&narrow).unwrap()).unwrap();
+        let (c1s_lo, k_v) = negacyclic_mul_with_quotient(&ubefore.c1, &core.s_field);
+        core.v = ubefore
+            .c2
+            .iter()
+            .zip(&c1s_lo)
+            .map(|(&c2, &x)| c2 - x)
+            .collect();
+        core.k_v = k_v;
+        let mut carry = 0u16;
+        for i in 0..REGEV_N {
+            let w = (core.v[i].as_canonical_u32() as u64 + HALF_DELTA_U32 as u64) % REGEV_Q as u64;
+            core.digits[i] = (w / DELTA_U32 as u64) as u8;
+            core.noise_shifted[i] = (w % DELTA_U32 as u64) as u32;
+            core.carries[i] = carry;
+            let t = core.digits[i] as u16 + carry;
+            core.bits[i] = (t & 1) as u8;
+            carry = t >> 1;
+        }
+        assert_eq!(carry, 0);
+        let set: Vec<usize> = (0..REGEV_N).filter(|&i| core.bits[i] == 1).collect();
+        assert_eq!(set, vec![64], "before must normalize to exactly 2^64");
+
+        let mut m = vec![0u8; REGEV_N];
+        m[64] = 1;
+        let (uafter, after_w) = regev_plonky3::encrypt(&mut rng, &channel_regev_params(), &spk, &m);
+        let after = RegevCiphertext {
+            c1: uafter.c1.iter().map(|x| x.as_canonical_u32()).collect(),
+            c2: uafter.c2.iter().map(|x| x.as_canonical_u32()).collect(),
+        };
+        let (enc_amount, enc_amount_w) = encrypt_amount(&mut rng, &recipient_pk, 0).unwrap();
+        let uamount = to_upstream_ct(&enc_amount).unwrap();
+        let ct_refs = [&uafter, &uamount];
+        let trace = generate_decrypted_dual_key_trace(
+            &DS_SHAPE,
+            &spk,
+            &rpk,
+            &ubefore,
+            &core,
+            &ct_refs,
+            &[&after_w, &enc_amount_w.witness],
+        );
+        let pvs = decrypted_dual_key_public_values(
+            CHANNEL_TX_DECRYPTED_ZKP_DOMAIN,
+            &[],
+            &spk,
+            &rpk,
+            &ubefore,
+            &ct_refs,
+        );
+        (
+            trace,
+            pvs,
+            sender_pk,
+            recipient_pk,
+            before,
+            enc_amount,
+            after,
+        )
+    }
+
+    /// Immunefi #107738: a proof whose hidden `before`/`after` plaintexts carry bit 64 must not
+    /// verify. Every other constraint of the statement holds for this trace (the conservation
+    /// chain runs over all n rows), so only the u64 range constraint refuses it.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "run with --release")]
+    fn decrypted_send_rejects_plaintexts_above_u64() {
+        let (trace, pvs, sender_pk, recipient_pk, before, enc_amount, after) = above_u64_send();
+        let air = DecryptedDualKeyAir::<F>::send(REGEV_N);
+        let verify = |proof: &[u8]| {
+            verify_channel_tx_decrypted(
+                LEVEL,
+                &sender_pk,
+                &recipient_pk,
+                &before,
+                &enc_amount,
+                &after,
+                proof,
+            )
+        };
+        let (cnt_col, sel_col) = (DS_SHAPE.range_cnt_col(), DS_SHAPE.range_sel_col());
+        let width = DS_SHAPE.num_cols();
+        type Forge = Box<dyn Fn(&mut RowMajorMatrix<F>)>;
+        let cases: Vec<(&str, Forge)> = vec![
+            // Honest range columns: `sel * m` fails on row 64.
+            ("honest range columns", Box::new(|_| {})),
+            // The selector never rises: its last-row value is not 1.
+            (
+                "selector held at zero",
+                Box::new(move |t| {
+                    for row in 0..REGEV_N {
+                        t.values[row * width + sel_col] = F::ZERO;
+                    }
+                }),
+            ),
+            // The selector rises one row late: it changes on a transition other than 63 -> 64.
+            (
+                "selector rises at row 65",
+                Box::new(move |t| t.values[64 * width + sel_col] = F::ZERO),
+            ),
+            // The counter stalls for one row so that it reads 63 on row 64, and the selector
+            // rises there: the counter increment fails.
+            (
+                "counter delayed by one row",
+                Box::new(move |t| {
+                    for row in 63..REGEV_N {
+                        t.values[row * width + cnt_col] = F::from_usize(row - 1);
+                    }
+                    t.values[64 * width + sel_col] = F::ZERO;
+                }),
+            ),
+        ];
+        for (label, forge) in cases {
+            let mut forged = trace.clone();
+            forge(&mut forged);
+            if let Ok(proof) = prove_one(&LEVEL.config(), &air, &forged, pvs.clone()) {
+                assert!(
+                    verify(&proof).is_err(),
+                    "a send with plaintext bit 64 set must not verify ({label})"
+                );
+            }
+        }
+    }
+
+    /// The u64 range columns are pinned for honest plaintexts too: a valid send whose selector
+    /// or counter column deviates from the fixed pattern does not verify.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "run with --release")]
+    fn decrypted_send_rejects_forged_range_columns() {
+        let mut rng = SmallRng::seed_from_u64(3_770);
+        let (sender_pk, sender_sk) = channel_keygen(&mut rng);
+        let (recipient_pk, _) = channel_keygen(&mut rng);
+        let (before, _) = encrypt_amount(&mut rng, &sender_pk, u64::MAX).unwrap();
+        let (enc_amount, enc_amount_w) = encrypt_amount(&mut rng, &recipient_pk, 1).unwrap();
+        let (after, after_w) = encrypt_amount(&mut rng, &sender_pk, u64::MAX - 1).unwrap();
+        let spk = to_upstream_pk(&sender_pk).unwrap();
+        let rpk = to_upstream_pk(&recipient_pk).unwrap();
+        let ubefore = to_upstream_ct(&before).unwrap();
+        let uamount = to_upstream_ct(&enc_amount).unwrap();
+        let uafter = to_upstream_ct(&after).unwrap();
+        let core = build_decryption_witness(&spk, &sender_sk, &ubefore).unwrap();
+        let ct_refs = [&uafter, &uamount];
+        let honest = generate_decrypted_dual_key_trace(
+            &DS_SHAPE,
+            &spk,
+            &rpk,
+            &ubefore,
+            &core,
+            &ct_refs,
+            &[&after_w.witness, &enc_amount_w.witness],
+        );
+        let pvs = decrypted_dual_key_public_values(
+            CHANNEL_TX_DECRYPTED_ZKP_DOMAIN,
+            &[],
+            &spk,
+            &rpk,
+            &ubefore,
+            &ct_refs,
+        );
+        let air = DecryptedDualKeyAir::<F>::send(REGEV_N);
+        let verify = |proof: &[u8]| {
+            verify_channel_tx_decrypted(
+                LEVEL,
+                &sender_pk,
+                &recipient_pk,
+                &before,
+                &enc_amount,
+                &after,
+                proof,
+            )
+        };
+        // All 64 amount bits set (`before = u64::MAX`) is inside the range.
+        let ok = prove_one(&LEVEL.config(), &air, &honest, pvs.clone()).unwrap();
+        verify(&ok).unwrap();
+
+        let (cnt_col, sel_col) = (DS_SHAPE.range_cnt_col(), DS_SHAPE.range_sel_col());
+        let width = DS_SHAPE.num_cols();
+        for (label, row, col, value) in [
+            ("selector set on row 63", 63, sel_col, F::ONE),
+            ("selector cleared on row 64", 64, sel_col, F::ZERO),
+            (
+                "selector cleared on the last row",
+                REGEV_N - 1,
+                sel_col,
+                F::ZERO,
+            ),
+            ("counter nonzero on row 0", 0, cnt_col, F::ONE),
+            ("counter skips on row 100", 100, cnt_col, F::from_usize(63)),
+        ] {
+            let mut forged = honest.clone();
+            forged.values[row * width + col] = value;
+            if let Ok(proof) = prove_one(&LEVEL.config(), &air, &forged, pvs.clone()) {
+                assert!(
+                    verify(&proof).is_err(),
+                    "forged range column ({label}) must not verify"
+                );
             }
         }
     }

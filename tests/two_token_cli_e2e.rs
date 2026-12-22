@@ -162,6 +162,8 @@ impl Drop for WorkspaceGuard {
         ] {
             let _ = std::fs::remove_file(repo_root().join(f));
         }
+        // What the co-signer retains for a credit to a delegate slot, if this flow makes one.
+        let _ = std::fs::remove_dir_all(repo_root().join("credit_evidence"));
     }
 }
 

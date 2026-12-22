@@ -2050,7 +2050,7 @@ function digestCommittedStateJson(state) {
   return claimCanonicalJson(committed);
 }
 
-async function archiveVerifiedClaimSnapshot(snapshotJson) {
+async function archiveVerifiedClaimSnapshot(snapshotJson, verifiedHead) {
   if (typeof snapshotJson !== 'string'
       || new TextEncoder().encode(snapshotJson).byteLength > MAX_CLAIM_SNAPSHOT_BYTES) {
     throw new Error('verified claim snapshot exceeds the browser archive limit');
@@ -2071,7 +2071,7 @@ async function archiveVerifiedClaimSnapshot(snapshotJson) {
       let conflict = null;
       existing.onsuccess = () => {
         if (!existing.result) {
-          store.add({ key, channelId, digest, snapshotJson });
+          store.add({ key, channelId, digest, snapshotJson, verifiedHead });
           return;
         }
         // The key names `state.digest`, so the only integrity claim this entry can make is "this
@@ -2100,7 +2100,7 @@ async function archiveVerifiedClaimSnapshot(snapshotJson) {
         }
         // Same head, refreshed envelope: keep the NEWEST record/members so restart recovery
         // imports a snapshot that still matches the live channel.
-        store.put({ key, channelId, digest, snapshotJson });
+        store.put({ key, channelId, digest, snapshotJson, verifiedHead: verifiedHead || existing.result.verifiedHead });
       };
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error || new Error('cannot archive verified claim snapshot'));
@@ -2119,7 +2119,7 @@ async function loadVerifiedClaimSnapshot(channelId, digest) {
       request.onsuccess = () => resolve(request.result || null);
       request.onerror = () => reject(request.error || new Error('cannot read claim snapshot archive'));
     });
-    return entry && entry.snapshotJson || null;
+    return entry && entry.snapshotJson ? entry : null;
   } finally { db.close(); }
 }
 
@@ -2143,12 +2143,35 @@ function claimCanonicalJson(value) {
   return JSON.stringify(value);
 }
 
+// The wasm session keeps its own record of the cells it verified and of the ciphertexts it built
+// (wallet_verified_head): a withdrawal claim decrypts, and so publishes, only a cell that record
+// accounts for. The session is lost on reload, so the latest record is kept here and handed back
+// after keygen. It is authenticated under the wallet's key: this store is not an authority.
+const VERIFIED_HEAD_KEY = 'intmax3-verified-head-v1:';
+const VERIFIED_HEAD_BUILDS = ['send', 'sendInterChannel', 'burnSend', 'refresh'];
+async function saveVerifiedHead() {
+  const record = await callWorker('verifiedHead');
+  if (!myPkG || typeof record !== 'string' || record === 'null' || !record) return null;
+  localStorage.setItem(VERIFIED_HEAD_KEY + String(myPkG).toLowerCase(), record);
+  return record;
+}
 async function noteVerifiedHead(action, payload, ok, result) {
+  if (ok && action === 'keygenSeeded') {
+    const saved = localStorage.getItem(VERIFIED_HEAD_KEY + String(JSON.parse(result).pkG).toLowerCase());
+    if (saved) {
+      try { await callWorker('restoreVerifiedHead', { recordJson: saved }); }
+      catch (e) { log('stored record of verified cells was refused (' + e.message + '); without it this session accounts for its slot from the evidence the co-signers serve (its own last debit and the credits on it)', 'err'); }
+    }
+    return;
+  }
+  // A built ciphertext is recorded before the caller can submit its payload: the head that
+  // installs it must find it in the record even if this page reloads in between.
+  if (ok && VERIFIED_HEAD_BUILDS.includes(action)) { await saveVerifiedHead(); return; }
   if (action !== 'finalize' && action !== 'importView') return;
   if (!ok) { myViewDigest = null; return; }
   // Every own-slot view WASM verified is archived: a withdrawal claim must later prove against the
-  // exact Manager-finalized head, which the relay may no longer serve.
-  await archiveVerifiedClaimSnapshot(payload.viewJson);
+  // exact Manager-finalized head, which the relay may no longer serve. Its record goes with it.
+  await archiveVerifiedClaimSnapshot(payload.viewJson, await saveVerifiedHead());
   try { myViewDigest = String(JSON.parse(payload.viewJson).state.digest).toLowerCase(); } catch (_) { myViewDigest = null; }
 }
 
@@ -2161,8 +2184,39 @@ async function bindSessionDeployment() {
   const info = await fetchDeploymentInfo();
   await call('setDeployment', { chainId: info.chainId, rollup: info.rollup });
 }
+// A head that credits this slot is adopted only together with the proofs the co-signers verified
+// for those credits (the sender's E-1 / E-2 proof, or the deposit the ciphertext is derived
+// from): the wasm re-verifies each one and rebuilds its cell from them before it accepts the new
+// cell (src/slot_view.rs). A session without a record of the slot (restored from the seed,
+// cleared storage, another device) also needs the proof of this wallet's own last debit, which
+// only its key can have produced. The wasm says which records it has not verified yet; they are
+// fetched from the relay next to the view. Without them the wasm refuses the head and keeps the
+// last one it verified.
+async function withCreditEvidence(payload) {
+  if (!payload || typeof payload.viewJson !== 'string' || payload.evidenceJson) return payload;
+  const request = JSON.parse(await callWorker('creditEvidenceRequest', { viewJson: payload.viewJson }));
+  if (!Array.isArray(request.need) || request.need.length === 0) return payload;
+  // The record arrays are joined as text: they are megabytes of proof bytes that only the wasm
+  // needs to parse.
+  const records = [];
+  for (const n of request.need) {
+    // The wasm states the query of each entry (`query`: the cell, and the cell or record-less
+    // state this session starts from); a package without it gets the three-field form.
+    const need = typeof n.query === 'string' && n.query ? n.query : Number(n.tokenSlot) + ':' + String(n.cell).toLowerCase() + ':' + Number(n.count);
+    const r = await fetch('/api/credit-evidence?channel=' + Number(request.channel) + '&slot=' + Number(request.slot) + '&need=' + need);
+    const text = await r.text();
+    if (!r.ok) {
+      let detail; try { detail = JSON.parse(text); } catch (_) {}
+      throw new Error('the relay did not serve the proof of a credit to this slot (' + (detail && detail.error || text) + '); the head that carries it is not adopted');
+    }
+    const inner = text.trim().replace(/^\[/, '').replace(/\]$/, '').trim();
+    if (inner) records.push(inner);
+  }
+  return { ...payload, evidenceJson: '[' + records.join(',') + ']' };
+}
 function call(action, payload={}) {
-  if (action === 'importView') return bindSessionDeployment().then(() => callWorker(action, payload));
+  if (action === 'importView') return bindSessionDeployment().then(() => withCreditEvidence(payload)).then((p) => callWorker(action, p));
+  if (action === 'finalize') return withCreditEvidence(payload).then((p) => callWorker(action, p));
   return callWorker(action, payload);
 }
 function callWorker(action, payload={}) {
@@ -3670,7 +3724,13 @@ async function assertClaimCloseOnL1(context, network) {
 async function ensureFinalizedClaimSnapshot(context) {
   const wanted = String(context.finalized.finalChannelStateDigest).toLowerCase();
   if (myViewDigest === wanted) return;
-  let viewJson = await loadVerifiedClaimSnapshot(context.authority.channelId, wanted);
+  const archived = await loadVerifiedClaimSnapshot(context.authority.channelId, wanted);
+  let viewJson = archived && archived.snapshotJson;
+  // An earlier head than the wallet's latest is claimable only with the record the wallet issued
+  // when it verified that head.
+  if (archived && archived.verifiedHead) {
+    await callWorker('restoreVerifiedHead', { recordJson: archived.verifiedHead });
+  }
   if (!viewJson) {
     const current = await fetchMyView();
     let digest = '';

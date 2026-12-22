@@ -21,7 +21,8 @@
 //!
 //! Owned plaintext maps must contain successful decryption results for the exact state's
 //! ciphertext under its registered recipient key. A supplied number or a refresh proof is not
-//! a substitute. The current hidden-message refresh AIR alone does not prove a u64 range.
+//! a substitute: the refresh AIR bounds its hidden plaintext to u64, but a bound recorded here
+//! is one this signer established itself.
 
 use std::collections::BTreeMap;
 
@@ -75,6 +76,10 @@ pub enum CreditSafetyError {
         "recipient range evidence required before signing credit to ({slot}, {token_slot}); retain the current head and obtain recipient evidence or reduce/restructure the credit"
     )]
     RangeEvidenceRequired { slot: usize, token_slot: usize },
+    #[error(
+        "initial cell ({slot}, {token_slot}) is not the canonical zero ciphertext and this signer cannot open it; a genesis or joined slot must start from an exactly known balance"
+    )]
+    InitialCellNotCanonical { slot: usize, token_slot: usize },
 }
 
 impl CreditSafetyError {
@@ -116,13 +121,38 @@ impl ChannelCreditBounds {
         Ok(result)
     }
 
-    /// Genesis/join initializer for openings the caller has already independently verified.
-    /// This is deliberately not an "accept claimed balances" constructor. Partial maps are
-    /// allowed: other active cells remain unknown unless the token fund supplies a safe bound.
+    /// Initializer for openings the caller has already independently verified. This is
+    /// deliberately not an "accept claimed balances" constructor. Partial maps are allowed:
+    /// other active cells remain unknown unless the token fund supplies a safe bound. A state
+    /// with no authenticated predecessor (a genesis) uses [`Self::opening`] instead.
     pub fn from_known_openings(
         state: &ChannelState,
         verified_openings: &OwnedPlaintexts,
     ) -> Result<Self, CreditSafetyError> {
+        Self::bootstrap(state, verified_openings)
+    }
+
+    /// Bounds of a state that has no authenticated predecessor (a genesis): EVERY active cell
+    /// must have an exact opening in `verified_openings` — the canonical zero ciphertext, or a
+    /// decryption under a key the caller holds.
+    ///
+    /// SECURITY: nothing proves a genesis cell. The token-fund bound [`Self::bootstrap`] falls
+    /// back on presupposes conservation, which holds for a genesis only if every cell is what
+    /// its builder says. A cell nobody opened could hold a plaintext at or above 2^64, which no
+    /// decrypted send can spend and no withdrawal claim can open, and it would make the pooled
+    /// bounds of every later transition wrong.
+    pub fn opening(
+        state: &ChannelState,
+        verified_openings: &OwnedPlaintexts,
+    ) -> Result<Self, CreditSafetyError> {
+        let (active, tokens) = checked_layout(state)?;
+        for slot in 0..active {
+            for token_slot in 0..tokens {
+                if !verified_openings.contains_key(&(slot, token_slot)) {
+                    return Err(CreditSafetyError::InitialCellNotCanonical { slot, token_slot });
+                }
+            }
+        }
         Self::bootstrap(state, verified_openings)
     }
 
@@ -199,6 +229,27 @@ impl ChannelCreditBounds {
             prev.unallocated_confirmed_incoming,
             next.unallocated_confirmed_incoming,
         );
+        // SECURITY: a slot the predecessor did not hold (a delegate join) holds nothing, and
+        // no proof accompanies its row. It must open at exactly the canonical zero ciphertext
+        // with no credit on it: any other ciphertext there is a hidden balance nothing bounds
+        // (the pooled bound below would call it zero), and one at or above 2^64 could never be
+        // spent by a decrypted send or opened by a withdrawal claim.
+        let zero = crate::common::balance_state::zero_ciphertext();
+        for slot in prev.balance_state.enc_balances.len()..next_active {
+            let pending = next
+                .balance_state
+                .pending_adds
+                .get(slot)
+                .ok_or(CreditSafetyError::InvalidLayout("pending_adds row count"))?;
+            for token_slot in 0..next_tokens {
+                if &next.balance_state.enc_balances[slot][token_slot] != zero
+                    || pending[token_slot] != 0
+                {
+                    return Err(CreditSafetyError::InitialCellNotCanonical { slot, token_slot });
+                }
+            }
+        }
+
         let mut pools = [Some(0); MAX_CHANNEL_TOKENS];
         let mut changed = vec![[false; MAX_CHANNEL_TOKENS]; next_active];
         for (token_slot, pool) in pools.iter_mut().enumerate().take(next_tokens) {
@@ -655,6 +706,88 @@ mod tests {
             bounds.advance_authenticated(&prev, &next, &OwnedPlaintexts::new()),
             Err(CreditSafetyError::RegistryChanged)
         );
+    }
+
+    /// `prev` plus one joined delegate slot whose row holds `cell` at token 0.
+    fn joined(prev: &ChannelState, cell: crate::regev::RegevCiphertext, adds: u32) -> ChannelState {
+        let mut next = child(prev, &[]);
+        next.balance_state.delegate_count += 1;
+        let mut row = crate::common::balance_state::zero_token_row();
+        row[0] = cell;
+        next.balance_state.enc_balances.push(row);
+        let mut pending = [0u32; MAX_CHANNEL_TOKENS];
+        pending[0] = adds;
+        next.balance_state.pending_adds.push(pending);
+        next.balance_state
+            .regev_pk_digests
+            .push(U256::from(77u64).into());
+        next.balance_state.recipients.push(Address::default());
+        next
+    }
+
+    /// A joined slot holds nothing: its opening cell is the canonical zero ciphertext with no
+    /// credit on it. Any other ciphertext there is a hidden balance no proof bounds, which the
+    /// decrypted-send AIR could never spend if it were at or above 2^64.
+    #[test]
+    fn a_joined_slot_must_open_at_the_canonical_zero() {
+        let prev = state(U256::from(100u64));
+        let bounds = ChannelCreditBounds::bootstrap(&prev, &OwnedPlaintexts::new()).unwrap();
+        let zero = crate::common::balance_state::zero_ciphertext().clone();
+        let honest = joined(&prev, zero.clone(), 0);
+        let after = bounds
+            .advance_authenticated(&prev, &honest, &OwnedPlaintexts::new())
+            .expect("a join at the canonical zero advances");
+        assert_eq!(after.upper_bounds[3][0], Some(0));
+
+        let mut opaque = zero.clone();
+        opaque.c1[0] += 1;
+        for (what, next) in [
+            ("a joiner-chosen ciphertext", joined(&prev, opaque, 0)),
+            ("a zero cell with a credit count", joined(&prev, zero, 1)),
+        ] {
+            assert_eq!(
+                bounds.advance_authenticated(&prev, &next, &OwnedPlaintexts::new()),
+                Err(CreditSafetyError::InitialCellNotCanonical {
+                    slot: 3,
+                    token_slot: 0
+                }),
+                "{what}"
+            );
+        }
+    }
+
+    /// A genesis has no predecessor and no transition proof: every active cell must be opened
+    /// exactly (the canonical zero, or a decryption under a key this signer holds).
+    #[test]
+    fn a_genesis_needs_an_exact_opening_of_every_active_cell() {
+        let mut genesis = state(U256::from(100u64));
+        genesis.balance_state.enc_balances[1][0].c1[0] += 1;
+        // The fund bound alone (`bootstrap`) would call the unopened cell "at most 100".
+        assert_eq!(
+            ChannelCreditBounds::bootstrap(&genesis, &OwnedPlaintexts::new())
+                .unwrap()
+                .upper_bounds[1][0],
+            Some(100)
+        );
+        let zero_cells = BTreeMap::from([((0, 0), 0), ((2, 0), 0)]);
+        assert_eq!(
+            ChannelCreditBounds::opening(&genesis, &zero_cells),
+            Err(CreditSafetyError::InitialCellNotCanonical {
+                slot: 1,
+                token_slot: 0
+            })
+        );
+        let mut all = zero_cells.clone();
+        all.insert((1, 0), 40);
+        let bounds = ChannelCreditBounds::opening(&genesis, &all).expect("every cell opened");
+        assert_eq!(bounds.upper_bounds[1][0], Some(40));
+        bounds.validate_for(&genesis).unwrap();
+        // An opening above the token fund is still refused.
+        all.insert((1, 0), 101);
+        assert!(matches!(
+            ChannelCreditBounds::opening(&genesis, &all),
+            Err(CreditSafetyError::InconsistentPlaintext { .. })
+        ));
     }
 
     #[test]

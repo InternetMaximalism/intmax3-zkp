@@ -68,7 +68,18 @@ const CALLS = {
   // Co-signer sessions only: the wasm refuses a full snapshot for a delegate slot.
   importChannel: (a) => wasm.wallet_import_channel(a.snapshotJson),
   // A delegate imports only its own slot view (signed header + own row + Merkle path).
-  importView: (a) => wasm.wallet_import_view(a.viewJson),
+  // `evidenceJson` (optional): the credit evidence the relay served for this view
+  // (/api/credit-evidence), which the wasm re-verifies before it accepts a credited cell.
+  importView: (a) => wasm.wallet_import_view(a.viewJson, a.evidenceJson),
+  // Which records of this view's cells the session has not verified yet: { channel, slot, need: [{
+  // tokenSlot, cell, count, from, query }] } (empty `need`: nothing to fetch). `query` is the
+  // `need=` value for /api/credit-evidence; it names the cell the session starts from.
+  creditEvidenceRequest: (a) => {
+    if (typeof wasm.wallet_credit_evidence_request !== 'function') {
+      throw new Error('this wallet build (pkg/) cannot verify the proofs of credits to its slot (wallet_credit_evidence_request is missing); rebuild and redeploy the wasm package');
+    }
+    return wasm.wallet_credit_evidence_request(a.viewJson);
+  },
   balance: () => wasm.wallet_balance(),
   // `recipientJson` = the recipient slot's public record from /api/member: {slot, pkG, pkB, regevPk}.
   send: (a) => wasm.wallet_send(a.recipientJson, BigInt(a.amount), tokenSlotArg(a.tokenSlot)),
@@ -81,7 +92,7 @@ const CALLS = {
   ),
   refresh: (a) => wasm.wallet_refresh(tokenSlotArg(a.tokenSlot)),
   cosign: (a) => wasm.wallet_cosign(a.payloadJson),
-  finalize: (a) => wasm.wallet_finalize(a.viewJson),
+  finalize: (a) => wasm.wallet_finalize(a.viewJson, a.evidenceJson),
   finalizeState: (a) => wasm.wallet_finalize_state(a.stateJson),
   // In-WASM claim proving: returns only the public claim tuple and its self-verified proof. The
   // claim circuit does not fit wasm32, so the page uses `claimDelegation` instead.
@@ -93,6 +104,16 @@ const CALLS = {
   claimDelegation: (a) => wasm.wallet_claim_delegation(
     a.finalizedContextJson, claimTokenSlot(a.tokenSlot)
   ),
+  // The session's own record of the cells it verified and the ciphertexts it built (JSON text,
+  // 'null' before the first import). The page persists it and hands it back after a reload: a
+  // claim decrypts only a cell this record accounts for.
+  verifiedHead: () => {
+    if (typeof wasm.wallet_verified_head !== 'function') {
+      throw new Error('this wallet build (pkg/) keeps no record of the cells it verified (wallet_verified_head is missing); rebuild and redeploy the wasm package');
+    }
+    return wasm.wallet_verified_head();
+  },
+  restoreVerifiedHead: (a) => wasm.wallet_restore_verified_head(a.recordJson),
 };
 
 async function dispatch(e) {

@@ -248,6 +248,7 @@ fn next_descriptor(
         receiver_pk: keys[1].regev_pk.clone(),
         sender_before_ct: RegevCiphertext::padding(),
         sender_after_ct: RegevCiphertext::padding(),
+        source_pre_debit: None,
         sender_delta_ct: sender_delta,
         receiver_delta,
         inter_channel_tx,
@@ -263,6 +264,8 @@ fn next_descriptor(
         record: snapshot.record.clone(),
         destination_recipient_pk: keys[1].regev_pk.clone(),
         aggregate_manifest: None,
+        // This fixture never passes the co-signer send gate, which is what reads the proof.
+        accumulator_append: None,
     };
     (signed_state, debit_payload, descriptor)
 }

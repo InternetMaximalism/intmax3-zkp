@@ -1244,6 +1244,32 @@ pub(super) fn cmd_cosign_inter_credit(args: &[String]) {
     )
     .unwrap_or_else(|error| die(error));
 
+    // The recipient's wallet accepts this credit only with the E-2 evidence verified above
+    // (`slot_view::VerifiedHead::advance`): retain it before the credited head is committed.
+    {
+        let descriptor = &package.descriptor;
+        let token_slot = resolve_local_token_slot(
+            &applied.bundle_apply.balance_state,
+            descriptor.inter_channel_tx.token_index,
+        )
+        .unwrap_or_else(|error| die(error));
+        let evidence = intmax3_zkp::slot_view::CreditEvidence::inter_channel(descriptor)
+            .unwrap_or_else(|error| die(error));
+        let receiver_delta = descriptor.inter_channel_tx.receiver_deltas[0]
+            .amount
+            .clone();
+        retain_credit_evidence(
+            &b_state.snapshot.record,
+            &applied.bundle_apply,
+            vec![(
+                descriptor.recipient_slot,
+                token_slot as u8,
+                receiver_delta,
+                evidence,
+            )],
+        );
+    }
+
     // ---- COMMIT: PREPARED journal with the complete post-state, fsynced before the channel
     // moves; `recover-inter-transfers` (run by every later command) finishes a torn commit.
     let mut journal =

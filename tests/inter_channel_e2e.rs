@@ -20,9 +20,10 @@ use intmax3_zkp::{
             common::recipient::calculate_recipient_from_user_id, spend_circuit::SpendCircuit,
         },
         channel::state_update_verifier::{
-            ChannelProofEnvelope, ChannelProofVerifier, ChannelStateUpdateError,
-            ChannelStateUpdatePublicInputs, InterChannelFundImportUpdateWitness,
-            InterChannelSendUpdateWitness, ReceiverBundleApplyUpdateWitness,
+            AccumulatorAppendProof, ChannelProofEnvelope, ChannelProofVerifier,
+            ChannelStateUpdateError, ChannelStateUpdatePublicInputs,
+            InterChannelFundImportUpdateWitness, InterChannelSendUpdateWitness,
+            ReceiverBundleApplyUpdateWitness, SourcePreDebitOpening,
         },
         test_utils::{
             balance_witness_generator::{BalanceWitnessGenerator, ReceiveDepositData},
@@ -48,8 +49,8 @@ use intmax3_zkp::{
     wallet_core::{
         ChannelBalanceAttestation, MemberInfo, MemberKeys, add_signature,
         assemble_genesis_state_backed, build_record, inter_channel_base_transfer,
-        inter_channel_tx_v2, sign_state, sign_state_if_backed, verify_all_signatures,
-        verify_channel_backing,
+        inter_channel_tx_v2, sign_channel_tx_sender, sign_state, sign_state_if_backed,
+        verify_all_signatures, verify_channel_backing,
     },
 };
 use plonky2::{
@@ -455,7 +456,15 @@ fn inter_channel_transfer_real_deposit_backed() {
         Bytes32::from(b_pks[0].poseidon_digest()),
         receiver_delta.0.digest(),
     );
-    let base_transfer = inter_channel_base_transfer(b_keys[0].pk_g(), 0, AMT, tx_leaf);
+    // The CANONICAL base transfer of the descriptor below: the UID recipient of the destination
+    // channel under the zero salt. The send witness rebuilds it from the signed tx and refuses a
+    // commitment or tx tree root over any other transfer (Immunefi #107891 / #108128).
+    let base_transfer = inter_channel_base_transfer(
+        calculate_recipient_from_user_id(b_id, Salt::default()),
+        0,
+        AMT,
+        tx_leaf,
+    );
     let (_, base_tx_tree) = inter_channel_tx_v2(a_id, &base_transfer, 1);
     let tx_tree_root = Bytes32::from(base_tx_tree.get_root());
 
@@ -465,6 +474,11 @@ fn inter_channel_transfer_real_deposit_backed() {
     // descriptor's own fields and refuse a mismatch fail-closed BEFORE absorbing it, so the test
     // builds it with the canonical helper — a synthetic constant is not a legal descriptor.
     let inter_tx_hash = inter_channel_tx_hash(a_id, b_id, 0, tx_tree_root, tx_leaf);
+    // The debit appends its `tx_hash` to channel A's (empty) settled-tx accumulator; the send
+    // witness checks the append against the signed previous root (Immunefi #106282).
+    let mut a_accumulator = intmax3_zkp::wallet_core::default_settled_tx_accumulator();
+    a_accumulator.push(inter_tx_hash);
+    let a_accumulator_append = AccumulatorAppendProof::open(&a_accumulator, 0);
 
     // The settled-tx-chain entries of this transfer (Immunefi #105989 / #106841): the gates
     // derive them from the CANONICAL base transfer of the descriptor (UID recipient of the
@@ -508,6 +522,7 @@ fn inter_channel_transfer_real_deposit_backed() {
                 a_genesis.balance_state.settled_tx_chain,
                 send_entry,
             ),
+            settled_tx_accumulator_root: Bytes32::from(a_accumulator.get_root()),
             state_version: 1,
             ..a_genesis.balance_state.clone()
         },
@@ -521,7 +536,7 @@ fn inter_channel_transfer_real_deposit_backed() {
     }
     .with_computed_digest();
 
-    let inter_tx = InterChannelTx {
+    let mut inter_tx = InterChannelTx {
         tx_inclusion_proof: MerkleInclusionProof::default(),
         signed_small_block: SignedSmallBlock {
             message: SmallBlockRootMessage {
@@ -566,6 +581,12 @@ fn inter_channel_transfer_real_deposit_backed() {
         sender_hash_sig: Vec::new(),
         sender_pk_b: Bytes32::default(),
     };
+    // detail2 §P-2: the sender signs the tx digest with its registered hash-signature key; the
+    // send witness verifies it (Immunefi #108195).
+    inter_tx.sender_pk_b = a_keys[0].pk_b();
+    inter_tx.sender_hash_sig =
+        sign_channel_tx_sender(&a_keys[0], &inter_tx.signing_digest(), LEVEL)
+            .expect("sender hash-signature");
     let transport = ChannelProofEnvelope {
         role: TransitionProofRole::IntmaxTransport,
         backend: ProofBackend::Plonky2,
@@ -587,6 +608,10 @@ fn inter_channel_transfer_real_deposit_backed() {
         inter_channel_tx: inter_tx.clone(),
         amount: AMT,
         transport_proof: transport.clone(),
+        member_pk_bs: a_keys.iter().map(|k| k.pk_b()).collect(),
+        aggregate_manifest: None,
+        foreign_members: Vec::new(),
+        accumulator_append: a_accumulator_append,
     };
     let tverify = StructuralTransport;
     let pis = send
@@ -606,7 +631,7 @@ fn inter_channel_transfer_real_deposit_backed() {
     ));
     let incoming_proof = incoming_tree.prove(0);
     let pending_root = Bytes32::from(incoming_tree.get_root());
-    incoming_tree.update(0, inter_tx.tx_hash);
+    incoming_tree.update(0, inter_tx.tx_hash).unwrap();
     let applied_root = Bytes32::from(incoming_tree.get_root());
     let mut b_import = ChannelState {
         epoch: b_genesis.epoch + 1,
@@ -638,12 +663,17 @@ fn inter_channel_transfer_real_deposit_backed() {
         .expect("b_import member-signed");
     let import = InterChannelFundImportUpdateWitness {
         source_channel_record: a_record.clone(),
+        // The source channel's N-of-N-signed post-debit head and the TxV2 inclusion under the
+        // root it signs: the import credits only a debit channel A signed (Immunefi #107892).
+        source_signed_head: a_send.clone(),
+        tx_v2_merkle_proof: base_tx_tree.prove(a_id.as_u64()),
         receiver_channel_record: b_record.clone(),
         prev_state: b_genesis.clone(),
         next_state: b_import.clone(),
         inter_channel_tx: inter_tx.clone(),
         amount: AMT,
         transport_proof: transport.clone(),
+        accumulator_append: AccumulatorAppendProof::open(&incoming_tree, 0),
     };
     let ipis = import.verify(&tverify).expect("REAL fund import verifies");
     assert_eq!(ipis.kind, ChannelTransitionKind::InterChannelFundImport);
@@ -684,6 +714,10 @@ fn inter_channel_transfer_real_deposit_backed() {
         source_sender_pk: a_pks[0].clone(),
         sender_before_ct: a_ct0.clone(),
         sender_after_ct: alice_after_ct.clone(),
+        source_pre_debit: SourcePreDebitOpening::of(&a_genesis, 0, 0),
+        source_channel_record: a_record.clone(),
+        source_signed_head: a_send.clone(),
+        tx_v2_merkle_proof: base_tx_tree.prove(a_id.as_u64()),
         prev_state: b_import.clone(),
         next_state: b_bundle.clone(),
         inter_channel_tx: inter_tx.clone(),

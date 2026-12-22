@@ -16,6 +16,10 @@ minimal fixes, the regenerated wire-v3 fixture cohort, the wallet-core snapshot/
 Their historical sections remain history. This document does not describe the Lean models or the
 audit reports; see [lean-current-safety.md](audit/lean-current-safety.md) for that scope.
 
+**What belongs here:** the design as the code implements it, and dated records of design changes.
+No to-do items, open questions, work-in-progress notes, test-run logs, review status or decisions
+not to change something; those belong in the issue tracker, the PR or the audit documents.
+
 **How to read:** Chapter 1 (Overview) uses plain words and avoids type and function names. Every
 Overview line has an id (`N..` network, `C..` channels, `G..` deposit/close game). Chapter 2 (Detail)
 introduces the concrete names and cites the Overview lines it realises as `→ N12` etc. Source
@@ -1387,6 +1391,118 @@ digest or proof fixture changes.
   debit is immediate as before. The sending channel is free as soon as its debit is committed and
   admitted; the destination is never held.
 - **Not verified**: see the change's report; no run against a chain was made for this change.
+
+### 2.14 Changes of 2026-12-16 → 2026-12-21 (Immunefi findings and four internal re-hunts)
+
+Six commits (`de03edf9`, `7a588e2c`, `4fbaf4b2`, `5eb06321`, `d650297f`, `c04866fd`). The
+sections above already describe the resulting design where it changed (§IMCH and IMDP in §2.2, the
+subjective-finality import in §2.3); this section is the change record. Every circuit identity
+changed at least once: Rollup, Manager and materializer are redeployed together, and no channel or
+signed state made before `4fbaf4b2` is valid after it.
+
+Owner decisions taken in this period: the deposit fee is adjustable with a default of
+0.001 ether; signed states are bound to their deployment even at the cost of circuit changes; the
+inter-channel import condition is **subjective finality** (posted on Ethereum and the posted
+validity proof verified off-chain by the destination's members; no wait for the on-chain
+`finalize`), which replaces the "posted" rule of §2.13; a wallet-held slot claims through a
+delegated native prover (no Plonky2 proving in a browser).
+
+- **Deployment digest (IMDP).** `D = keccak256("IMDP" ‖ chainId ‖ rollup)` is the last eight limbs
+  of the IMCH preimage (139 → 147 limbs, still five keccak blocks). The posted-head seal carries
+  `D` (68 → 100 bytes); Close 103 → 111, cancel-close 29 → 37, signed-head 17 → 25 and
+  late-incoming 67 → 75 public inputs; the Manager and the materializer inject their own digest.
+  Signers, the block producer and the wasm wallet refuse a state whose word is zero or foreign.
+  Circuit degrees are unchanged.
+- **Inter-channel payment is two commands.** `cosign-inter-transfer` signs and commits the source
+  debit and leaves a pending-credit package; `cosign-inter-credit` signs the destination's import.
+  The package is untrusted and re-verified against the source's registration, its N-of-N
+  signatures and its anchored exit kit. The import is signed only when every finalizable chain of
+  posted proofs below the source block leads to it (`verify_inter_channel_credit_source_final`); a
+  finalizable side branch below the source block refuses the import.
+- **Exit kit anchoring.** A signer accepts an exit kit only when its root is finalized on Ethereum
+  or is in the block producer journal the signer replayed itself, and signs a debit only on a kit
+  that processed exactly up to the debit's block. The gates compare the whole verifier data, not
+  the circuit digest alone.
+- **Close game.** `cancel-close` rebuilds the pending close from `getPendingClose()`, so a member
+  cancels a close it did not submit. Posts for a frozen channel are accepted until
+  `frozenPostDeadline`; a close is finalized only against a backing that has processed every
+  posted block of the channel (`CloseBackingNotCurrent`); a stale pending close can be replaced;
+  the block producer does not stop on a sibling channel's freeze. `submitCloseIntent` refuses an
+  Active channel with no pending close before verifying the proof. One cancel per close, a minimum
+  cancel delay and a thaw after a cancel (from the Immunefi fixes).
+- **Posting bond.** A submission that stays first in line past the finalize deadline is removed
+  without a proof and forfeits `baseStake + postStake`; a removal without a proven fraud takes the
+  first submission in line only (`TimedOutNotFirstInLine`).
+- **Deposits.** Zero and above-u64 amounts are refused. A deposit pays the non-refundable
+  `depositFee` (storage, `setDepositFee` by the deployer, capped at `MAX_DEPOSIT_FEE` = 1 ether).
+  Deposits stay closed off the dev chain until the exit satellite is installed;
+  `bindManager` requires a canonical head only when the rollup already holds a deposit. The
+  deposit sequencer journals every deposit of one run in a single block producer block, whichever
+  channel it is for, and imports each channel leaf in deposit-index order; at most
+  `DEPOSIT_MAX_UNFINALIZED_BLOCKS` (default 4) deposit blocks stay unfinalized.
+- **Payout.** `withdrawToken` and the Manager's token payout also require the paying contract's own
+  balance to fall by exactly the amount, so a token that surcharges the sender reverts.
+- **Delegated claim.** The claim circuit does not fit a wasm32 wallet. The wallet exports a claim
+  delegation (its slot view of the closed state and the slot's Regev key pair), a native prover
+  returns the public artifact (`channel_member prove-claim-delegation`), and the wallet checks the
+  artifact against its own statement and submits it. The prover can read that slot's amounts; the
+  payout stays bound to the signed exit address. One job per slot and token, bounded queue, the key
+  reaches the prover on stdin and is never written to disk.
+- **Native verifiers and gates.** L1 deposit import keeps the fund's channel id and
+  `intmax_state_root` and requires an active depositor slot; amount relations compare before they
+  add; a ciphertext coefficient ≥ q is refused with an error; in-channel sends screen `enc_amount`
+  for key independence; a delegate join never inherits the previous head's `h2_tag`.
+- **Dependencies.** `vendor/plonky2_keccak-2507786` (CTL challenges absorb every looking value,
+  booleanity of the bit columns), `vendor/whir-3db5dec` and the `polygon-plonky2` submodule at
+  `9ce4cf34` (round constraint weights `[x, x², …]`); the unused `not-constrain-keccak` feature
+  and the direct Plonky3 0.4.2 dependency are removed.
+
+### 2.15 Changes of 2026-12-22 (native verifier bindings, append-only nullifiers, verified claim cells)
+
+Two Plonky2 receive circuits and the Regev AIRs changed, so the fixture cohort is regenerated and
+the wallet WASM, every binary and the contracts are deployed together.
+
+- **Nullifier insertion is append-only** (#108458, #108560, #106917;
+  `src/utils/trees/indexed_merkle_tree/insertion.rs`). `IndexedInsertionProof` additionally opens
+  the leaf hash at `index − 1` under the previous root and requires it non-empty; the sentinel at
+  index 0 is the base case, and `index = 0` has no valid `index − 1`. Native `get_new_root` and the
+  circuit agree. `ReceiveTransferCircuit` 12,804 → 12,838 gates and `ReceiveDepositCircuit`
+  4,740 → 4,775 gates, both still 2^16; the distinctness chains of the close circuits use
+  `conditional_get_new_root` and are unchanged. `IncrementalMerkleTree::update` returns an error
+  for an index beyond the leaves instead of panicking.
+- **u64 range in the decrypted AIRs** (#107738; `src/regev/transfer_stark.rs`). Two main columns (a
+  row counter and a selector that may flip only on the transition 63 → 64) and `sel · m = 0` on
+  every plaintext column (`m_before`, `m_after`, each delta); the refresh AIR has the same
+  constraint. Trace width 75 → 77 (send) and 85 → 87 (update), constraint degree 3, proof size
+  +66 and +379 bytes, prove time within run-to-run spread (native). A slot above u64 was already
+  unspendable by the honest prover; `ChannelCreditBounds::opening` now bounds the initial cells too:
+  every genesis cell is opened, a joined slot is the canonical zero, and a genesis is signed only
+  with the empty settled-tx accumulator root.
+- **The native transition verifiers check what only the co-signer gate checked**
+  (`src/circuits/channel/state_update_verifier.rs`; the wallet gate calls the same functions).
+  Send: the sender hash signature under the registered `pk_b` (#108195, #108005), the canonical
+  binding of `tx_tree_root` for a one-leaf block or the aggregate manifest for a window (#107891,
+  #108128). Fund import and receiver bundle: the source channel's N-of-N signed head, its
+  deployment, the `TxV2` inclusion (`verify_source_debit`, #107892), the sender key, the post-debit
+  ciphertext and, through a `SourcePreDebitOpening` (the pre-debit header that hashes to the signed
+  head's `prev_digest` plus the slot's Merkle path), the pre-debit ciphertext (#108189). Send, fund
+  import and L1 deposit import: an `AccumulatorAppendProof` that the new leaf is appended at the
+  first empty position (#106282); the library send gate requires it. Old descriptors and debit
+  payloads parse and are refused.
+- **A claim publishes only a cell the wallet can account for** (#108166; `src/slot_view.rs`
+  `VerifiedHead`). The wallet keeps an authenticated record of its verified cells. A head is adopted
+  only if each cell is unchanged, the canonical zero, a ciphertext the wallet built, or one of those
+  plus credits whose evidence it verifies (the sender's E-1 / E-2 proof and hash signature, or the
+  L1 deposit the ciphertext is derived from); each credit is accepted once, and a cell outside the
+  honest noise bound is refused before decryption (`decrypt_screened`). Both claim builders and
+  the delegation export require the final cell to be the recorded one.
+- **Evidence store.** The sig-cluster retains one record per transition that changes a delegate's
+  cell (`credit_evidence/`), debits included, and serves the ordered records from a named cell to
+  the head's cell. A wallet restored from its seed alone rebuilds its record from them: its own
+  debit proofs need its Regev secret, so they identify a ciphertext it built. Record sizes: about
+  0.7 MB per transfer, 453 bytes per deposit; records are kept.
+- **`DepositRecord` removed** (#108262): the per-deposit storage write that nothing read; one
+  reserved slot keeps the layout.
 
 ### Appendix A — Code comments known to be stale at `039e9e63`
 

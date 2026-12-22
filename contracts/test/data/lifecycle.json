@@ -76,6 +76,6 @@
     "final_ext_commitment": "0xa6f2912580fd576af59f95743f706b6b9dd056315fbfb309513d39b1893a3b8f",
     "prover": "0x0000000000000000000000000000000000000000"
   },
-  "proof_hash": "0x4c09c1f94505fded72c4b2b30e8091e65f4a51e0d334b186595302c0af7f4dd7",
-  "proof_length": 123884
+  "proof_hash": "0xfeadec0762d64613d6465cc57ba835a70f47d4311d277ef64cc9fd90da6fb7a4",
+  "proof_length": 123308
 }

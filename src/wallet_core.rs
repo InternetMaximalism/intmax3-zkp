@@ -33,11 +33,13 @@ use crate::{
             common::recipient::{calculate_recipient_from_user_id, extract_address_from_recipient},
         },
         channel::state_update_verifier::{
-            BalanceRefreshUpdateWitness, ChannelProofVerifier, ChannelStateUpdateError,
-            ChannelStateUpdatePublicInputs, InChannelTransferUpdateWitness,
-            InterChannelFundImportUpdateWitness, InterChannelSendUpdateWitness,
-            L1DepositImportUpdateWitness, ReceiverBundleApplyUpdateWitness,
-            TokenRegisterUpdateWitness, require_accumulator_push, verify_decrypted_transfer_proof,
+            AccumulatorAppendProof, BalanceRefreshUpdateWitness, ChannelProofVerifier,
+            ChannelStateUpdateError, ChannelStateUpdatePublicInputs,
+            InChannelTransferUpdateWitness, InterChannelFundImportUpdateWitness,
+            InterChannelSendUpdateWitness, L1DepositImportUpdateWitness,
+            ReceiverBundleApplyUpdateWitness, SourcePreDebitOpening, TokenRegisterUpdateWitness,
+            require_accumulator_push, verify_decrypted_transfer_proof,
+            verify_source_sender_ciphertexts,
         },
     },
     common::{
@@ -309,7 +311,7 @@ pub fn verify_state_sig(pk_g: Bytes32, digest: &Bytes32, sig: &[u8]) -> WResult<
 /// (`decompose_digest_to_limbs`), the SAME map the verifier recomputes; the proof's public values
 /// bind `[pk_b ‖ m]`. Production verification uses `RegevSecurityLevel::Production` — but the
 /// `level` is the caller's (tests pass `Test`).
-pub(crate) fn sign_channel_tx_sender(
+pub fn sign_channel_tx_sender(
     keys: &MemberKeys,
     tx_digest: &Bytes32,
     level: RegevSecurityLevel,
@@ -1584,6 +1586,20 @@ impl From<&SlimSendPayload> for BatchTxApply {
 /// a slot with no member — never the case for a validated member list — holds
 /// `RegevPk::padding()`). Padding slots past the active region are not materialized, and the
 /// channel key root ([`crate::regev::channel_regev_pk_root`]) hashes the active keys only.
+/// The hash-signature key `pk_b` of every active slot, indexed by slot (the shape
+/// `InterChannelSendUpdateWitness::member_pk_bs` takes). A slot with no member holds zero and
+/// fails the witness's member-root check.
+fn pk_bs_by_slot(record: &ChannelRecord, members: &[MemberInfo]) -> Vec<Bytes32> {
+    let active = record.member_count as usize + record.delegate_count as usize;
+    let mut pk_bs = vec![Bytes32::default(); active];
+    for m in members {
+        if let Some(entry) = pk_bs.get_mut(m.slot as usize) {
+            *entry = m.pk_b;
+        }
+    }
+    pk_bs
+}
+
 pub fn regev_pks_array(members: &[MemberInfo]) -> Vec<RegevPk> {
     let len = members
         .iter()
@@ -1658,7 +1674,10 @@ fn require_member_pk_gs_match_record(
     Ok(())
 }
 
-fn member_pubkeys_root(record: &ChannelRecord, members: &[MemberInfo]) -> WResult<Bytes32> {
+pub(crate) fn member_pubkeys_root(
+    record: &ChannelRecord,
+    members: &[MemberInfo],
+) -> WResult<Bytes32> {
     let mut tree = MemberTree::init_wallet_membership();
     let active = record.member_count as usize + record.delegate_count as usize;
     // Index the list by slot once (a per-slot linear search is quadratic in the participants).
@@ -3245,6 +3264,11 @@ pub struct InterChannelDebitPayload {
     /// serde-default so pre-§P payloads still parse (their binding is the 1-leaf check).
     #[serde(default)]
     pub aggregate_manifest: Option<AggregateManifest>,
+    /// Where the debit's `tx_hash` is appended to the source channel's settled-tx accumulator
+    /// (Immunefi #106282). The co-signer gate checks it against the signed previous root and
+    /// refuses a payload without it; serde-default only so an older payload still parses.
+    #[serde(default)]
+    pub accumulator_append: Option<AccumulatorAppendProof>,
 }
 
 /// Everything channel B needs to re-verify the inbound transfer and credit its recipient slot
@@ -3280,11 +3304,31 @@ pub struct InterChannelTransferDescriptor {
     pub receiver_pk: RegevPk,
     pub sender_before_ct: RegevCiphertext,
     pub sender_after_ct: RegevCiphertext,
+    /// Opens `sender_before_ct` in the source channel's pre-debit state, which the signed
+    /// post-debit head commits as `prev_digest` (Immunefi #108189). `None` only parses a
+    /// descriptor made before this field existed; every credit gate refuses it.
+    #[serde(default)]
+    pub source_pre_debit: Option<SourcePreDebitOpening>,
     pub sender_delta_ct: RegevCiphertext,
     pub receiver_delta: RegevCiphertext,
     pub inter_channel_tx: InterChannelTx,
     pub tx_v2: TxV2,
     pub tx_v2_merkle_proof: TxV2MerkleProof,
+}
+
+/// The descriptor's opening of the sender's pre-debit ciphertext, or the refusal of a descriptor
+/// that predates it.
+fn descriptor_source_pre_debit(
+    descriptor: &InterChannelTransferDescriptor,
+) -> WResult<SourcePreDebitOpening> {
+    descriptor.source_pre_debit.clone().ok_or_else(|| {
+        WalletError(
+            "transfer descriptor has no source_pre_debit opening: sender_before_ct cannot be \
+             bound to the source channel's signed head (descriptor made by an older build; the \
+             sender must re-issue it)"
+                .into(),
+        )
+    })
 }
 
 /// A built inter-channel credit (LEG B): the import state (`ChannelFund` += amount; unallocated
@@ -3722,6 +3766,10 @@ fn build_inter_channel_send_with(
         next_accumulator_root,
     )
     .map_err(|e| WalletError(format!("inter-channel send accumulator push: {e:?}")))?;
+    let accumulator_append = AccumulatorAppendProof::open(
+        &next_accumulator,
+        snapshot.settled_tx_accumulator.len() as u64,
+    );
 
     // a_send = post-debit channel-A state. Its h1() = H1' bound into the small block's
     // state_commitment_root (detail2 §C-7) AND h2_tag = tx_tree_root. The `..prev.*.clone()`
@@ -3852,6 +3900,10 @@ fn build_inter_channel_send_with(
         inter_channel_tx: inter_channel_tx.clone(),
         amount,
         transport_proof: transport,
+        member_pk_bs: pk_bs_by_slot(record, members),
+        aggregate_manifest: None,
+        foreign_members: Vec::new(),
+        accumulator_append: accumulator_append.clone(),
     };
     let regev_verifier = RealRegevProofVerifier { level };
     witness
@@ -3869,6 +3921,7 @@ fn build_inter_channel_send_with(
             destination_recipient_pk: destination_recipient_pk.clone(),
             // Legacy 1-leaf build (§P-5: K = 1); the window flow installs the manifest.
             aggregate_manifest: None,
+            accumulator_append: Some(accumulator_append),
         },
         transfer_descriptor: InterChannelTransferDescriptor {
             source_channel_id: record.channel_id,
@@ -3884,6 +3937,11 @@ fn build_inter_channel_send_with(
             receiver_pk: destination_recipient_pk.clone(),
             sender_before_ct: before_ct,
             sender_after_ct: after_ct,
+            source_pre_debit: Some(SourcePreDebitOpening::of(
+                prev,
+                sender_slot as usize,
+                token_slot,
+            )),
             sender_delta_ct,
             receiver_delta: receiver_delta_ct,
             inter_channel_tx,
@@ -4970,7 +5028,7 @@ fn verify_retired_inter_channel_fields(inter_channel_tx: &InterChannelTx) -> WRe
     Ok(())
 }
 
-fn verify_canonical_inter_channel_binding(
+pub(crate) fn verify_canonical_inter_channel_binding(
     inter_channel_tx: &InterChannelTx,
     amount: u64,
 ) -> WResult<(TxV2, Bytes32)> {
@@ -5279,6 +5337,21 @@ pub fn verify_inter_channel_send_transition_with_lookup(
         backend: ProofBackend::Plonky2,
         proof: debit_payload.inter_channel_tx.transport_proof.clone(),
     };
+    // SECURITY (Immunefi #106282): the debit appends exactly its `tx_hash` to the accumulator
+    // under the signed previous root. The witness verifies the proof; a payload that carries
+    // none is refused, so no caller of this gate signs an unchecked accumulator root.
+    let accumulator_append = debit_payload.accumulator_append.clone().ok_or_else(|| {
+        we("inter-channel debit: the payload carries no settled-tx accumulator append proof")
+    })?;
+    // The trusted member sets of the other channels in an aggregated window, resolved once
+    // from the caller's lookup; a channel it does not know stays absent and fails closed.
+    let foreign_members = debit_payload
+        .aggregate_manifest
+        .iter()
+        .flat_map(|manifest| manifest.entries.iter())
+        .filter(|entry| entry.source_channel_id != trusted_record.channel_id)
+        .filter_map(|entry| foreign.members_for(entry.source_channel_id))
+        .collect();
     let witness = InterChannelSendUpdateWitness {
         channel_record: trusted_record.clone(),
         regev_pks,
@@ -5288,6 +5361,10 @@ pub fn verify_inter_channel_send_transition_with_lookup(
         inter_channel_tx: debit_payload.inter_channel_tx.clone(),
         amount: debit_payload.amount,
         transport_proof: transport,
+        member_pk_bs: pk_bs_by_slot(trusted_record, &debit_payload.members),
+        aggregate_manifest: debit_payload.aggregate_manifest.clone(),
+        foreign_members,
+        accumulator_append,
     };
     let regev_verifier = RealRegevProofVerifier { level };
     witness
@@ -5413,17 +5490,25 @@ pub fn build_inter_channel_credit(
     // credit may leak a member signature before the host has checked and recorded its decision.
     let mut import_for_check = fund_import_state.clone();
     fill_placeholder_sigs(b_record, &mut import_for_check);
+    let incoming_tx_inclusion = import_accumulator.prove(incoming_tx_index);
+    // This builder holds neither the trusted source record nor the source head, so it runs the
+    // DESTINATION-side half of each witness as a self-check of the states it builds; the
+    // source fields below are unread placeholders. The full check, source debit included, is
+    // the co-signer's (`verify_inter_channel_credit_states`).
     let import_witness = InterChannelFundImportUpdateWitness {
         source_channel_record: source_record_placeholder(inter_channel_tx, b_record)?,
+        source_signed_head: b_prev.clone(),
+        tx_v2_merkle_proof: descriptor.tx_v2_merkle_proof.clone(),
         receiver_channel_record: b_record.clone(),
         prev_state: b_prev.clone(),
         next_state: import_for_check,
         inter_channel_tx: inter_channel_tx.clone(),
         amount,
         transport_proof: transport.clone(),
+        accumulator_append: AccumulatorAppendProof::open(&import_accumulator, incoming_tx_index),
     };
     import_witness
-        .verify(&WalletStructuralTransport)
+        .verify_destination_side(&WalletStructuralTransport)
         .map_err(|e| WalletError(format!("fund import self-check failed: {e:?}")))?;
 
     // ---- Bundle apply: recipient slot += delta; unallocated -= amount; chain unchanged. ----
@@ -5441,9 +5526,10 @@ pub fn build_inter_channel_credit(
     bundle_pending[recipient_slot][token_slot] += 1;
     // The import already chained the SAME tx leaf the sender chained into A. The bundle is the
     // accounting half of that one receive and must not fold a second logical settlement.
-    let incoming_tx_inclusion = import_accumulator.prove(incoming_tx_index);
     let mut bundle_accumulator = import_accumulator.clone();
-    bundle_accumulator.update(incoming_tx_index, inter_channel_tx.tx_hash);
+    bundle_accumulator
+        .update(incoming_tx_index, inter_channel_tx.tx_hash)
+        .map_err(we)?;
     let bundle_accumulator_root = Bytes32::from(bundle_accumulator.get_root());
     let bundle_apply_state = ChannelState {
         epoch: fund_import_state.epoch + 1,
@@ -5477,6 +5563,10 @@ pub fn build_inter_channel_credit(
         source_sender_pk: descriptor.source_pk.clone(),
         sender_before_ct: descriptor.sender_before_ct.clone(),
         sender_after_ct: descriptor.sender_after_ct.clone(),
+        source_pre_debit: descriptor_source_pre_debit(descriptor)?,
+        source_channel_record: source_record_placeholder(inter_channel_tx, b_record)?,
+        source_signed_head: b_prev.clone(),
+        tx_v2_merkle_proof: descriptor.tx_v2_merkle_proof.clone(),
         prev_state: fund_import_state.clone(),
         next_state: bundle_for_check,
         inter_channel_tx: inter_channel_tx.clone(),
@@ -5487,7 +5577,7 @@ pub fn build_inter_channel_credit(
     };
     let regev_verifier = RealRegevProofVerifier { level };
     bundle_witness
-        .verify(&regev_verifier)
+        .verify_destination_side(&regev_verifier)
         .map_err(|e| WalletError(format!("receiver bundle self-check failed: {e:?}")))?;
 
     Ok(BuiltInterChannelCredit {
@@ -5698,6 +5788,19 @@ pub fn verify_inter_channel_credit_transition(
     // fund-import/bundle witnesses re-run the same resolution on the proposed states).
     let _b_token_slot =
         resolve_local_token_slot(&b_prev.balance_state, inter_channel_tx.token_index)?;
+    // SECURITY (Immunefi #108189): the sender key and both sender ciphertexts of the statement
+    // below are the ones A's members signed — key and `after` in `a_signed_state`, `before` in
+    // the state it names as its predecessor. Same function as the bundle witness.
+    verify_source_sender_ciphertexts(
+        a_trusted_record,
+        a_signed_state,
+        inter_channel_tx,
+        &descriptor.source_pk,
+        &descriptor.sender_before_ct,
+        &descriptor.sender_after_ct,
+        &descriptor_source_pre_debit(descriptor)?,
+    )
+    .map_err(|e| WalletError(format!("invariant 2: sender ciphertexts: {e:?}")))?;
     let statement = crate::regev::RegevStatement::ChannelUpdate {
         sender_pk: descriptor.source_pk.clone(),
         recipient_pk: descriptor.receiver_pk.clone(),
@@ -5834,12 +5937,15 @@ pub fn verify_inter_channel_credit_states(
     };
     InterChannelFundImportUpdateWitness {
         source_channel_record: a_trusted_record.clone(),
+        source_signed_head: a_signed_state.clone(),
+        tx_v2_merkle_proof: descriptor.tx_v2_merkle_proof.clone(),
         receiver_channel_record: b_trusted_record.clone(),
         prev_state: b_prev.clone(),
         next_state: fund_import_state.clone(),
         inter_channel_tx: descriptor.inter_channel_tx.clone(),
         amount: descriptor.amount,
         transport_proof: transport,
+        accumulator_append: AccumulatorAppendProof::open(applied_accumulator, incoming_tx_index),
     }
     .verify(&WalletStructuralTransport)
     .map_err(|e| WalletError(format!("destination fund-import transition invalid: {e:?}")))?;
@@ -5852,6 +5958,10 @@ pub fn verify_inter_channel_credit_states(
         source_sender_pk: descriptor.source_pk.clone(),
         sender_before_ct: descriptor.sender_before_ct.clone(),
         sender_after_ct: descriptor.sender_after_ct.clone(),
+        source_pre_debit: descriptor_source_pre_debit(descriptor)?,
+        source_channel_record: a_trusted_record.clone(),
+        source_signed_head: a_signed_state.clone(),
+        tx_v2_merkle_proof: descriptor.tx_v2_merkle_proof.clone(),
         prev_state: fund_import_state.clone(),
         next_state: bundle_apply_state.clone(),
         inter_channel_tx: descriptor.inter_channel_tx.clone(),
@@ -5949,6 +6059,10 @@ pub fn build_l1_deposit_import(
         // digest and the witness verify enforces its registry resolution.
         token_index: deposit.token_index,
         depositor_slot: recipient_slot,
+        accumulator_append: AccumulatorAppendProof::open(
+            &import_accumulator,
+            snapshot.settled_tx_accumulator.len() as u64,
+        ),
     };
     import_witness
         .verify()
@@ -6177,6 +6291,12 @@ pub fn verify_l1_deposit_import_transition(
         // which enforces its general registry resolution (unregistered ⇒ reject fail-closed).
         token_index: deposit.token_index,
         depositor_slot: recipient_slot,
+        // The position is the co-signer's OWN tree length; the path of a still-empty leaf
+        // is the same before and after the append.
+        accumulator_append: AccumulatorAppendProof::open(
+            prev_accumulator,
+            prev_accumulator.len() as u64,
+        ),
     };
     witness
         .verify()
@@ -7121,6 +7241,7 @@ impl WithdrawalClaimProver {
         close_intent: &CloseIntent,
         close_tx: &CloseWithdrawal,
         level: RegevSecurityLevel,
+        verified: &crate::slot_view::VerifiedCell,
     ) -> WResult<WithdrawalClaimFullWitness> {
         let active =
             final_balance_state.member_count as usize + final_balance_state.delegate_count as usize;
@@ -7138,13 +7259,17 @@ impl WithdrawalClaimProver {
             ));
         }
         let ct = final_balance_state.enc_balances[member_index][token_slot as usize].clone();
-        // Derive the amount by decryption; the circuit re-derives and binds it, so a member can
-        // only claim exactly what their slot ciphertext decrypts to.
-        let amount = decrypt_amount(regev_sk, &ct).map_err(|e| {
-            WalletError(format!(
-                "withdrawal claim: slot-balance decryption failed: {e:?}"
-            ))
-        })?;
+        // SECURITY: the amount becomes public, so only the cell the key holder verified is
+        // decrypted (`VerifiedCell::open_for_claim`): the final state is whatever the
+        // sig-cluster signed, and a cell crafted for this step would publish an earlier balance
+        // or secret-key bits. The circuit re-derives the amount, so a member can only claim
+        // exactly what their slot ciphertext decrypts to.
+        let amount = verified.open_for_claim(regev_sk, &ct)?;
+        if decrypt_amount(regev_sk, &ct).ok() != Some(amount) {
+            return bail(
+                "withdrawal claim: slot-balance decryption disagrees with the verified cell",
+            );
+        }
         let close_intent_digest = close_intent.signing_digest();
         let member = ChannelMember {
             pk_g: member_pk_g,
@@ -7230,6 +7355,7 @@ impl WithdrawalClaimProver {
         close_intent: &CloseIntent,
         close_tx: &CloseWithdrawal,
         _level: RegevSecurityLevel,
+        verified: &crate::slot_view::VerifiedCell,
     ) -> WResult<WithdrawalClaimFullWitness> {
         let header = &view.state.balance_state;
         let member_index = view.slot as usize;
@@ -7264,11 +7390,13 @@ impl WithdrawalClaimProver {
             return bail("withdrawal claim: the slot's committed key is not the claimant's key");
         }
         let ct = view.row.enc_balances[token_slot as usize].clone();
-        let amount = decrypt_amount(regev_sk, &ct).map_err(|e| {
-            WalletError(format!(
-                "withdrawal claim: slot-balance decryption failed: {e:?}"
-            ))
-        })?;
+        // SECURITY: as in `build_full_witness`, only the verified cell is decrypted.
+        let amount = verified.open_for_claim(regev_sk, &ct)?;
+        if decrypt_amount(regev_sk, &ct).ok() != Some(amount) {
+            return bail(
+                "withdrawal claim: slot-balance decryption disagrees with the verified cell",
+            );
+        }
         let close_intent_digest = close_intent.signing_digest();
         let recipient = view.row.recipient;
         let public_inputs =
@@ -10081,6 +10209,9 @@ mod delegate_send_tests {
             let s1 = sign_state(&keys[1], 1, &bundle).unwrap();
             add_signature(&mut bundle, s1);
             snapshot.state = bundle;
+            // The accumulator advances with the head: the next import appends to THIS tree,
+            // and the gate checks the append against the signed root (Immunefi #106282).
+            snapshot.settled_tx_accumulator = built.settled_tx_accumulator.clone();
             let bal =
                 decrypt_balance(&keys[recipient_slot], &snapshot, recipient_slot as u32).unwrap();
             assert_eq!(
@@ -11509,6 +11640,12 @@ mod delegate_send_tests {
 
         let prover = WithdrawalClaimProver::new();
 
+        let verified = crate::slot_view::VerifiedCell::of_own_verified_state(
+            &sk0,
+            &final_balance_state.enc_balances[0][0],
+            final_balance_state.pending_adds[0][0],
+        )
+        .expect("own verified cell");
         // Negative: claiming a padding slot (>= active region) is rejected before proving.
         assert!(
             prover
@@ -11523,6 +11660,7 @@ mod delegate_send_tests {
                     &close_intent,
                     &close_tx,
                     RegevSecurityLevel::Test,
+                    &verified,
                 )
                 .is_err(),
             "claiming a padding slot must be rejected"
@@ -11543,6 +11681,7 @@ mod delegate_send_tests {
                     &close_intent,
                     &close_tx,
                     RegevSecurityLevel::Test,
+                    &verified,
                 )
                 .is_err(),
             "claiming an inactive token position must be rejected (TM-8)"
@@ -11561,6 +11700,7 @@ mod delegate_send_tests {
                 &close_intent,
                 &close_tx,
                 RegevSecurityLevel::Test,
+                &verified,
             )
             .expect("withdrawal claim witness");
         assert_eq!(
@@ -13343,6 +13483,12 @@ mod delegate_send_tests {
                 &close_intent,
                 &close_tx,
                 LEVEL,
+                &crate::slot_view::VerifiedCell::of_own_verified_state(
+                    &keys[0].regev_sk,
+                    &state.balance_state.enc_balances[0][0],
+                    state.balance_state.pending_adds[0][0],
+                )
+                .expect("own verified cell"),
             )
             .expect("token-0 claim witness");
         let w_t1 = prover
@@ -13357,6 +13503,12 @@ mod delegate_send_tests {
                 &close_intent,
                 &close_tx,
                 LEVEL,
+                &crate::slot_view::VerifiedCell::of_own_verified_state(
+                    &keys[0].regev_sk,
+                    &state.balance_state.enc_balances[0][1],
+                    state.balance_state.pending_adds[0][1],
+                )
+                .expect("own verified cell"),
             )
             .expect("token-1 claim witness");
         assert_eq!(w_t0.public_inputs.amount, 50);
@@ -15368,6 +15520,7 @@ pub(crate) mod post_close_claim_secret_key_tests {
             receiver_pk: keys.receiver_pk.clone(),
             sender_before_ct: sent.before.clone(),
             sender_after_ct: sent.after.clone(),
+            source_pre_debit: None,
             sender_delta_ct: sent.sender_delta.clone(),
             receiver_delta: sent.receiver_delta.clone(),
             inter_channel_tx,

@@ -74,4 +74,22 @@ contract AuditFixRollupDepositTest is Test {
         assertEq(rollup.depositCount(), 2);
         assertEq(rollup.totalEscrowed(), maxAmount + 1);
     }
+
+    /// Immunefi #108262: a deposit stores no per-deposit record. The deposit is described by the
+    /// `Deposited` event and bound by the deposit hash chain; a stored copy was never read and
+    /// cost every depositor five fresh storage slots.
+    function test_108262_depositStoresNoPerDepositRecord() public {
+        bytes32 recipient = keccak256("recipient that appears in no other slot");
+        bytes32 auxData = keccak256("aux data that appears in no other slot");
+        vm.record();
+        vm.prank(depositor);
+        rollup.deposit{value: 1 ether}(recipient, 0, 1 ether, auxData);
+        (, bytes32[] memory writes) = vm.accesses(address(rollup));
+        assertGt(writes.length, 0);
+        for (uint256 i = 0; i < writes.length; ++i) {
+            bytes32 stored = vm.load(address(rollup), writes[i]);
+            assertTrue(stored != recipient, "recipient stored");
+            assertTrue(stored != auxData, "aux data stored");
+        }
+    }
 }

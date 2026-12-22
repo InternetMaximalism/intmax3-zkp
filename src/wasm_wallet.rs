@@ -28,8 +28,8 @@ use crate::{
     ethereum_types::{bytes32::Bytes32, u32limb_trait::U32LimbTrait},
     regev::{AmountWitness, RegevCiphertext, RegevSecurityLevel, decrypt_amount, encrypt_amount},
     slot_view::{
-        SlimInterChannelDebitPayload, SlotView, build_view_burn_send,
-        build_view_inter_channel_send, build_view_refresh, build_view_send,
+        CreditNeed, CreditRecord, SlimInterChannelDebitPayload, SlotView, VerifiedHead,
+        build_view_burn_send, build_view_inter_channel_send, build_view_refresh, build_view_send,
     },
     wallet_core::{
         ChannelSnapshot, InterChannelTransferDescriptor, MemberInfo, MemberKeys, SendPayload,
@@ -70,6 +70,11 @@ struct Session {
     expected_recipient: Option<crate::ethereum_types::address::Address>,
     /// Signer-side credit-safety bounds (co-signer sessions only).
     credit_safety_bounds: BTreeMap<String, ChannelCreditBounds>,
+    /// This wallet's own account of its slot at the head in `view`: the cells it verified and
+    /// the ciphertexts it built. A withdrawal claim decrypts and publishes only a cell recorded
+    /// here. The host persists it ([`wallet_verified_head`]) and hands it back after a reload
+    /// ([`wallet_restore_verified_head`]).
+    verified: Option<VerifiedHead>,
 }
 
 /// A debit this wallet built and is waiting to see installed: once a verified head carries
@@ -208,6 +213,7 @@ fn keygen_with_rng(rng: &mut impl rand010::Rng) -> Result<String, JsValue> {
             pending: None,
             expected_recipient: None,
             credit_safety_bounds: BTreeMap::new(),
+            verified: None,
         });
     });
     Ok(json)
@@ -416,6 +422,12 @@ pub fn wallet_sign_state(slot: u32, state_json: String) -> Result<String, JsValu
             )
             .map_err(|e| js_err(format!("cannot decrypt own slot {slot} token {t}: {e}")))?;
         }
+        // SECURITY: a genesis has no predecessor and no transition proof, so nothing bounds a
+        // cell this signer cannot open. Every active cell must be the canonical zero ciphertext
+        // or this wallet's own (decrypted above): a foreign non-zero cell could hold a plaintext
+        // at or above 2^64, which no decrypted send can spend and no withdrawal claim can open.
+        ChannelCreditBounds::opening(&state, &owned_credit_plaintexts(session, &state, slot)?)
+            .map_err(|e| js_err(format!("genesis refused: {e}")))?;
         // Cosigner space: slot < member_count <= MAX_SIG_CLUSTER (checked above), so u8 fits.
         let sig: MemberSignature = sign_state(&session.keys, slot as u8, &state).map_err(js_err)?;
         serde_json::to_string(&sig).map_err(js_err)
@@ -507,9 +519,27 @@ fn assert_own_recipient_bound(session: &Session, view: &SlotView) -> Result<(), 
     Ok(())
 }
 
+/// The credit evidence a host passed with a view: JSON text of a [`CreditRecord`] array, or
+/// nothing.
+fn parse_credit_evidence(evidence_json: Option<String>) -> Result<Vec<CreditRecord>, JsValue> {
+    match evidence_json {
+        Some(text) if !text.trim().is_empty() => serde_json::from_str(&text)
+            .map_err(|e| js_err(format!("credit evidence is not a record array: {e}"))),
+        _ => Ok(Vec::new()),
+    }
+}
+
 /// Verify `view` for this wallet and make it the session head. Shared by import and finalize.
-fn adopt_view(session: &mut Session, view: SlotView) -> Result<BalanceReport, JsValue> {
-    view.verify_for(&session.keys).map_err(js_err)?;
+/// `evidence` is the co-signers' proof of each credit the view applies to this slot since the
+/// session's record; a credited cell is accepted only with it.
+fn adopt_view(
+    session: &mut Session,
+    view: SlotView,
+    evidence: &[CreditRecord],
+) -> Result<BalanceReport, JsValue> {
+    // SECURITY: no decryption here. The secret key is applied to the row only after
+    // `VerifiedHead::advance` below accounted for every cell of it.
+    view.verify_owned_by(&session.keys).map_err(js_err)?;
     let identity = (view.record.channel_id, view.record.cosigner_pk_gs.clone());
     match &session.pinned {
         Some(pinned) if *pinned != identity => {
@@ -547,6 +577,18 @@ fn adopt_view(session: &mut Session, view: SlotView) -> Result<BalanceReport, Js
     if session.slot.is_some_and(|slot| slot != view.slot) {
         return Err(js_err("the view is for another slot than this wallet's"));
     }
+    // SECURITY: every cell of the head must be one this wallet can account for (built by it,
+    // the public zero, or credits on such a cell that each come with verified evidence). A
+    // head that fails is not adopted, and the session keeps the head and record it had: a
+    // later claim would decrypt and publish the cell.
+    let verified = VerifiedHead::advance(
+        session.verified.as_ref(),
+        &view,
+        &session.keys,
+        evidence,
+        LEVEL,
+    )
+    .map_err(js_err)?;
     // A pending debit commits once a verified head installs exactly the ciphertext we built.
     if let Some(p) = session.pending.take() {
         let ts = p.token_slot as usize;
@@ -588,7 +630,55 @@ fn adopt_view(session: &mut Session, view: SlotView) -> Result<BalanceReport, Js
     session.pinned = Some(identity);
     session.slot = Some(view.slot);
     session.view = Some(view);
+    session.verified = Some(verified);
     Ok(report)
+}
+
+/// Record a post-debit ciphertext this wallet just encrypted, so the head that installs it is
+/// accounted for. The host must persist [`wallet_verified_head`] before it submits the payload.
+fn note_built(session: &mut Session, token_slot: u8, ct: &RegevCiphertext, amount: u64) {
+    if let Some(verified) = session.verified.as_mut() {
+        verified.note_built(&session.keys, token_slot, ct, amount);
+    }
+}
+
+/// The verified cell a claim over the session's view may decrypt at `token_slot`.
+fn claim_cell(
+    session: &Session,
+    view: &SlotView,
+    token_slot: u8,
+) -> Result<crate::slot_view::VerifiedCell, JsValue> {
+    session
+        .verified
+        .as_ref()
+        .ok_or_else(|| js_err("no verified head: import the slot view first"))?
+        .cell_for_claim(view, token_slot)
+        .cloned()
+        .map_err(js_err)
+}
+
+/// This wallet's record of the cells it verified at its current head and of the ciphertexts it
+/// built (JSON, `null` before the first import). It is authenticated under the wallet's key and
+/// holds no secret beyond this slot's own plaintext balances.
+///
+/// The host MUST persist the latest value: after every import/finalize, and after every
+/// send/refresh/burn BEFORE submitting the payload. A wallet that comes back without it cannot
+/// tell a ciphertext it built from an earlier one replayed to it.
+#[wasm_bindgen]
+pub fn wallet_verified_head() -> Result<String, JsValue> {
+    with_session(|session| serde_json::to_string(&session.verified).map_err(js_err))
+}
+
+/// Hand back a record [`wallet_verified_head`] returned to this key (after a reload, or to
+/// claim on an earlier head the wallet verified). Refused unless this wallet's key issued it.
+#[wasm_bindgen]
+pub fn wallet_restore_verified_head(record_json: String) -> Result<(), JsValue> {
+    with_session(|session| {
+        let record: VerifiedHead = serde_json::from_str(&record_json).map_err(js_err)?;
+        record.authenticate(&session.keys).map_err(js_err)?;
+        session.verified = Some(record);
+        Ok(())
+    })
 }
 
 fn current_view(session: &Session) -> Result<SlotView, JsValue> {
@@ -602,12 +692,51 @@ fn current_view(session: &Session) -> Result<SlotView, JsValue> {
 /// signed header, its own slot row and the row's Merkle path. Verifies the co-signatures over
 /// the recomputed digest, the row under the signed slot root, the slot's Regev key and L1
 /// recipient, and that every own token position decrypts.
+///
+/// `evidence_json` (OPTIONAL): the evidence records the co-signers serve for this view
+/// ([`wallet_credit_evidence_request`] says which). A view that credits this slot, or whose
+/// cell this session has no record of having built, is refused without them; the session then
+/// keeps the head it had.
 #[wasm_bindgen]
-pub fn wallet_import_view(view_json: String) -> Result<String, JsValue> {
+pub fn wallet_import_view(
+    view_json: String,
+    evidence_json: Option<String>,
+) -> Result<String, JsValue> {
     with_session(|session| {
         let view: SlotView = serde_json::from_str(&view_json).map_err(js_err)?;
-        let report = adopt_view(session, view)?;
+        let evidence = parse_credit_evidence(evidence_json)?;
+        let report = adopt_view(session, view, &evidence)?;
         serde_json::to_string(&report).map_err(js_err)
+    })
+}
+
+/// Which evidence records this session needs before it can adopt `view_json`: `{ channel, slot,
+/// need: [{ tokenSlot, cell, count, from, query }] }` — per token position, the records that lead
+/// to the cell with ciphertext digest `cell` from a cell this session accounts for (`from`; empty
+/// when the session holds no record of the slot, e.g. right after a keygen from the seed: it then
+/// needs the evidence of its own last debit as well as the credits on it). The host fetches
+/// `/api/credit-evidence?...&need=<query>` from a co-signer host for each entry and passes the
+/// records to [`wallet_import_view`] / [`wallet_finalize`]. An empty `need`: nothing to fetch.
+/// This verifies nothing and changes nothing.
+#[wasm_bindgen]
+pub fn wallet_credit_evidence_request(view_json: String) -> Result<String, JsValue> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Request {
+        channel: u64,
+        slot: u32,
+        need: Vec<CreditNeed>,
+    }
+    with_session(|session| {
+        let view: SlotView = serde_json::from_str(&view_json).map_err(js_err)?;
+        let need =
+            VerifiedHead::evidence_needed(session.verified.as_ref(), &view, session.keys.pk_g());
+        serde_json::to_string(&Request {
+            channel: view.state.channel_id.as_u64(),
+            slot: view.slot,
+            need,
+        })
+        .map_err(js_err)
     })
 }
 
@@ -632,7 +761,8 @@ pub fn wallet_import_channel(snapshot_json: String) -> Result<String, JsValue> {
         }
         verify_snapshot(&snapshot, Some((&session.keys, slot))).map_err(js_err)?;
         let view = SlotView::from_snapshot(&snapshot, slot).map_err(js_err)?;
-        let report = adopt_view(session, view)?;
+        // A co-signer's own head carries its own signature: no credit evidence is needed.
+        let report = adopt_view(session, view, &[])?;
         remember_credit_head(session, &snapshot.state, slot)?;
         session.cosigner_snapshot = Some(snapshot);
         serde_json::to_string(&report).map_err(js_err)
@@ -663,6 +793,7 @@ pub fn wallet_withdrawal_claim(
         let finalized: FinalizedClaimContext =
             serde_json::from_str(&finalized_context_json).map_err(js_err)?;
         let view = current_view(session)?;
+        let verified = claim_cell(session, &view, token_slot)?;
         let artifact = prove_withdrawal_claim(
             &view,
             token_slot,
@@ -670,6 +801,7 @@ pub fn wallet_withdrawal_claim(
             &session.keys.regev_pk,
             &session.keys.regev_sk,
             &finalized,
+            &verified,
         )
         .map_err(js_err)?;
         serde_json::to_string(&artifact).map_err(js_err)
@@ -682,7 +814,8 @@ pub fn wallet_withdrawal_claim(
 /// SECURITY: the returned JSON contains the Regev SECRET key. Whoever receives it can decrypt
 /// this slot's amounts under that key; it cannot move funds (the claim pays only the slot's
 /// signed recipient, and the signing key stays in this session). The same bindings as the proof
-/// itself are checked first, so a delegation is only produced for a claim that can be paid.
+/// itself are checked first, so a delegation is only produced for a claim that can be paid, and
+/// only for a cell this wallet's own record ([`wallet_verified_head`]) accounts for.
 #[wasm_bindgen]
 pub fn wallet_claim_delegation(
     finalized_context_json: String,
@@ -692,6 +825,9 @@ pub fn wallet_claim_delegation(
         let finalized: FinalizedClaimContext =
             serde_json::from_str(&finalized_context_json).map_err(js_err)?;
         let view = current_view(session)?;
+        // SECURITY: the key is released only for a cell this wallet verified; the final state
+        // is whatever the sig-cluster signed.
+        let verified = claim_cell(session, &view, token_slot)?;
         claim_witness(
             &view,
             token_slot,
@@ -699,6 +835,7 @@ pub fn wallet_claim_delegation(
             &session.keys.regev_pk,
             &session.keys.regev_sk,
             &finalized,
+            &verified,
         )
         .map_err(js_err)?;
         let delegation = ClaimDelegation {
@@ -776,6 +913,12 @@ pub fn wallet_send(
             &mut rng,
         )
         .map_err(js_err)?;
+        note_built(
+            session,
+            token_slot,
+            &built.payload.after_ct,
+            built.new_balance,
+        );
         session.pending = Some(PendingDebit {
             token_slot,
             expected_ct: built.payload.after_ct.clone(),
@@ -852,6 +995,12 @@ pub fn wallet_send_inter_channel(
             &mut rng,
         )
         .map_err(js_err)?;
+        note_built(
+            session,
+            local_slot as u8,
+            &built.debit_payload.after_ct,
+            built.new_balance,
+        );
         session.pending = Some(PendingDebit {
             token_slot: local_slot as u8,
             expected_ct: built.debit_payload.after_ct.clone(),
@@ -898,6 +1047,12 @@ pub fn wallet_burn_send(
             &mut rng,
         )
         .map_err(js_err)?;
+        note_built(
+            session,
+            local_slot as u8,
+            &built.debit_payload.after_ct,
+            built.new_balance,
+        );
         session.pending = Some(PendingDebit {
             token_slot: local_slot as u8,
             expected_ct: built.debit_payload.after_ct.clone(),
@@ -931,6 +1086,7 @@ pub fn wallet_refresh(token_slot: Option<u8>) -> Result<String, JsValue> {
         let (payload, new_witness) =
             build_view_refresh(&session.keys, &view, token_slot, LEVEL, &mut rng)
                 .map_err(js_err)?;
+        note_built(session, token_slot, &payload.new_ct, value);
         session.pending = Some(PendingDebit {
             token_slot,
             expected_ct: payload.new_ct.clone(),
@@ -1031,10 +1187,15 @@ pub fn wallet_cosign(payload_json: String) -> Result<String, JsValue> {
 /// Adopt the co-signed head returned for an operation this wallet started (or any later head):
 /// `view_json` is this wallet's slot view of it. It must verify like an import and advance the
 /// wallet's head; a pending debit commits when the view installs the ciphertext it built.
+/// `evidence_json` is as for [`wallet_import_view`].
 #[wasm_bindgen]
-pub fn wallet_finalize(view_json: String) -> Result<String, JsValue> {
+pub fn wallet_finalize(
+    view_json: String,
+    evidence_json: Option<String>,
+) -> Result<String, JsValue> {
     with_session(|session| {
         let view: SlotView = serde_json::from_str(&view_json).map_err(js_err)?;
+        let evidence = parse_credit_evidence(evidence_json)?;
         let current = current_view(session)?;
         if view.state.balance_state.state_version <= current.state.balance_state.state_version {
             return Err(js_err(
@@ -1048,7 +1209,7 @@ pub fn wallet_finalize(view_json: String) -> Result<String, JsValue> {
                 "finalized view does not extend the wallet's current head",
             ));
         }
-        let report = adopt_view(session, view)?;
+        let report = adopt_view(session, view, &evidence)?;
         serde_json::to_string(&report).map_err(js_err)
     })
 }
@@ -1074,7 +1235,8 @@ pub fn wallet_finalize_state(state_json: String) -> Result<String, JsValue> {
         snapshot.state = next_state;
         verify_snapshot(&snapshot, Some((&session.keys, slot))).map_err(js_err)?;
         let view = SlotView::from_snapshot(&snapshot, slot).map_err(js_err)?;
-        let report = adopt_view(session, view)?;
+        // A co-signer's own head carries its own signature: no credit evidence is needed.
+        let report = adopt_view(session, view, &[])?;
         remember_credit_head(session, &snapshot.state, slot)?;
         session.cosigner_snapshot = Some(snapshot);
         serde_json::to_string(&report).map_err(js_err)

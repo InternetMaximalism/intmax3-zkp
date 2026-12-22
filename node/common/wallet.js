@@ -9,6 +9,7 @@ const MAX_SLOT_INDEX = (1 << 20) - 1;
 // tests do not need it). If the module is missing, methods throw a clear, actionable error.
 
 const crypto = require('crypto');
+const fs = require('fs');
 const path = require('path');
 const { proveClaimDelegationSync } = require('../claim-prover');
 
@@ -38,6 +39,15 @@ function exactAmount(value) {
   return parsed;
 }
 
+// Credit evidence for the WASM: JSON text of the record array, or undefined when the caller has
+// none (the WASM then accepts only a view whose credits it already verified).
+function evidenceText(evidence) {
+  if (evidence == null) return undefined;
+  if (typeof evidence === 'string') return evidence;
+  if (!Array.isArray(evidence)) throw new TypeError('credit evidence must be an array of records or its JSON text');
+  return JSON.stringify(evidence);
+}
+
 function requiredBaseNonce(value, operation) {
   if (typeof value !== 'number' || !Number.isSafeInteger(value) || Object.is(value, -0)
       || value < 0 || value > 0xffffffff) {
@@ -61,9 +71,14 @@ function channelKeySeed(seedHex, { chainId, rollup, channel } = {}) {
 }
 
 class Wallet {
-  constructor({ pkgDir, claimProver } = {}) {
+  constructor({ pkgDir, claimProver, verifiedHeadPath } = {}) {
     this.pkgDir = pkgDir || path.join(__dirname, '..', '..', 'pkg-node');
     this.claimProver = claimProver || null;
+    // Where the session's record of the cells it verified and the ciphertexts it built is kept
+    // across restarts (wallet_verified_head). A claim decrypts, and so publishes, only a cell
+    // that record accounts for; without the file a restarted wallet takes its first head on the
+    // ciphertext screen alone.
+    this.verifiedHeadPath = verifiedHeadPath || null;
     this.wasm = null;
     this.initialized = false;
   }
@@ -112,6 +127,25 @@ class Wallet {
     this.deployment = { chainId: String(chainId), rollup: String(rollup) };
     if (this.hasSession) this._bindDeployment();
   }
+  // Persist the record before the caller can act on what was just built or imported.
+  _saveVerifiedHead() {
+    if (!this.verifiedHeadPath) return;
+    const w = this._load();
+    if (typeof w.wallet_verified_head !== 'function') {
+      throw new Error('this WASM wallet build keeps no record of the cells it verified (wallet_verified_head is missing); rebuild it with hosting/build-wallet-node-wasm.sh');
+    }
+    const record = w.wallet_verified_head();
+    if (typeof record !== 'string' || !record || record === 'null') return;
+    const tmp = this.verifiedHeadPath + '.tmp';
+    const fd = fs.openSync(tmp, 'w', 0o600);
+    try { fs.writeSync(fd, record); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+    fs.renameSync(tmp, this.verifiedHeadPath);
+  }
+  // The WASM refuses a record its key did not issue; a stale file of another key stops the start.
+  _restoreVerifiedHead() {
+    if (!this.verifiedHeadPath || !fs.existsSync(this.verifiedHeadPath)) return;
+    this._load().wallet_restore_verified_head(fs.readFileSync(this.verifiedHeadPath, 'utf8'));
+  }
   _bindDeployment() {
     const w = this._load();
     if (typeof w.wallet_set_deployment !== 'function') {
@@ -128,6 +162,7 @@ class Wallet {
     const keySeed = seedHex && scope ? channelKeySeed(seedHex, scope) : seedHex;
     const identity = JSON.parse(keySeed ? w.wallet_keygen_seeded(keySeed) : w.wallet_keygen());
     this.hasSession = true;
+    this._restoreVerifiedHead();
     if (this.deployment) this._bindDeployment();
     return identity;
   }
@@ -142,13 +177,33 @@ class Wallet {
     void slot; // the WASM wallet locates its own slot by key match
     this._bindDeployment();
     this._load().wallet_import_channel(JSON.stringify(snapshotJson));
+    this._saveVerifiedHead();
   }
   // A delegate imports only its own slot view (relay /api/view): the signed header, its own row
   // and the row's Merkle path. Returns the balance report.
-  importView(viewJson) {
+  // `evidence` (optional): the credit evidence records the relay served for this view
+  // (/api/credit-evidence, see creditEvidenceRequest). The WASM adopts a credited cell only after
+  // re-verifying them; without them it refuses the head and keeps the last one it verified.
+  importView(viewJson, evidence) {
     const text = typeof viewJson === 'string' ? viewJson : JSON.stringify(viewJson);
     this._bindDeployment();
-    return JSON.parse(this._load().wallet_import_view(text));
+    const report = JSON.parse(this._load().wallet_import_view(text, evidenceText(evidence)));
+    this._saveVerifiedHead();
+    return report;
+  }
+  // Which records of `viewJson`'s cells this session has not verified yet: { channel, slot, need:
+  // [{ tokenSlot, cell, count, from, query }] }. For each entry fetch
+  // /api/credit-evidence?channel=<channel>&slot=<slot>&need=<query> and hand the concatenated
+  // records to importView / finalize. `query` names the cell the session starts from (its
+  // recorded cell, or none after a keygen without a stored record: the session then asks for
+  // the evidence of its own last debit as well). Empty `need`: nothing to fetch.
+  creditEvidenceRequest(viewJson) {
+    const w = this._load();
+    if (typeof w.wallet_credit_evidence_request !== 'function') {
+      throw new Error('this WASM wallet build cannot verify the proofs of credits to its slot (wallet_credit_evidence_request is missing); rebuild it with hosting/build-wallet-node-wasm.sh');
+    }
+    const text = typeof viewJson === 'string' ? viewJson : JSON.stringify(viewJson);
+    return JSON.parse(w.wallet_credit_evidence_request(text));
   }
   // Returns { slot, balance (token-0 scalar, wire compat), balances: [{tokenSlot, tokenIndex,
   // balance}], canSend, witnessTokenSlot, stateVersion } (multi-token §N).
@@ -187,13 +242,17 @@ class Wallet {
     exactNumber(recipient.slot, MAX_SLOT_INDEX, 'recipientSlot');
     const value = exactAmount(amount);
     const token = optionalNumber(tokenSlot, 9, 'tokenSlot');
-    return JSON.parse(this._load().wallet_send(JSON.stringify(recipient), value, token));
+    const payload = JSON.parse(this._load().wallet_send(JSON.stringify(recipient), value, token));
+    this._saveVerifiedHead();
+    return payload;
   }
   // wallet_refresh(token_slot?: u8) — refreshes THIS session's own slot at the token position.
   refresh(slot, tokenSlot) {
     void slot; // session-internal
     const token = optionalNumber(tokenSlot, 9, 'tokenSlot');
-    return JSON.parse(this._load().wallet_refresh(token));
+    const payload = JSON.parse(this._load().wallet_refresh(token));
+    this._saveVerifiedHead();
+    return payload;
   }
   // wallet_send_inter_channel(..., token_index?: u32, base_nonce: u32)
   sendInterChannel(toChannel, toSlot, amount, destRecipientJson, tokenIndex, baseNonce) {
@@ -204,27 +263,33 @@ class Wallet {
     const recipient = exactNumber(toSlot, MAX_SLOT_INDEX, 'toSlot');
     const value = exactAmount(amount);
     const token = optionalNumber(tokenIndex, 0xffffffff, 'tokenIndex');
-    return JSON.parse(
+    const built = JSON.parse(
       this._load().wallet_send_inter_channel(
         destination, recipient, value, JSON.stringify(destRecipientJson), token, cursor
       )
     );
+    this._saveVerifiedHead();
+    return built;
   }
   // wallet_burn_send(amount, withdrawal_address_hex, token_index?: u32, base_nonce: u32)
   burnSend(amount, withdrawalAddrHex, tokenIndex, baseNonce) {
     const cursor = requiredBaseNonce(baseNonce, 'a burn');
     const value = exactAmount(amount);
     const token = optionalNumber(tokenIndex, 0xffffffff, 'tokenIndex');
-    return JSON.parse(
+    const built = JSON.parse(
       this._load().wallet_burn_send(value, withdrawalAddrHex, token, cursor)
     );
+    this._saveVerifiedHead();
+    return built;
   }
 
   // Adopt this wallet's slot view of a newer head (verifies the co-signatures and its own row).
   // Returns the new multi-token balance report.
-  finalize(viewJson) {
+  finalize(viewJson, evidence) {
     const text = typeof viewJson === 'string' ? viewJson : JSON.stringify(viewJson);
-    return JSON.parse(this._load().wallet_finalize(text));
+    const report = JSON.parse(this._load().wallet_finalize(text, evidenceText(evidence)));
+    this._saveVerifiedHead();
+    return report;
   }
 
   available() {

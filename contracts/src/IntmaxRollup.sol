@@ -376,14 +376,6 @@ contract IntmaxRollup {
         uint32[] keyIds;
     }
 
-    struct DepositRecord {
-        address depositor;
-        bytes32 recipient;
-        uint32 tokenIndex;
-        uint256 amount;
-        bytes32 auxData;
-    }
-
     struct BatchMetadata {
         uint64 startBlockNumber;
         uint64 endBlockNumber;
@@ -787,7 +779,10 @@ contract IntmaxRollup {
 
     mapping(address => Bond) public bonds;
     mapping(address => uint256) public pendingWithdrawals;
-    mapping(uint64 => DepositRecord) internal _depositRecords;
+    /// @dev Reserved: the slot of the former per-deposit record mapping, which nothing read. The
+    ///      deposit is fully described by the `Deposited` event and bound by the deposit hash
+    ///      chain. Kept so that no later storage slot moves.
+    uint256 private _reservedDepositRecordsSlot;
     mapping(uint256 => BatchMetadata) internal _batchMetadata;
     uint64 public processedDepositCount;
 
@@ -1552,9 +1547,6 @@ contract IntmaxRollup {
         bytes32 newHash =
             _computeDepositHash(_pendingDepositHashChain, msg.sender, recipient, tokenIndex, amount, auxData);
         _pendingDepositHashChain = newHash;
-        _depositRecords[idx] = DepositRecord({
-            depositor: msg.sender, recipient: recipient, tokenIndex: tokenIndex, amount: amount, auxData: auxData
-        });
         _recordPendingChainsCheckpoint();
 
         emit Deposited(idx, msg.sender, recipient, tokenIndex, amount, auxData, newHash);

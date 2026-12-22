@@ -1605,10 +1605,25 @@ where
     // unsafe historical decision here would recreate the signer-withholding failure.
     enforce_exit_kit_before_signature_release(cli, successor, purpose)?;
 
-    if !matches!(
-        purpose,
-        StateSigningPurpose::Genesis | StateSigningPurpose::DelegateJoin
-    ) {
+    // SECURITY: the credit-bound gate covers every purpose, so that no slot ever holds a
+    // plaintext above u64::MAX (which no decrypted send can spend and no claim can open). A
+    // genesis has no predecessor and no transition proof: each active cell must be opened
+    // exactly (the canonical zero, or a decryption under a key this host holds). A delegate
+    // join takes the ordinary successor check, which requires the joined slot to open at the
+    // canonical zero.
+    if purpose == StateSigningPurpose::Genesis {
+        // A genesis has no incoming transfer. Its accumulator must be the empty tree, or the
+        // append checks of every later transition would start from an unknown history.
+        if successor.balance_state.settled_tx_accumulator_root
+            != intmax3_zkp::wallet_core::empty_settled_tx_accumulator_root()
+        {
+            return Err(
+                "GENESIS REFUSAL: the settled-tx accumulator root is not the empty tree's".into(),
+            );
+        }
+        ChannelCreditBounds::opening(successor, &owned_credit_plaintexts(cli, successor)?)
+            .map_err(|error| format!("GENESIS REFUSAL: {error}"))?;
+    } else {
         if !cli
             .credit_safety_bounds
             .contains_key(&successor.digest.to_hex())
@@ -3351,6 +3366,301 @@ fn view_source_snapshot(args: &[String]) -> ChannelSnapshot {
     match flag_value(args, "--snapshot") {
         Some(path) => read_json(path),
         None => load_state().snapshot,
+    }
+}
+
+/// One credit of a transition being signed: `(slot, token position, credited ciphertext,
+/// evidence)`, in the order the transition folds them.
+type SignedCredit = (
+    u32,
+    u8,
+    RegevCiphertext,
+    intmax3_zkp::slot_view::CreditEvidence,
+);
+
+/// Retain, in this channel directory, what this host verified for each credit that the signed
+/// transition `next` applies to a DELEGATE slot (`credit_evidence/`, one record per credit, filed
+/// by the cell the credit produced and never rewritten). Call it after the transition is N-of-N
+/// signed and BEFORE the head is saved or published. Returns the file name of each record it
+/// filed, in the order of the delegate credits.
+///
+/// SECURITY: a delegate signs no state and sees no other slot, so it accepts a credited cell only
+/// after re-verifying this evidence (`slot_view::VerifiedHead::advance`): a sig-cluster that
+/// credits a slot with a ciphertext it merely holds (an earlier cell of the slot, an old credit)
+/// has no evidence to serve. A co-signer slot needs none: its holder signs the head itself. A
+/// head must never be published without the records of its credits, or the credited delegate
+/// cannot adopt it; hence a failure here stops the command.
+fn retain_credit_evidence(
+    record: &ChannelRecord,
+    next: &ChannelState,
+    credits: Vec<SignedCredit>,
+) -> Vec<String> {
+    let credits: Vec<SignedCredit> = credits
+        .into_iter()
+        .filter(|(slot, ..)| *slot >= u32::from(record.member_count))
+        .collect();
+    if credits.is_empty() {
+        return Vec::new();
+    }
+    let records = intmax3_zkp::slot_view::credit_records_of_transition(next, &credits)
+        .unwrap_or_else(|e| die(format!("credit evidence for {}: {e}", next.digest)));
+    let directory = Path::new(intmax3_zkp::slot_view::CREDIT_EVIDENCE_DIR);
+    records
+        .iter()
+        .map(|record| {
+            let name = record.file_name();
+            write_private_json_at(&directory.join(&name), record);
+            name
+        })
+        .collect()
+}
+
+/// Retain the evidence of the change the holder of DELEGATE slot `slot` made itself to its cell
+/// at `token_slot` in the signed transition `prev -> next` (a send, an inter-channel send, a burn
+/// or a refresh), which installed `after`. Same store, same rule as `retain_credit_evidence`;
+/// the record is filed by the cell the change installed. `evidence_of`: the record of this store
+/// that already holds the same evidence (the recipient's credit record of an in-channel
+/// transfer); the new record then names that file instead of storing the proof a second time.
+///
+/// SECURITY: a wallet that holds no record of what it built (restored from its seed, cleared
+/// storage, a second device) accounts for its cell from this evidence: the holder's own proof,
+/// which only the slot's secret key can produce (`slot_view::CreditEvidence::verify_own_change`).
+/// Without the record such a wallet cannot adopt any head after its own debit, so a failure
+/// here stops the command.
+fn retain_own_change_evidence(
+    record: &ChannelRecord,
+    prev: &ChannelState,
+    next: &ChannelState,
+    slot: u32,
+    token_slot: u8,
+    after: &RegevCiphertext,
+    evidence: intmax3_zkp::slot_view::CreditEvidence,
+    evidence_of: Option<&str>,
+) {
+    if slot < u32::from(record.member_count) {
+        return;
+    }
+    let change =
+        intmax3_zkp::slot_view::own_change_record(prev, next, slot, token_slot, after, evidence)
+            .unwrap_or_else(|e| die(format!("own-change evidence for {}: {e}", next.digest)));
+    let path = Path::new(intmax3_zkp::slot_view::CREDIT_EVIDENCE_DIR).join(change.file_name());
+    match evidence_of {
+        Some(name) => write_private_json_at(
+            &path,
+            &change
+                .stored_by_reference(name)
+                .unwrap_or_else(|e| die(format!("own-change evidence: {e}"))),
+        ),
+        None => write_private_json_at(&path, &change),
+    }
+}
+
+/// Read one retained record of this channel directory (a record that shares the evidence of
+/// another record is completed from that file).
+#[cfg(test)]
+fn read_credit_record(name: &str) -> intmax3_zkp::slot_view::CreditRecord {
+    let directory = Path::new(intmax3_zkp::slot_view::CREDIT_EVIDENCE_DIR);
+    let read = |name: &str| {
+        fs::read_to_string(directory.join(name))
+            .map_err(|e| intmax3_zkp::wallet_core::WalletError(format!("read {name}: {e}")))
+    };
+    intmax3_zkp::slot_view::CreditRecord::from_stored(&read(name).unwrap(), read).unwrap()
+}
+
+/// The evidence of one co-signed in-channel transfer `request`, which this host verified against
+/// the head of `snapshot` (`cosign_gate`) and which `next_state` applies: the recipient's credit
+/// and the sender's own change, each retained when that slot is a delegate's.
+fn retain_send_credit_evidence(
+    snapshot: &ChannelSnapshot,
+    next_state: &ChannelState,
+    request: &SendPayload,
+) {
+    let delegate = |slot: u32| slot >= u32::from(snapshot.record.member_count);
+    if !delegate(request.sender_index) && !delegate(request.recipient_index) {
+        return;
+    }
+    let slim = request.to_slim();
+    let member = |slot: u32| {
+        snapshot
+            .members
+            .iter()
+            .find(|member| member.slot == slot)
+            .unwrap_or_else(|| die("co-signed transfer names a slot outside the member set"))
+    };
+    let mut evidence = intmax3_zkp::slot_view::CreditEvidence::in_channel(
+        &snapshot.state,
+        &member(request.sender_index).regev_pk,
+        &slim,
+    )
+    .unwrap_or_else(|e| die(e));
+    if delegate(request.sender_index) {
+        evidence = evidence.with_recipient_key(&member(request.recipient_index).regev_pk);
+    }
+    let filed = retain_credit_evidence(
+        &snapshot.record,
+        next_state,
+        vec![(
+            request.recipient_index,
+            request.channel_tx.token_slot,
+            request.channel_tx.enc_amount.clone(),
+            evidence.clone(),
+        )],
+    );
+    retain_own_change_evidence(
+        &snapshot.record,
+        &snapshot.state,
+        next_state,
+        request.sender_index,
+        request.channel_tx.token_slot,
+        &slim.after_ct,
+        evidence,
+        filed.first().map(String::as_str),
+    );
+}
+
+/// The evidence of one co-signed inter-channel send or burn of a DELEGATE, which this host
+/// verified against `prev` and which the N-of-N signed `next` applies.
+fn retain_inter_debit_evidence(
+    record: &ChannelRecord,
+    prev: &ChannelState,
+    next: &ChannelState,
+    payload: &InterChannelDebitPayload,
+) {
+    if payload.sender_index < u32::from(record.member_count) {
+        return;
+    }
+    let (token_slot, evidence) =
+        intmax3_zkp::slot_view::CreditEvidence::inter_channel_debit(prev, payload)
+            .unwrap_or_else(|e| die(e));
+    let after =
+        next.balance_state.enc_balances[payload.sender_index as usize][token_slot as usize].clone();
+    retain_own_change_evidence(
+        record,
+        prev,
+        next,
+        payload.sender_index,
+        token_slot,
+        &after,
+        evidence,
+        None,
+    );
+}
+
+/// The evidence of one co-signed balance refresh of a DELEGATE, which this host verified against
+/// `prev` and which the N-of-N signed `next` applies.
+fn retain_refresh_evidence(
+    record: &ChannelRecord,
+    prev: &ChannelState,
+    next: &ChannelState,
+    payload: &RefreshPayload,
+) {
+    if payload.member_index < u32::from(record.member_count) {
+        return;
+    }
+    let evidence =
+        intmax3_zkp::slot_view::CreditEvidence::refresh(prev, payload).unwrap_or_else(|e| die(e));
+    let after = next.balance_state.enc_balances[payload.member_index as usize]
+        [payload.token_slot as usize]
+        .clone();
+    retain_own_change_evidence(
+        record,
+        prev,
+        next,
+        payload.member_index,
+        payload.token_slot,
+        &after,
+        evidence,
+        None,
+    );
+}
+
+/// Batch co-sign: write the evidence of one verified transfer to a staging file when it credits
+/// or debits a DELEGATE slot, and return that file. The batch keeps only the path, so its memory
+/// does not grow with the proofs it verified; `retain_staged_credit_evidence` files the records
+/// once the batch state is signed.
+fn stage_batch_credit_evidence(
+    head: &ChannelState,
+    snapshot: &ChannelSnapshot,
+    slim: &SlimSendPayload,
+    id: &str,
+) -> Result<Option<PathBuf>, String> {
+    let delegate = |slot: u32| slot >= u32::from(snapshot.record.member_count);
+    if !delegate(slim.sender_index) && !delegate(slim.recipient_index) {
+        return Ok(None);
+    }
+    let member = |slot: u32| {
+        snapshot
+            .members
+            .iter()
+            .find(|member| member.slot == slot)
+            .ok_or("batched transfer names a slot outside the member set")
+    };
+    let mut evidence = intmax3_zkp::slot_view::CreditEvidence::in_channel(
+        head,
+        &member(slim.sender_index)?.regev_pk,
+        slim,
+    )
+    .map_err(|e| e.to_string())?;
+    if delegate(slim.sender_index) {
+        evidence = evidence.with_recipient_key(&member(slim.recipient_index)?.regev_pk);
+    }
+    let path = Path::new(intmax3_zkp::slot_view::CREDIT_EVIDENCE_DIR)
+        .join(format!(".staged.{}.{id}.json", std::process::id()));
+    write_private_json_at(&path, &evidence);
+    Ok(Some(path))
+}
+
+/// File the staged evidence of the signed batch `head -> next` (see `retain_credit_evidence` and
+/// `retain_own_change_evidence` for the rules): `staged[i]` belongs to `applies[i]`. Reads one
+/// staged file at a time.
+fn retain_staged_credit_evidence(
+    record: &ChannelRecord,
+    head: &ChannelState,
+    next: &ChannelState,
+    applies: &[BatchTxApply],
+    staged: &[Option<PathBuf>],
+) {
+    let delegate = |slot: u32| slot >= u32::from(record.member_count);
+    let staged: Vec<(&BatchTxApply, &PathBuf)> = applies
+        .iter()
+        .zip(staged)
+        .filter_map(|(apply, path)| path.as_ref().map(|path| (apply, path)))
+        .collect();
+    let placed: Vec<(u32, u8, &RegevCiphertext)> = staged
+        .iter()
+        .filter(|(apply, _)| delegate(apply.recipient_index))
+        .map(|(apply, _)| (apply.recipient_index, apply.token_slot, &apply.enc_amount))
+        .collect();
+    let mut cells = intmax3_zkp::slot_view::credit_cells_of_transition(next, &placed)
+        .unwrap_or_else(|e| die(format!("credit evidence for {}: {e}", next.digest)))
+        .into_iter();
+    let directory = Path::new(intmax3_zkp::slot_view::CREDIT_EVIDENCE_DIR);
+    for (apply, path) in staged {
+        let evidence: intmax3_zkp::slot_view::CreditEvidence = read_json(
+            path.to_str()
+                .unwrap_or_else(|| die("staged credit evidence path is not UTF-8")),
+        );
+        let mut credit_file = None;
+        if delegate(apply.recipient_index) {
+            let cell = cells
+                .next()
+                .unwrap_or_else(|| die("credit evidence: a batched credit has no cell"));
+            let credit = cell.into_record(next, evidence.clone());
+            let name = credit.file_name();
+            write_private_json_at(&directory.join(&name), &credit);
+            credit_file = Some(name);
+        }
+        retain_own_change_evidence(
+            record,
+            head,
+            next,
+            apply.sender_index,
+            apply.token_slot,
+            &apply.after_ct,
+            evidence,
+            credit_file.as_deref(),
+        );
+        let _ = fs::remove_file(path);
     }
 }
 
@@ -8761,6 +9071,14 @@ fn cmd_claim(args: &[String]) {
             &close_intent,
             &close_tx,
             RegevSecurityLevel::Production,
+            // This host's own durable head: a co-signer host signed it after verifying every
+            // transition into it, so its cell is one the key holder verified.
+            &intmax3_zkp::slot_view::VerifiedCell::of_own_verified_state(
+                &keys.regev_sk,
+                &final_balance_state.enc_balances[member_slot as usize][token_slot as usize],
+                final_balance_state.pending_adds[member_slot as usize][token_slot as usize],
+            )
+            .unwrap_or_else(|e| die(format!("claim: own slot cell: {}", e.0))),
         )
         .unwrap_or_else(|e| die(format!("build withdrawal claim: {}", e.0)));
     // A zero claim proves and lands on L1, then `claimWithdrawalCredit` reverts with
@@ -15058,6 +15376,7 @@ fn adopt_cosigned_head(
         .iter()
         .map(|s| s.member_slot)
         .collect();
+    retain_send_credit_evidence(&state.snapshot, &next_state, request);
     send_receipts::record(
         state,
         &next_state,
@@ -15343,12 +15662,14 @@ fn cmd_cosign_batch(args: &[String]) {
     let applies: Vec<BatchTxApply>;
     let k: usize;
     let receipt_ids: Vec<String>;
+    // Per tx: the staged evidence file of a credit to a delegate slot (None for a co-signer).
+    let staged_evidence: Vec<Option<PathBuf>>;
     if let Ok(manifest) = serde_json::from_str::<BatchManifest>(&raw) {
         if manifest.files.is_empty() {
             die("cosign-batch: empty batch");
         }
         k = manifest.files.len();
-        let result: Result<Vec<(BatchTxApply, Vec<String>)>, String> = manifest
+        let result: Result<Vec<(BatchTxApply, Vec<String>, Option<PathBuf>)>, String> = manifest
             .files
             .par_iter()
             .map(|f| {
@@ -15356,19 +15677,28 @@ fn cmd_cosign_batch(args: &[String]) {
                 let slim = SlimSendPayload::from_wire_or_json(&bytes)
                     .map_err(|e| format!("{f}: parse: {e}"))?;
                 verify_one(f, &slim)?;
+                let id = send_receipts::canonical_id(&slim);
+                let staged = stage_batch_credit_evidence(&head, &state.snapshot, &slim, &id)
+                    .map_err(|e| format!("{f}: {e}"))?;
                 Ok((
                     BatchTxApply::from(&slim),
-                    vec![
-                        send_receipts::canonical_id(&slim),
-                        hex::encode(Sha256::digest(&bytes)),
-                    ],
+                    vec![id, hex::encode(Sha256::digest(&bytes))],
+                    staged,
                 ))
-                // the parsed SlimSendPayload (and its proofs) drops here; only the residue survives
+                // the parsed SlimSendPayload (and its proofs) drops here; only the residue and
+                // the staged evidence file survive
             })
             .collect();
         let verified = result.unwrap_or_else(|e| die(format!("cosign-batch rejected: {e}")));
-        receipt_ids = verified.iter().flat_map(|(_, ids)| ids.clone()).collect();
-        applies = verified.into_iter().map(|(apply, _)| apply).collect();
+        receipt_ids = verified
+            .iter()
+            .flat_map(|(_, ids, _)| ids.clone())
+            .collect();
+        staged_evidence = verified
+            .iter()
+            .map(|(_, _, staged)| staged.clone())
+            .collect();
+        applies = verified.into_iter().map(|(apply, _, _)| apply).collect();
     } else {
         // LEGACY: a JSON array of fat SendPayloads.
         let payloads: Vec<SendPayload> = read_json(in_path);
@@ -15388,6 +15718,14 @@ fn cmd_cosign_batch(args: &[String]) {
             .iter()
             .map(|p| send_receipts::canonical_id(&p.to_slim()))
             .collect();
+        staged_evidence = payloads
+            .iter()
+            .zip(&receipt_ids)
+            .map(|(p, id)| {
+                stage_batch_credit_evidence(&head, &state.snapshot, &p.to_slim(), id)
+                    .unwrap_or_else(|e| die(format!("cosign-batch: {e}")))
+            })
+            .collect();
         applies = payloads
             .iter()
             .map(|p| BatchTxApply::from(&p.to_slim()))
@@ -15406,6 +15744,13 @@ fn cmd_cosign_batch(args: &[String]) {
         None,
     );
     let next_version = next_state.balance_state.state_version;
+    retain_staged_credit_evidence(
+        &state.snapshot.record,
+        &head,
+        &next_state,
+        &applies,
+        &staged_evidence,
+    );
 
     // Advance + republish head (same head-sync rationale as cmd_cosign).
     send_receipts::record(&mut state, &next_state, &receipt_ids);
@@ -15452,6 +15797,12 @@ fn cmd_cosign_refresh(args: &[String]) {
         &mut next_state,
         StateSigningPurpose::BalanceRefresh,
         None,
+    );
+    retain_refresh_evidence(
+        &state.snapshot.record,
+        &state.snapshot.state,
+        &next_state,
+        &payload,
     );
     state.snapshot.state = next_state;
     save_state(&state);
@@ -15920,6 +16271,12 @@ fn cmd_cosign_inter_transfer(args: &[String]) {
     // credit leg will ever see — built here, never from a request body.
     verify_all_signatures(&a_state.snapshot.record, &a_state.snapshot.members, &a_head)
         .unwrap_or_else(|e| die(format!("inter-debit a_head not N-of-N co-signed: {e}")));
+    retain_inter_debit_evidence(
+        &a_state.snapshot.record,
+        &a_state.snapshot.state,
+        &a_head,
+        &payload,
+    );
 
     // CONSERVATION (A side, full u64 precision, per token — TM-6): A's fund decreased by
     // EXACTLY descriptor.amount at the LOCAL slot A's registry resolves for the descriptor's
@@ -16176,6 +16533,12 @@ fn cmd_cosign_burn_send(args: &[String]) {
     );
     verify_all_signatures(&a_state.snapshot.record, &a_state.snapshot.members, &a_head)
         .unwrap_or_else(|e| die(format!("burn debit not N-of-N co-signed: {e}")));
+    retain_inter_debit_evidence(
+        &a_state.snapshot.record,
+        &a_state.snapshot.state,
+        &a_head,
+        &payload,
+    );
 
     // CONSERVATION (per token — TM-6): the burn debits EXACTLY the LOCAL slot resolved for the
     // descriptor's BASE token_index, and no other position.
@@ -16525,6 +16888,12 @@ fn cmd_refresh(args: &[String]) {
     // Authoritative N-of-N gate before the head advances.
     verify_all_signatures(&state.snapshot.record, &state.snapshot.members, &next_state)
         .unwrap_or_else(|e| die(format!("refresh not fully/validly signed: {e}")));
+    retain_refresh_evidence(
+        &state.snapshot.record,
+        &state.snapshot.state,
+        &next_state,
+        &payload,
+    );
 
     // Record the reconstructible witness for this position ONLY after the head is committed.
     if let Some(c) = state.controlled.iter_mut().find(|c| c.slot == slot) {
@@ -22480,9 +22849,15 @@ fn cmd_cosign_l1_deposit_import(args: &[String]) {
     // TM-7 co-signer gate REBUILDS this exact `recipient_delta` from its own RNG and requires
     // digest equality with the proposal (rebuild-equality), which is what refuses a divergent
     // bundle. Do not "fix" this to fresh randomness without also reworking that gate.
-    let mut rng = StdRng::seed_from_u64(0xDE_0517 ^ channel_id_env() as u64);
-    let (recipient_delta, _) = encrypt_amount(&mut rng, recipient_regev_pk, amount)
-        .unwrap_or_else(|e| die(format!("encrypt deposit amount: {e:?}")));
+    // The recipient's wallet derives the same ciphertext from the public amount and the
+    // signed channel id before it accepts the credit, so the derivation is the library's
+    // (`slot_view::l1_deposit_delta`) over the channel id of the record.
+    let recipient_delta = intmax3_zkp::slot_view::l1_deposit_delta(
+        snapshot.record.channel_id.as_u64(),
+        recipient_regev_pk,
+        amount,
+    )
+    .unwrap_or_else(|e| die(format!("encrypt deposit amount: {e}")));
 
     let built = build_l1_deposit_import(
         &bp_keys,
@@ -22545,6 +22920,24 @@ fn cmd_cosign_l1_deposit_import(args: &[String]) {
         &import_state,
     )
     .unwrap_or_else(|e| die(format!("L1 deposit import head not N-of-N signed: {e}")));
+
+    let deposit_token_slot =
+        resolve_local_token_slot(&state.snapshot.state.balance_state, token_index)
+            .unwrap_or_else(|e| die(e));
+    retain_credit_evidence(
+        &state.snapshot.record,
+        &import_state,
+        vec![(
+            recipient_slot as u32,
+            deposit_token_slot as u8,
+            recipient_delta.clone(),
+            intmax3_zkp::slot_view::CreditEvidence::L1Deposit {
+                deposit_nullifier: deposit.nullifier(),
+                token_index,
+                amount,
+            },
+        )],
+    );
 
     adopt_head_with_exit_kit_receipts(&mut state, import_state.clone());
     state.snapshot.settled_tx_accumulator = built.settled_tx_accumulator;
@@ -25498,6 +25891,484 @@ mod signing_ledger_tests {
             "unexpected refusal: {refusal}"
         );
         assert!(cli.state_signing_ledger.is_empty());
+    }
+
+    /// The credit-bound gate covers the two states that have no transition proof. A genesis is
+    /// signed only when every active cell is the canonical zero or opens under a key this host
+    /// holds; a delegate join only when the joined slot opens at the canonical zero. The cell
+    /// used here is the sum of two encryptions of 2^63: a plaintext of 2^64, which no decrypted
+    /// send could spend and no withdrawal claim could open.
+    #[test]
+    fn an_unbounded_initial_cell_is_never_signed() {
+        let mut rng = StdRng::seed_from_u64(0x0BE5);
+        let foreign_keys = MemberKeys::generate(&mut rng);
+        let half = 1u64 << 63;
+        let (a, _) = encrypt_amount(&mut rng, &foreign_keys.regev_pk, half).unwrap();
+        let (b, _) = encrypt_amount(&mut rng, &foreign_keys.regev_pk, half).unwrap();
+        let oversize = intmax3_zkp::regev::add_ciphertexts(&a, &b).unwrap();
+        assert!(intmax3_zkp::regev::decrypt_amount(&foreign_keys.regev_sk, &oversize).is_err());
+
+        // Genesis: slot 1 is held by another party and carries the oversize cell.
+        let mut cli = fixture();
+        let record = cli.snapshot.record.clone();
+        let controlled = cli.controlled[0].clone();
+        cli.controlled.truncate(1);
+        let mut genesis = cli.snapshot.state.clone();
+        genesis.balance_state.enc_balances[1][0] = oversize.clone();
+        let genesis = genesis.with_computed_digest();
+        cli.snapshot.state = genesis.clone();
+        let refusal = ledgered_state_signature_with(
+            &mut cli,
+            &record,
+            &controlled,
+            &genesis,
+            StateSigningPurpose::Genesis,
+            None,
+            None,
+            |_| panic!("a genesis with an unopened cell must be refused before signing"),
+        )
+        .unwrap_err();
+        assert!(refusal.contains("initial cell (1, 0)"), "{refusal}");
+        assert!(cli.state_signing_ledger.is_empty());
+
+        // The same genesis with the canonical zero there is signed.
+        let mut cli = fixture();
+        cli.controlled.truncate(1);
+        let honest = cli.snapshot.state.clone();
+        ledgered_state_signature_with(
+            &mut cli,
+            &record,
+            &controlled,
+            &honest,
+            StateSigningPurpose::Genesis,
+            None,
+            None,
+            |keys| sign_state(keys, controlled.slot as u8, &honest).map_err(|e| e.to_string()),
+        )
+        .expect("a genesis of canonical zero cells is signed");
+
+        // Delegate join: the joined slot must open at the canonical zero.
+        let join_with = |prev: &ChannelState, cell: RegevCiphertext| {
+            let mut state = join_successor_header(prev);
+            state.balance_state.delegate_count += 1;
+            let mut row = intmax3_zkp::common::balance_state::zero_token_row();
+            row[0] = cell;
+            state.balance_state.enc_balances.push(row);
+            state
+                .balance_state
+                .pending_adds
+                .push([0u32; intmax3_zkp::constants::MAX_CHANNEL_TOKENS]);
+            state
+                .balance_state
+                .regev_pk_digests
+                .push(Bytes32::from(foreign_keys.regev_pk.poseidon_digest()));
+            state
+                .balance_state
+                .recipients
+                .push(test_recipient_for(7, 2));
+            state.balance_state.state_version += 1;
+            state.member_signatures = Vec::new();
+            state.with_computed_digest()
+        };
+        let mut cli = fixture();
+        let head = cli.snapshot.state.clone();
+        let bad_join = join_with(&head, oversize);
+        let refusal = ledgered_state_signature_with(
+            &mut cli,
+            &record,
+            &controlled,
+            &bad_join,
+            StateSigningPurpose::DelegateJoin,
+            None,
+            None,
+            |_| panic!("a join with a non-zero opening cell must be refused before signing"),
+        )
+        .unwrap_err();
+        assert!(refusal.contains("initial cell (2, 0)"), "{refusal}");
+        assert!(cli.state_signing_ledger.is_empty());
+
+        let good_join = join_with(
+            &head,
+            intmax3_zkp::common::balance_state::zero_ciphertext().clone(),
+        );
+        ledgered_state_signature_with(
+            &mut cli,
+            &record,
+            &controlled,
+            &good_join,
+            StateSigningPurpose::DelegateJoin,
+            None,
+            None,
+            |keys| sign_state(keys, controlled.slot as u8, &good_join).map_err(|e| e.to_string()),
+        )
+        .expect("a join at the canonical zero is signed");
+    }
+
+    /// The evidence of a credit is filed for DELEGATE slots only, under the name and with the
+    /// fields the relay's reader follows (hosting/wallet/credit-evidence.js): the record is
+    /// addressed by the cell the credit produced and names the cell it was applied to.
+    #[test]
+    fn credit_evidence_is_retained_for_delegate_slots_only() {
+        use intmax3_zkp::slot_view::{CREDIT_EVIDENCE_DIR, CreditEvidence, l1_deposit_delta};
+        let cli = fixture();
+        // One co-signer (slot 0) and one delegate (slot 1).
+        let mut record = cli.snapshot.record.clone();
+        record.member_count = 1;
+        let keys = keys_for(cli.controlled[1].keygen_seed);
+        let delta = l1_deposit_delta(record.channel_id.as_u64(), &keys.regev_pk, 9).unwrap();
+        let mut next = child_of(&cli.snapshot.state, 1);
+        for slot in 0..2 {
+            let cell = &mut next.balance_state.enc_balances[slot][0];
+            *cell = intmax3_zkp::regev::add_ciphertexts(cell, &delta).unwrap();
+            next.balance_state.pending_adds[slot][0] = 1;
+        }
+        let next = next.with_computed_digest();
+        let evidence = CreditEvidence::L1Deposit {
+            deposit_nullifier: Bytes32::default(),
+            token_index: 0,
+            amount: 9,
+        };
+
+        let previous = std::env::current_dir().unwrap();
+        let directory = std::env::temp_dir().join(format!(
+            "intmax-credit-evidence-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&directory).unwrap();
+        std::env::set_current_dir(&directory).unwrap();
+        retain_credit_evidence(
+            &record,
+            &next,
+            vec![
+                (0, 0, delta.clone(), evidence.clone()),
+                (1, 0, delta.clone(), evidence),
+            ],
+        );
+        std::env::set_current_dir(&previous).unwrap();
+
+        let mut files: Vec<String> = fs::read_dir(directory.join(CREDIT_EVIDENCE_DIR))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        files.sort();
+        let cell_after = next.balance_state.enc_balances[1][0].digest().to_hex();
+        assert_eq!(files, vec![format!("1_0_{}.json", &cell_after[2..])]);
+        let filed: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(directory.join(CREDIT_EVIDENCE_DIR).join(&files[0])).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(filed["slot"], 1);
+        assert_eq!(filed["tokenSlot"], 0);
+        assert_eq!(filed["ordinal"], 1);
+        assert_eq!(filed["cellAfter"], cell_after.as_str());
+        assert_eq!(
+            filed["cellBefore"],
+            intmax3_zkp::common::balance_state::zero_ciphertext()
+                .digest()
+                .to_hex()
+                .as_str()
+        );
+        assert_eq!(filed["successorDigest"], next.digest.to_hex().as_str());
+        assert_eq!(filed["evidence"]["kind"], "l1Deposit");
+        assert_eq!(filed["evidence"]["amount"], "9");
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// The two in-channel paths end to end, at the level this binary proves and verifies at:
+    /// what this host files when it co-signs a transfer to a delegate (solo, and two in one
+    /// batched transition) is what that delegate's wallet needs to adopt the credited head,
+    /// and without those records the wallet keeps the head it had. Then the delegate's own
+    /// sends (batched to another delegate, solo to a co-signer): what this host files lets a
+    /// wallet restored from its seed alone, with no record of what it built, adopt the head.
+    #[test]
+    fn a_delegate_adopts_credited_heads_from_the_retained_evidence() {
+        use intmax3_zkp::slot_view::{
+            CREDIT_EVIDENCE_DIR, CreditRecord, SlotView, VerifiedHead, build_view_send,
+        };
+        let mut cli = fixture();
+        let mut rng = StdRng::seed_from_u64(0xC0_FFEE);
+        let delegate = MemberKeys::generate(&mut rng);
+        let cosigners: Vec<MemberKeys> = cli
+            .controlled
+            .iter()
+            .map(|member| keys_for(member.keygen_seed))
+            .collect();
+        let sign_all = |state: &mut ChannelState| {
+            for (slot, keys) in cosigners.iter().enumerate() {
+                let signature = sign_state(keys, slot as u8, state).unwrap();
+                add_signature(state, signature);
+            }
+        };
+        // Two funded co-signers and two delegates, which open at the canonical zero.
+        let other_delegate = MemberKeys::generate(&mut rng);
+        let mut members = cli.snapshot.members.clone();
+        members.push(member_info_for(2, &delegate));
+        members.push(member_info_for(3, &other_delegate));
+        let record = build_record(7, &members, 0, 2).unwrap();
+        let cells = vec![
+            encrypt_amount(&mut rng, &cosigners[0].regev_pk, 50)
+                .unwrap()
+                .0,
+            encrypt_amount(&mut rng, &cosigners[1].regev_pk, 60)
+                .unwrap()
+                .0,
+            intmax3_zkp::common::balance_state::zero_ciphertext().clone(),
+            intmax3_zkp::common::balance_state::zero_ciphertext().clone(),
+        ];
+        let digests: Vec<Bytes32> = members
+            .iter()
+            .map(|member| Bytes32::from(member.regev_pk.poseidon_digest()))
+            .collect();
+        let recipients: Vec<Address> = (0..members.len())
+            .map(|slot| test_recipient_for(7, slot))
+            .collect();
+        let mut genesis = assemble_genesis_state_backed(
+            intmax3_zkp::common::channel::devnet_deployment(),
+            &record,
+            &cells,
+            &digests,
+            &recipients,
+            110,
+            Bytes32::default(),
+            Bytes32::default(),
+        )
+        .unwrap();
+        sign_all(&mut genesis);
+        cli.snapshot = ChannelSnapshot {
+            record,
+            state: genesis,
+            members,
+            settled_tx_accumulator: default_settled_tx_accumulator(),
+        };
+
+        let previous = std::env::current_dir().unwrap();
+        let directory = std::env::temp_dir().join(format!(
+            "intmax-credit-evidence-e2e-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&directory).unwrap();
+        std::env::set_current_dir(&directory).unwrap();
+        let view_of = |cli: &CliState| SlotView::from_snapshot(&cli.snapshot, 2).unwrap();
+        // Everything this host filed (staging files are dot-files and must be gone).
+        let filed = || -> Vec<CreditRecord> {
+            fs::read_dir(CREDIT_EVIDENCE_DIR)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .map(|path| {
+                    let name = path.file_name().unwrap().to_str().unwrap().to_string();
+                    assert!(!name.starts_with('.'), "staging file left behind: {name}");
+                    read_credit_record(&name)
+                })
+                .collect()
+        };
+        let joined = VerifiedHead::advance(None, &view_of(&cli), &delegate, &[], LEVEL)
+            .expect("the join cell is the public zero");
+
+        // Solo co-sign: slot 0 pays the delegate 5.
+        let built = build_send_token_decrypted(
+            &cosigners[0],
+            &cli.snapshot,
+            0,
+            2,
+            0,
+            5,
+            Bytes32::default(),
+            LEVEL,
+            &mut rng,
+        )
+        .unwrap();
+        let mut next = cosign_gate(&cli, &built.payload);
+        sign_all(&mut next);
+        retain_send_credit_evidence(&cli.snapshot, &next, &built.payload);
+        cli.snapshot.state = next;
+        let refusal = VerifiedHead::advance(Some(&joined), &view_of(&cli), &delegate, &[], LEVEL)
+            .unwrap_err();
+        assert!(refusal.0.contains("CREDIT EVIDENCE REQUIRED"), "{refusal}");
+        let paid = VerifiedHead::advance(Some(&joined), &view_of(&cli), &delegate, &filed(), LEVEL)
+            .expect("the delegate verifies the filed record");
+        assert_eq!(paid.cells[0].amount, 5);
+
+        // Batched co-sign: slots 0 and 1 pay the delegate 3 and 6 in one transition.
+        let head = cli.snapshot.state.clone();
+        let pks = regev_pks_array(&cli.snapshot.members);
+        let mut applies = Vec::new();
+        let mut staged = Vec::new();
+        for (from, amount) in [(0u32, 3u64), (1, 6)] {
+            let slim = build_send_token_decrypted(
+                &cosigners[from as usize],
+                &cli.snapshot,
+                from,
+                2,
+                0,
+                amount,
+                Bytes32::default(),
+                LEVEL,
+                &mut rng,
+            )
+            .unwrap()
+            .payload
+            .to_slim();
+            verify_slim_send_tx(
+                &head,
+                &cli.snapshot.record,
+                &cli.snapshot.members,
+                &pks,
+                &slim,
+                LEVEL,
+                None,
+                None,
+            )
+            .unwrap();
+            let id = send_receipts::canonical_id(&slim);
+            staged.push(stage_batch_credit_evidence(&head, &cli.snapshot, &slim, &id).unwrap());
+            applies.push(BatchTxApply::from(&slim));
+        }
+        assert!(staged.iter().all(Option::is_some));
+        let mut next = build_batch_next_state(&head, &applies).unwrap();
+        sign_all(&mut next);
+        retain_staged_credit_evidence(&cli.snapshot.record, &head, &next, &applies, &staged);
+        cli.snapshot.state = next;
+        let records = filed();
+        assert_eq!(records.len(), 3);
+        let batched =
+            VerifiedHead::advance(Some(&paid), &view_of(&cli), &delegate, &records, LEVEL)
+                .expect("the delegate verifies both batched credits");
+        assert_eq!(batched.cells[0].amount, 14);
+        // A wallet that was away since the join catches up over all three credits at once.
+        let caught_up =
+            VerifiedHead::advance(Some(&joined), &view_of(&cli), &delegate, &records, LEVEL)
+                .unwrap();
+        assert_eq!(caught_up.cells[0].amount, 14);
+
+        // The delegate's own sends. First 4 to the other delegate, through the batch path: the
+        // transfer is that delegate's credit and this delegate's own change, and the proof is
+        // stored once (the own-change record names the credit record).
+        let head = cli.snapshot.state.clone();
+        let own = build_view_send(
+            &delegate,
+            &view_of(&cli),
+            &cli.snapshot.members[3],
+            0,
+            4,
+            Bytes32::default(),
+            LEVEL,
+            &mut rng,
+        )
+        .unwrap();
+        verify_slim_send_tx(
+            &head,
+            &cli.snapshot.record,
+            &cli.snapshot.members,
+            &pks,
+            &own.payload,
+            LEVEL,
+            None,
+            None,
+        )
+        .unwrap();
+        let id = send_receipts::canonical_id(&own.payload);
+        let staged =
+            vec![stage_batch_credit_evidence(&head, &cli.snapshot, &own.payload, &id).unwrap()];
+        assert!(staged[0].is_some());
+        let applies = vec![BatchTxApply::from(&own.payload)];
+        let mut next = build_batch_next_state(&head, &applies).unwrap();
+        sign_all(&mut next);
+        retain_staged_credit_evidence(&cli.snapshot.record, &head, &next, &applies, &staged);
+        cli.snapshot.state = next;
+        let own_change_file = format!("2_0_{}.json", &own.payload.after_ct.digest().to_hex()[2..]);
+        let stored: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(Path::new(CREDIT_EVIDENCE_DIR).join(&own_change_file)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(stored["ordinal"], 0);
+        assert!(stored.get("evidence").is_none());
+        let credit_file = stored["evidenceOf"].as_str().unwrap().to_string();
+        assert!(credit_file.starts_with("3_0_"), "{credit_file}");
+        assert_eq!(
+            read_credit_record(&own_change_file).evidence,
+            read_credit_record(&credit_file).evidence
+        );
+        // The session that built the send lost its record: the seed alone adopts the head.
+        let refusal =
+            VerifiedHead::advance(None, &view_of(&cli), &delegate, &records, LEVEL).unwrap_err();
+        assert!(
+            refusal
+                .0
+                .contains("no evidence that its own key installed it"),
+            "{refusal}"
+        );
+        let restored = VerifiedHead::advance(None, &view_of(&cli), &delegate, &filed(), LEVEL)
+            .expect("a wallet restored from its seed verifies its own send");
+        assert_eq!(restored.cells[0].amount, 10);
+        // The other delegate adopts its credit from the same file.
+        let credited = VerifiedHead::advance(
+            None,
+            &SlotView::from_snapshot(&cli.snapshot, 3).unwrap(),
+            &other_delegate,
+            &filed(),
+            LEVEL,
+        )
+        .unwrap();
+        assert_eq!(credited.cells[0].amount, 4);
+
+        // Then 1 to co-signer slot 0, solo: no credit record exists (a co-signer needs none),
+        // so the own-change record carries the evidence itself.
+        let own = build_view_send(
+            &delegate,
+            &view_of(&cli),
+            &cli.snapshot.members[0],
+            0,
+            1,
+            Bytes32::default(),
+            LEVEL,
+            &mut rng,
+        )
+        .unwrap();
+        let payload = SendPayload {
+            sender_index: 2,
+            recipient_index: 0,
+            channel_tx: own.payload.channel_tx.clone(),
+            proposed_next_state: intmax3_zkp::wallet_core::solo_next_state(
+                &cli.snapshot.state,
+                2,
+                0,
+                0,
+                &own.payload.after_ct,
+                &own.payload.channel_tx.enc_amount,
+            )
+            .unwrap(),
+            members: cli.snapshot.members.clone(),
+            record: cli.snapshot.record.clone(),
+        };
+        let mut next = cosign_gate(&cli, &payload);
+        sign_all(&mut next);
+        retain_send_credit_evidence(&cli.snapshot, &next, &payload);
+        cli.snapshot.state = next;
+        let stored: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(Path::new(CREDIT_EVIDENCE_DIR).join(format!(
+                "2_0_{}.json",
+                &own.payload.after_ct.digest().to_hex()[2..]
+            )))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(stored["evidence"]["kind"], "inChannel");
+        assert!(stored["evidence"]["recipientRegevPk"].is_object());
+        assert!(stored["evidence"]["channelTx"]["channelTxZkp"]["proof"]["$u8"].is_string());
+        let restored = VerifiedHead::advance(None, &view_of(&cli), &delegate, &filed(), LEVEL)
+            .expect("a wallet restored from its seed verifies its own send to a co-signer");
+        assert_eq!(restored.cells[0].amount, 9);
+
+        std::env::set_current_dir(&previous).unwrap();
+        fs::remove_dir_all(&directory).unwrap();
     }
 
     /// hunt-2 T1-7: the signing primitive releases no signature over a state that names another

@@ -35,7 +35,10 @@ test('the page binds the session to the relay-reported deployment before every v
   await ctx.call('importView', { viewJson: '{}' });
   await ctx.call('importView', { viewJson: '{}' });
   const seen = ctx.posted.map((m) => m.action);
-  assert.deepEqual(seen, ['keygenSeeded', 'GET /api/deployment', 'setDeployment', 'importView', 'GET /api/deployment', 'setDeployment', 'importView']);
+  // The session is bound first; then the wasm is asked which credit proofs it still needs
+  // (none here), then the view is imported.
+  assert.deepEqual(seen, ['keygenSeeded', 'GET /api/deployment', 'setDeployment', 'creditEvidenceRequest', 'importView',
+    'GET /api/deployment', 'setDeployment', 'creditEvidenceRequest', 'importView']);
   const bind = ctx.posted[2];
   assert.deepEqual([bind.chainId, bind.rollup], [11155111, ROLLUP]);
 });

@@ -1,14 +1,14 @@
 {
   "withdrawals": [
     {
-      "recipient": "0x58a5f57fe60a303725023a15c320f27abbb67b8b",
+      "recipient": "0x0df373a5abd83ceefb276d60a0c3a149dfc331a4",
       "token_index": 0,
       "amount": "3",
-      "nullifier": "0xc43730fa9050abfbb39fe980529ecbb87105c1a96ec9aced42f167908d67e132",
+      "nullifier": "0xdf9ae7256c345b1d6d0e16c6c8f02180ae39c58bc2688acafac6b7a6b6f0aa41",
       "aux_data": "0x0000000000000000000000000000000000000000000000000000000000000000"
     }
   ],
   "withdrawal_prover": "0x09637b2ba62a2a5e9695b1e9ffa8d8f9fba63816",
   "block_number": 3,
-  "ext_commitment": "0x35ff5ad882e6325c47a7cb73cd69b99b0c5ac0e7e065694e32c745e1da53a3e5"
+  "ext_commitment": "0x6eae43fd8297704e5b50057bf84970b23d6b4a980ba2f157fff7de4277c7ff68"
 }

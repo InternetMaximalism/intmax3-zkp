@@ -125,7 +125,27 @@ impl Drop for WorkspaceGuard {
         ] {
             let _ = std::fs::remove_file(repo_root().join(f));
         }
+        // What the co-signer retains for credits to the delegate slot (drip 1).
+        let _ = std::fs::remove_dir_all(repo_root().join("credit_evidence"));
     }
+}
+
+/// The credit records the co-signer filed so far (`credit_evidence/` in its working directory):
+/// `(file name, record)`.
+fn retained_credit_records() -> Vec<(String, serde_json::Value)> {
+    let Ok(entries) = std::fs::read_dir(repo_root().join("credit_evidence")) else {
+        return Vec::new();
+    };
+    entries
+        .map(|entry| entry.expect("credit_evidence entry"))
+        .map(|entry| {
+            let text = std::fs::read_to_string(entry.path()).expect("read credit record");
+            (
+                entry.file_name().to_string_lossy().into_owned(),
+                serde_json::from_str(&text).expect("credit record is JSON"),
+            )
+        })
+        .collect()
 }
 
 fn run(cmd: &mut Command, what: &str) -> String {
@@ -817,6 +837,23 @@ fn itx_faucet_cli_e2e() {
         &[],
         "cosign (drip 1)",
     );
+    // The co-signer retained what it verified for the credit to the DELEGATE slot: that slot's
+    // wallet adopts the credited head only after re-verifying it (Immunefi #108166).
+    let retained = retained_credit_records();
+    assert_eq!(
+        retained.len(),
+        1,
+        "one record for the one credit to a delegate slot: {retained:?}"
+    );
+    assert!(
+        retained[0]
+            .0
+            .starts_with(&format!("{DELEGATE_SLOT}_{ITX_LOCAL_SLOT}_")),
+        "the record is filed under the credited slot and token position: {}",
+        retained[0].0
+    );
+    assert_eq!(retained[0].1["ordinal"], 1);
+    assert_eq!(retained[0].1["evidence"]["kind"], "inChannel");
 
     // FAIL-CLOSED (3): the just-SPENT position is unspendable again until the next refresh — the
     // send's `after_ct` randomness is deliberately not recorded, so no stale witness survives.
@@ -868,6 +905,8 @@ fn itx_faucet_cli_e2e() {
         &[],
         "cosign (drip 2)",
     );
+    // A credit to a co-signer slot needs no record: its holder signs the head itself.
+    assert_eq!(retained_credit_records().len(), 1);
 
     // ── verify by DECRYPTION of the co-signed state ─────────────────────────────────────────
     // The recipient's credited position decrypts to EXACTLY one drip …
