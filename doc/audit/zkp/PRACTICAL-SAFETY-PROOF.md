@@ -1236,11 +1236,16 @@ Computed from the seven checked-in `.tsv` tables:
 
 By `kind`, the 280 rows are 76 `range`, 41 `gadget`, 38 `connect`, 36 `arith`, 23 `constant`, 19 `no-gate`, 18 `public-inputs`, 16 `width`, 7 `aliasing`, 4 `config` and 2 `preimage`.
 
-**No disagreement was found.** A row whose Lean `holds` claim does not hold in the built circuit is
-recorded as `MISMATCH`, the generating test fails on any such row, and **there is no `MISMATCH` row
-in any of the seven tables**. That is the whole of the positive result: 184 structural claims about
-five circuits and two aggregation levels were checked against the circuit plonky2 built, and all 177
-held.
+**No disagreement was found.** A row whose claim, as the Rust test encodes it, does not hold in the
+built circuit is recorded as `MISMATCH`, the generating test fails on any such row, and **there is
+no `MISMATCH` row in any of the seven tables**. That is the whole of the positive result: 184
+structural claims about five circuits and two aggregation levels were checked against the circuit
+plonky2 built, and all 177 held.
+
+The generator does not read the Lean files. Row labels and the values checked are written in the
+Rust test, so a later source change mirrored in the test keeps its row `ok` even if the Lean op is
+not updated. Whether each row still matches the Lean `holds` it names is a separate review step;
+see `evidence/README.md`, "What a verdict does not compare".
 
 **What is honestly not covered.** The 67 `not-static` rows are arithmetic and gadget semantics —
 invisible to the copy-constraint partition, because the partition records *which wires are equal*,
