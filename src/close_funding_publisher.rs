@@ -14,7 +14,7 @@ use std::{
     fs::{self, OpenOptions},
     io::{Read as _, Write as _},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Command,
     str::FromStr as _,
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -56,7 +56,7 @@ use crate::{
         address::Address, bytes32::Bytes32, u32limb_trait::U32LimbTrait as _, u256::U256,
     },
     l1_finality::{ANVIL_CHAIN_ID, L1FinalitySource, L1FinalizedCheckpoint},
-    l1_signer_reservation::{self, SignerReservation},
+    l1_signer_reservation::SignerReservation,
     partial_withdrawal_payout::PartialWithdrawalLane,
     wallet_core::partial_withdrawal_auth_digest,
 };
@@ -114,6 +114,25 @@ pub enum CloseFundingPublisherError {
 }
 
 type Result<T> = std::result::Result<T, CloseFundingPublisherError>;
+
+use crate::l1_publisher_common::{
+    self, account_nonce, cast_output, checked_output, checkpoint_advances,
+    claim_signer_reservation, generated_hex, keccak_hex, quantity_biguint, quantity_u64,
+    release_exact_signer_reservation, release_signer_reservation, rpc_chain_id, sha256_hex,
+    stable_transaction_fields,
+};
+#[cfg(test)]
+use crate::l1_signer_reservation;
+
+l1_publisher_common::impl_from_l1_tool_error!(CloseFundingPublisherError);
+
+fn sign_after_reservation<T>(
+    root: &Path,
+    reservation: &SignerReservation,
+    sign: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    l1_publisher_common::sign_after_reservation(root, reservation, sign)
+}
 
 #[derive(Clone, Debug)]
 pub struct CloseFundingPublisherConfig {
@@ -365,10 +384,6 @@ struct PublicationBinding {
     binding_digest: String,
 }
 
-fn generated_hex(bytes: &[u8]) -> String {
-    format!("0x{}", hex::encode(bytes))
-}
-
 fn normalize_hex(
     value: &str,
     byte_length: usize,
@@ -408,14 +423,6 @@ fn same_hex(left: &str, right: &str) -> bool {
     left.trim_start_matches("0x")
         .trim_start_matches("0X")
         .eq_ignore_ascii_case(right.trim_start_matches("0x").trim_start_matches("0X"))
-}
-
-fn keccak_hex(bytes: &[u8]) -> String {
-    format!("0x{}", hex::encode(keccak_hash::keccak(bytes).0))
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    format!("0x{}", hex::encode(Sha256::digest(bytes)))
 }
 
 fn validate_manifest_sha256(bytes: &[u8], expected: &str) -> Result<String> {
@@ -497,26 +504,6 @@ fn value_u64(value: &Value, what: &str) -> std::result::Result<u64, String> {
         Value::Number(value) => value.as_u64().ok_or_else(|| format!("{what} is not u64")),
         _ => Err(format!("{what} is not an unsigned quantity")),
     }
-}
-
-fn quantity_biguint(value: &str, what: &str) -> std::result::Result<BigUint, String> {
-    let value = value.trim();
-    let (digits, radix) = value
-        .strip_prefix("0x")
-        .or_else(|| value.strip_prefix("0X"))
-        .map_or((value, 10), |body| (body, 16));
-    if digits.is_empty()
-        || (radix == 10 && !digits.bytes().all(|byte| byte.is_ascii_digit()))
-        || (radix == 16 && !digits.bytes().all(|byte| byte.is_ascii_hexdigit()))
-    {
-        return Err(format!("{what} is not a canonical unsigned quantity"));
-    }
-    BigUint::parse_bytes(digits.as_bytes(), radix)
-        .ok_or_else(|| format!("{what} is not an unsigned quantity"))
-}
-
-fn quantity_u64(value: &str, what: &str) -> std::result::Result<u64, String> {
-    u64::try_from(quantity_biguint(value, what)?).map_err(|_| format!("{what} does not fit u64"))
 }
 
 fn exact_object_keys(value: &Value, keys: &[&str], what: &str) -> std::result::Result<(), String> {
@@ -1752,27 +1739,6 @@ fn ensure_exact_private_file(path: &Path, bytes: &[u8], what: &str) -> Result<()
     atomic_write_private(path, bytes)
 }
 
-fn checked_output(mut command: Command, what: &str, limit: usize) -> Result<String> {
-    let output = command
-        .output()
-        .map_err(|error| CloseFundingPublisherError::Command(format!("start {what}: {error}")))?;
-    if !output.status.success() {
-        return Err(CloseFundingPublisherError::Command(format!(
-            "{what} returned {}: {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
-    }
-    if output.stdout.len() > limit {
-        return Err(CloseFundingPublisherError::Command(format!(
-            "{what} output exceeds {limit} bytes"
-        )));
-    }
-    String::from_utf8(output.stdout).map_err(|error| {
-        CloseFundingPublisherError::Command(format!("{what} output is not UTF-8: {error}"))
-    })
-}
-
 fn materialize_lane_calldata(
     artifact_hash: &str,
     lane_index: usize,
@@ -2252,41 +2218,6 @@ fn close_funding_signer_reservation(
     .map_err(CloseFundingPublisherError::Configuration)
 }
 
-fn claim_signer_reservation(root: &Path, reservation: &SignerReservation) -> Result<()> {
-    l1_signer_reservation::claim(root, reservation).map_err(|error| {
-        CloseFundingPublisherError::Conflict(format!("signer reservation: {error}"))
-    })
-}
-
-fn release_signer_reservation(root: &Path, reservation: &SignerReservation) -> Result<()> {
-    l1_signer_reservation::release(root, reservation).map_err(|error| {
-        CloseFundingPublisherError::Journal(format!("signer reservation: {error}"))
-    })
-}
-
-fn release_exact_signer_reservation(root: &Path, reservation: &SignerReservation) -> Result<bool> {
-    l1_signer_reservation::release_if_exact(root, reservation).map_err(|error| {
-        CloseFundingPublisherError::Journal(format!("signer reservation: {error}"))
-    })
-}
-
-fn sign_after_reservation<T>(
-    root: &Path,
-    reservation: &SignerReservation,
-    sign: impl FnOnce() -> Result<T>,
-) -> Result<T> {
-    claim_signer_reservation(root, reservation)?;
-    match sign() {
-        Ok(value) => Ok(value),
-        Err(sign_error) => match release_signer_reservation(root, reservation) {
-            Ok(()) => Err(sign_error),
-            Err(release_error) => Err(CloseFundingPublisherError::Journal(format!(
-                "offline signing failed ({sign_error}); reservation release also failed ({release_error})"
-            ))),
-        },
-    }
-}
-
 fn snapshot_digest(snapshot: &ChainSnapshot) -> Result<String> {
     let value = serde_json::to_value(snapshot).map_err(|error| {
         CloseFundingPublisherError::Evidence(format!("serialize chain snapshot: {error}"))
@@ -2361,39 +2292,12 @@ fn validate_preflight_action(
     Ok(())
 }
 
-fn cast_output(args: &[&str], what: &str, limit: usize) -> Result<String> {
-    let mut command = Command::new("cast");
-    command.args(args);
-    checked_output(command, what, limit)
-}
-
-fn rpc_chain_id(rpc: &str) -> Result<u64> {
-    let output = cast_output(&["chain-id", "--rpc-url", rpc], "read L1 chain id", 4096)?;
-    quantity_u64(output.trim(), "L1 chain id").map_err(CloseFundingPublisherError::Evidence)
-}
-
 fn rpc_block(rpc: &str, tag: &str) -> Result<Value> {
-    let output = cast_output(
-        &[
-            "rpc",
-            "eth_getBlockByNumber",
-            tag,
-            "false",
-            "--rpc-url",
-            rpc,
-        ],
-        &format!("read L1 block {tag}"),
+    Ok(l1_publisher_common::rpc_block(
+        rpc,
+        tag,
         MAX_RPC_JSON_BYTES,
-    )?;
-    let value: Value = serde_json::from_str(output.trim()).map_err(|error| {
-        CloseFundingPublisherError::Evidence(format!("parse L1 block {tag}: {error}"))
-    })?;
-    if !value.is_object() {
-        return Err(CloseFundingPublisherError::Evidence(format!(
-            "L1 block {tag} is null or not an object"
-        )));
-    }
-    Ok(value)
+    )?)
 }
 
 fn json_string<'a>(value: &'a Value, field: &str) -> std::result::Result<&'a str, String> {
@@ -2460,26 +2364,6 @@ fn read_durable_checkpoint(
             "RPC cannot provide a valid finalized head: {error}"
         ))),
     }
-}
-
-fn checkpoint_advances(
-    earlier: &L1FinalizedCheckpoint,
-    later: &L1FinalizedCheckpoint,
-) -> std::result::Result<(), String> {
-    earlier.validate()?;
-    later.validate()?;
-    if earlier.chain_id != later.chain_id || earlier.source != later.source {
-        return Err("durable checkpoint changed chain or finality source".into());
-    }
-    if later.block_number < earlier.block_number {
-        return Err("durable checkpoint regressed".into());
-    }
-    if later.block_number == earlier.block_number
-        && (later.block_hash != earlier.block_hash || later.parent_hash != earlier.parent_hash)
-    {
-        return Err("durable checkpoint was replaced at the same height".into());
-    }
-    Ok(())
 }
 
 fn revalidate_checkpoint(rpc: &str, checkpoint: &L1FinalizedCheckpoint) -> Result<()> {
@@ -3466,47 +3350,11 @@ impl L1Signer {
 }
 
 fn decode_signed_transaction(raw: &str) -> Result<Value> {
-    let raw = raw.trim();
-    if raw.len() < 4
-        || raw.len() > MAX_RAW_TRANSACTION_CHARS
-        || !raw.starts_with("0x")
-        || !raw[2..].bytes().all(|byte| byte.is_ascii_hexdigit())
-    {
-        return Err(CloseFundingPublisherError::Evidence(
-            "signed transaction is malformed or oversized".into(),
-        ));
-    }
-    let mut child = Command::new("cast")
-        .args(["decode-transaction", "--json"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| {
-            CloseFundingPublisherError::Command(format!("start cast decode-transaction: {error}"))
-        })?;
-    child
-        .stdin
-        .take()
-        .ok_or_else(|| CloseFundingPublisherError::Command("decoder stdin is absent".into()))?
-        .write_all(raw.as_bytes())
-        .map_err(|error| {
-            CloseFundingPublisherError::Command(format!("write decoder stdin: {error}"))
-        })?;
-    let output = child.wait_with_output().map_err(|error| {
-        CloseFundingPublisherError::Command(format!("wait for transaction decoder: {error}"))
-    })?;
-    if !output.status.success() || output.stdout.len() > MAX_RPC_JSON_BYTES {
-        return Err(CloseFundingPublisherError::Evidence(format!(
-            "cast rejected signed transaction: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
-    }
-    serde_json::from_slice(&output.stdout).map_err(|error| {
-        CloseFundingPublisherError::Evidence(format!(
-            "decoded signed transaction JSON is invalid: {error}"
-        ))
-    })
+    Ok(l1_publisher_common::decode_signed_transaction(
+        raw,
+        MAX_RAW_TRANSACTION_CHARS,
+        MAX_RPC_JSON_BYTES,
+    )?)
 }
 
 fn validate_decoded_transaction(
@@ -3652,29 +3500,11 @@ fn transaction_known(rpc: &str, transaction_hash: &str) -> Result<bool> {
 }
 
 fn rpc_transaction(rpc: &str, transaction_hash: &str) -> Result<Option<Value>> {
-    let output = cast_output(
-        &[
-            "rpc",
-            "eth_getTransactionByHash",
-            transaction_hash,
-            "--rpc-url",
-            rpc,
-        ],
-        "query transaction body",
+    Ok(l1_publisher_common::rpc_transaction(
+        rpc,
+        transaction_hash,
         MAX_RPC_JSON_BYTES,
-    )?;
-    let value: Value = serde_json::from_str(output.trim()).map_err(|error| {
-        CloseFundingPublisherError::Evidence(format!("parse transaction body: {error}"))
-    })?;
-    if value.is_null() {
-        Ok(None)
-    } else if value.is_object() {
-        Ok(Some(value))
-    } else {
-        Err(CloseFundingPublisherError::Evidence(
-            "transaction lookup returned neither object nor null".into(),
-        ))
-    }
+    )?)
 }
 
 fn validate_semantic_transaction(
@@ -3739,31 +3569,6 @@ fn validate_semantic_transaction(
         );
     }
     Ok(())
-}
-
-fn stable_transaction_fields(left: &Value, right: &Value) -> bool {
-    [
-        "hash",
-        "from",
-        "to",
-        "input",
-        "value",
-        "nonce",
-        "blockHash",
-        "blockNumber",
-        "transactionIndex",
-    ]
-    .iter()
-    .all(|field| left.get(field) == right.get(field))
-}
-
-fn account_nonce(rpc: &str, address: &str) -> Result<u64> {
-    let output = cast_output(
-        &["nonce", address, "--block", "latest", "--rpc-url", rpc],
-        "read signer nonce",
-        4096,
-    )?;
-    quantity_u64(output.trim(), "signer latest nonce").map_err(CloseFundingPublisherError::Evidence)
 }
 
 fn publish_exact_raw(rpc: &str, signer: &str, step: &RawTransactionStep) -> Result<()> {

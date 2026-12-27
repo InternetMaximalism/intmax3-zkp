@@ -14,7 +14,7 @@ use std::{
     fs::{self, OpenOptions},
     io::{Read as _, Write as _},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Command,
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -50,7 +50,7 @@ use crate::{
     common::channel::deployment_digest,
     ethereum_types::{address::Address, bytes32::Bytes32, u32limb_trait::U32LimbTrait as _},
     l1_finality::{ANVIL_CHAIN_ID, L1FinalitySource, L1FinalizedCheckpoint},
-    l1_signer_reservation::{self, SignerReservation},
+    l1_signer_reservation::SignerReservation,
     proof_da::{
         DecodedBlobTransaction, ValidatedBlobSidecars, submitted_id_from_receipt,
         validate_decoded_blob_transaction,
@@ -106,6 +106,28 @@ pub enum PublicValidityPublisherError {
 }
 
 type Result<T> = std::result::Result<T, PublicValidityPublisherError>;
+
+use crate::l1_publisher_common::{
+    self, account_nonce, cast_output, checked_output, checkpoint_advances,
+    claim_signer_reservation, generated_hex, inspect_private_file, keccak_hex, quantity_biguint,
+    quantity_u64, release_exact_signer_reservation, release_signer_reservation, rpc_chain_id,
+    sha256_hex, stable_transaction_fields,
+};
+#[cfg(test)]
+use std::process::Stdio;
+
+#[cfg(test)]
+use crate::l1_signer_reservation;
+
+l1_publisher_common::impl_from_l1_tool_error!(PublicValidityPublisherError);
+
+fn sign_after_reservation<T>(
+    root: &Path,
+    reservation: &SignerReservation,
+    sign: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    l1_publisher_common::sign_after_reservation(root, reservation, sign)
+}
 
 #[derive(Clone, Debug)]
 pub struct PublicValidityPublisherConfig {
@@ -748,14 +770,6 @@ fn canonical_json(value: &Value) -> String {
     }
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    format!("0x{}", hex::encode(Sha256::digest(bytes)))
-}
-
-fn keccak_hex(bytes: &[u8]) -> String {
-    format!("0x{}", hex::encode(keccak_hash::keccak(bytes).0))
-}
-
 fn validity_signer_reservation(
     chain_id: u64,
     signer: &str,
@@ -787,41 +801,6 @@ fn validity_signer_reservation(
         &intent_hash,
     )
     .map_err(PublicValidityPublisherError::Configuration)
-}
-
-fn claim_signer_reservation(root: &Path, reservation: &SignerReservation) -> Result<()> {
-    l1_signer_reservation::claim(root, reservation).map_err(|error| {
-        PublicValidityPublisherError::Conflict(format!("signer reservation: {error}"))
-    })
-}
-
-fn release_signer_reservation(root: &Path, reservation: &SignerReservation) -> Result<()> {
-    l1_signer_reservation::release(root, reservation).map_err(|error| {
-        PublicValidityPublisherError::Journal(format!("signer reservation: {error}"))
-    })
-}
-
-fn release_exact_signer_reservation(root: &Path, reservation: &SignerReservation) -> Result<bool> {
-    l1_signer_reservation::release_if_exact(root, reservation).map_err(|error| {
-        PublicValidityPublisherError::Journal(format!("signer reservation: {error}"))
-    })
-}
-
-fn sign_after_reservation<T>(
-    root: &Path,
-    reservation: &SignerReservation,
-    sign: impl FnOnce() -> Result<T>,
-) -> Result<T> {
-    claim_signer_reservation(root, reservation)?;
-    match sign() {
-        Ok(value) => Ok(value),
-        Err(sign_error) => match release_signer_reservation(root, reservation) {
-            Ok(()) => Err(sign_error),
-            Err(release_error) => Err(PublicValidityPublisherError::Journal(format!(
-                "offline signing failed ({sign_error}); reservation release also failed ({release_error})"
-            ))),
-        },
-    }
 }
 
 fn normalize_hex(value: &str, bytes: usize, path: &str) -> std::result::Result<String, String> {
@@ -956,10 +935,6 @@ fn validate_public_inputs_hash(
         );
     }
     Ok(())
-}
-
-fn generated_hex(bytes: &[u8]) -> String {
-    format!("0x{}", hex::encode(bytes))
 }
 
 /// Parse the only production MLE artifact and authenticate every redundant byte view that can be
@@ -1681,7 +1656,7 @@ impl PreparedEnvelope {
         function: &str,
         submission_id: &str,
     ) -> std::result::Result<String, String> {
-        let id = Value::String(quantity_to_decimal(submission_id, "submission id")?.to_string());
+        let id = Value::String(quantity_biguint(submission_id, "submission id")?.to_string());
         let root = Value::String(self.final_state_root.clone());
         let id_kind = AbiKind::Uint(256);
         let root_kind = AbiKind::FixedBytes(32);
@@ -1704,7 +1679,7 @@ impl PreparedEnvelope {
         submission_id: &str,
         compact_sidecars: &str,
     ) -> std::result::Result<String, String> {
-        let id = Value::String(quantity_to_decimal(submission_id, "submission id")?.to_string());
+        let id = Value::String(quantity_biguint(submission_id, "submission id")?.to_string());
         let proof = Value::String(format!("0x{}", hex::encode(&self.proof_payload)));
         let sidecars = Value::String(compact_sidecars.to_string());
         let id_kind = AbiKind::Uint(256);
@@ -1771,27 +1746,6 @@ impl L1Signer {
     }
 }
 
-fn checked_output(mut command: Command, what: &str, limit: usize) -> Result<String> {
-    let output = command
-        .output()
-        .map_err(|error| PublicValidityPublisherError::Command(format!("start {what}: {error}")))?;
-    if !output.status.success() {
-        return Err(PublicValidityPublisherError::Command(format!(
-            "{what} returned {}: {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
-    }
-    if output.stdout.len() > limit {
-        return Err(PublicValidityPublisherError::Command(format!(
-            "{what} output exceeds {limit} bytes"
-        )));
-    }
-    String::from_utf8(output.stdout).map_err(|error| {
-        PublicValidityPublisherError::Command(format!("{what} output is not UTF-8: {error}"))
-    })
-}
-
 /// The bond a post must add as its `msg.value`. The rollup holds each producer's prepaid posting
 /// bond and accepts a post only while it covers `baseStake` plus `postStake` for every unfinalized
 /// post of the producer, this one included; the post tops up the shortfall. A rollup without the
@@ -1851,74 +1805,12 @@ fn rollup_bond_top_up(rpc: &str, rollup: &str, producer: &str) -> Result<u64> {
     })
 }
 
-fn cast_output(args: &[&str], what: &str, limit: usize) -> Result<String> {
-    let mut command = Command::new("cast");
-    command.args(args);
-    checked_output(command, what, limit)
-}
-
-fn quantity_to_decimal(value: &str, what: &str) -> std::result::Result<BigUint, String> {
-    let value = value.trim();
-    let (digits, radix) = value
-        .strip_prefix("0x")
-        .or_else(|| value.strip_prefix("0X"))
-        .map_or((value, 10), |body| (body, 16));
-    if digits.is_empty()
-        || (radix == 10 && !digits.bytes().all(|byte| byte.is_ascii_digit()))
-        || (radix == 16 && !digits.bytes().all(|byte| byte.is_ascii_hexdigit()))
-    {
-        return Err(format!("{what} is not a canonical unsigned quantity"));
-    }
-    BigUint::parse_bytes(digits.as_bytes(), radix)
-        .ok_or_else(|| format!("{what} is not an unsigned quantity"))
-}
-
-fn quantity_u64(value: &str, what: &str) -> std::result::Result<u64, String> {
-    u64::try_from(quantity_to_decimal(value, what)?).map_err(|_| format!("{what} does not fit u64"))
-}
-
 fn decode_signed_transaction(raw: &str) -> Result<Value> {
-    let raw = raw.trim();
-    if raw.len() < 4
-        || raw.len() > MAX_RAW_TRANSACTION_CHARS
-        || !raw.starts_with("0x")
-        || !raw[2..].bytes().all(|byte| byte.is_ascii_hexdigit())
-    {
-        return Err(PublicValidityPublisherError::Evidence(
-            "signed transaction is malformed or oversized".into(),
-        ));
-    }
-    let mut child = Command::new("cast")
-        .args(["decode-transaction", "--json"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| {
-            PublicValidityPublisherError::Command(format!("start cast decode-transaction: {error}"))
-        })?;
-    child
-        .stdin
-        .take()
-        .ok_or_else(|| PublicValidityPublisherError::Command("decoder stdin is absent".into()))?
-        .write_all(raw.as_bytes())
-        .map_err(|error| {
-            PublicValidityPublisherError::Command(format!("write decoder stdin: {error}"))
-        })?;
-    let output = child.wait_with_output().map_err(|error| {
-        PublicValidityPublisherError::Command(format!("wait for transaction decoder: {error}"))
-    })?;
-    if !output.status.success() || output.stdout.len() > MAX_RPC_JSON_BYTES {
-        return Err(PublicValidityPublisherError::Evidence(format!(
-            "cast rejected signed transaction: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
-    }
-    serde_json::from_slice(&output.stdout).map_err(|error| {
-        PublicValidityPublisherError::Evidence(format!(
-            "decoded signed transaction JSON is invalid: {error}"
-        ))
-    })
+    Ok(l1_publisher_common::decode_signed_transaction(
+        raw,
+        MAX_RAW_TRANSACTION_CHARS,
+        MAX_RPC_JSON_BYTES,
+    )?)
 }
 
 fn decoded_string<'a>(decoded: &'a Value, field: &str) -> std::result::Result<&'a str, String> {
@@ -2162,41 +2054,6 @@ fn validate_persisted_blob_step(
         ));
     }
     Ok(())
-}
-
-fn inspect_private_file(path: &Path, maximum: u64) -> Result<Option<fs::Metadata>> {
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(PublicValidityPublisherError::Journal(format!(
-                "inspect {}: {error}",
-                path.display()
-            )));
-        }
-    };
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
-        return Err(PublicValidityPublisherError::Journal(format!(
-            "{} must be a regular non-symlink file",
-            path.display()
-        )));
-    }
-    if metadata.len() > maximum {
-        return Err(PublicValidityPublisherError::Journal(format!(
-            "{} exceeds {maximum} bytes",
-            path.display()
-        )));
-    }
-    #[cfg(unix)]
-    if metadata.permissions().mode() & 0o077 != 0 {
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|error| {
-            PublicValidityPublisherError::Journal(format!(
-                "repair {} permissions to 0600: {error}",
-                path.display()
-            ))
-        })?;
-    }
-    Ok(Some(metadata))
 }
 
 fn ensure_private_lock_root(path: &Path) -> Result<PathBuf> {
@@ -2476,33 +2333,12 @@ impl JournalLock {
     }
 }
 
-fn rpc_chain_id(rpc: &str) -> Result<u64> {
-    let output = cast_output(&["chain-id", "--rpc-url", rpc], "read L1 chain id", 4096)?;
-    quantity_u64(output.trim(), "L1 chain id").map_err(PublicValidityPublisherError::Evidence)
-}
-
 fn rpc_block(rpc: &str, tag: &str) -> Result<Value> {
-    let output = cast_output(
-        &[
-            "rpc",
-            "eth_getBlockByNumber",
-            tag,
-            "false",
-            "--rpc-url",
-            rpc,
-        ],
-        &format!("read L1 block {tag}"),
+    Ok(l1_publisher_common::rpc_block(
+        rpc,
+        tag,
         MAX_RPC_JSON_BYTES,
-    )?;
-    let value: Value = serde_json::from_str(output.trim()).map_err(|error| {
-        PublicValidityPublisherError::Evidence(format!("parse L1 block {tag}: {error}"))
-    })?;
-    if !value.is_object() {
-        return Err(PublicValidityPublisherError::Evidence(format!(
-            "L1 block {tag} is null or not an object"
-        )));
-    }
-    Ok(value)
+    )?)
 }
 
 fn parse_checkpoint(
@@ -2570,26 +2406,6 @@ fn read_durable_checkpoint(
             "RPC cannot provide a valid finalized head: {finalized_error}"
         ))),
     }
-}
-
-fn checkpoint_advances(
-    earlier: &L1FinalizedCheckpoint,
-    later: &L1FinalizedCheckpoint,
-) -> std::result::Result<(), String> {
-    earlier.validate()?;
-    later.validate()?;
-    if earlier.chain_id != later.chain_id || earlier.source != later.source {
-        return Err("durable checkpoint changed chain or finality source".into());
-    }
-    if later.block_number < earlier.block_number {
-        return Err("durable checkpoint regressed".into());
-    }
-    if later.block_number == earlier.block_number
-        && (later.block_hash != earlier.block_hash || later.parent_hash != earlier.parent_hash)
-    {
-        return Err("durable checkpoint was replaced at the same height".into());
-    }
-    Ok(())
 }
 
 fn validate_deployment_checkpoint_window(
@@ -2853,29 +2669,11 @@ fn transaction_known(rpc: &str, transaction_hash: &str) -> Result<bool> {
 }
 
 fn rpc_transaction(rpc: &str, transaction_hash: &str) -> Result<Option<Value>> {
-    let output = cast_output(
-        &[
-            "rpc",
-            "eth_getTransactionByHash",
-            transaction_hash,
-            "--rpc-url",
-            rpc,
-        ],
-        "query transaction body",
+    Ok(l1_publisher_common::rpc_transaction(
+        rpc,
+        transaction_hash,
         MAX_RPC_JSON_BYTES,
-    )?;
-    let value: Value = serde_json::from_str(output.trim()).map_err(|error| {
-        PublicValidityPublisherError::Evidence(format!("parse transaction body: {error}"))
-    })?;
-    if value.is_null() {
-        Ok(None)
-    } else if value.is_object() {
-        Ok(Some(value))
-    } else {
-        Err(PublicValidityPublisherError::Evidence(
-            "transaction lookup returned neither object nor null".into(),
-        ))
-    }
+    )?)
 }
 
 fn object_quantity(value: &Value, field: &str, what: &str) -> std::result::Result<u64, String> {
@@ -2890,7 +2688,7 @@ fn object_quantity(value: &Value, field: &str, what: &str) -> std::result::Resul
 
 fn object_uint256(value: &Value, field: &str, what: &str) -> std::result::Result<BigUint, String> {
     let quantity = match value.get(field) {
-        Some(Value::String(value)) => quantity_to_decimal(value, what)?,
+        Some(Value::String(value)) => quantity_biguint(value, what)?,
         Some(Value::Number(value)) => BigUint::from(
             value
                 .as_u64()
@@ -2982,32 +2780,6 @@ fn validate_semantic_transaction(
         );
     }
     Ok(())
-}
-
-fn stable_transaction_fields(left: &Value, right: &Value) -> bool {
-    [
-        "hash",
-        "from",
-        "to",
-        "input",
-        "value",
-        "nonce",
-        "blockHash",
-        "blockNumber",
-        "transactionIndex",
-    ]
-    .iter()
-    .all(|field| left.get(field) == right.get(field))
-}
-
-fn account_nonce(rpc: &str, address: &str) -> Result<u64> {
-    let output = cast_output(
-        &["nonce", address, "--block", "latest", "--rpc-url", rpc],
-        "read signer nonce",
-        4096,
-    )?;
-    quantity_u64(output.trim(), "signer latest nonce")
-        .map_err(PublicValidityPublisherError::Evidence)
 }
 
 fn exact_publish_needed(
@@ -3183,7 +2955,7 @@ fn validate_attestation_event(
     proof_length: u32,
 ) -> Result<()> {
     let topic0 = keccak_hex(b"ProofDataAttested(address,uint256,bytes32,bytes32,bytes32,uint32)");
-    let expected_id = quantity_to_decimal(submission_id, "submission id")
+    let expected_id = quantity_biguint(submission_id, "submission id")
         .map_err(PublicValidityPublisherError::Evidence)?;
     let logs = receipt_logs(receipt).map_err(PublicValidityPublisherError::Evidence)?;
     let relevant: Vec<_> = logs
@@ -3300,7 +3072,7 @@ fn classify_finalization_events(
 ) -> Result<FinalizationReceiptSemantic> {
     let finalized_topic = keccak_hex(b"Finalized(uint256,bytes32)");
     let rejected_topic = keccak_hex(b"FinalizeRejected(uint256,bytes4)");
-    let expected_id = quantity_to_decimal(submission_id, "submission id")
+    let expected_id = quantity_biguint(submission_id, "submission id")
         .map_err(PublicValidityPublisherError::Evidence)?;
     let expected_root = decode_hex(
         &Value::String(state_root.to_string()),
@@ -4270,7 +4042,7 @@ fn validate_attestation_readback(
     receipt: &Value,
     confirmation: &FinalizedReceipt,
 ) -> Result<()> {
-    let id_decimal = quantity_to_decimal(submission_id, "submission id")
+    let id_decimal = quantity_biguint(submission_id, "submission id")
         .map_err(PublicValidityPublisherError::Evidence)?
         .to_string();
     let commitment = view_bytes32_at(
@@ -4348,7 +4120,7 @@ fn validate_finalization_readback(
     allow_unfinalized_devnet: bool,
 ) -> Result<L1FinalizedCheckpoint> {
     validate_finalization_events(receipt, rollup, submission_id, state_root)?;
-    let id_decimal = quantity_to_decimal(submission_id, "submission id")
+    let id_decimal = quantity_biguint(submission_id, "submission id")
         .map_err(PublicValidityPublisherError::Evidence)?
         .to_string();
     let rollup_runtime_code_hash = runtime_code_hash_at(rpc, rollup, confirmation.block_number)?;
@@ -4408,7 +4180,7 @@ fn validate_finalization_readback(
 }
 
 fn uint256_topic(value: &str, what: &str) -> std::result::Result<String, String> {
-    let value = quantity_to_decimal(value, what)?;
+    let value = quantity_biguint(value, what)?;
     let bytes = value.to_bytes_be();
     if bytes.len() > 32 {
         return Err(format!("{what} does not fit uint256"));
@@ -4505,7 +4277,7 @@ fn validate_discovered_finalization_log(
             "Finalized.id",
         )
         .map_err(PublicValidityPublisherError::Evidence)?
-            != quantity_to_decimal(submission_id, "submission id")
+            != quantity_biguint(submission_id, "submission id")
                 .map_err(PublicValidityPublisherError::Evidence)?
     {
         return Err(PublicValidityPublisherError::Evidence(
@@ -4713,9 +4485,9 @@ fn revalidate_adopted_finalization(
     final_block_number: u64,
     stored: &AdoptedFinalization,
 ) -> Result<AdoptedFinalization> {
-    if quantity_to_decimal(&stored.submission_id, "stored adopted submission id")
+    if quantity_biguint(&stored.submission_id, "stored adopted submission id")
         .map_err(PublicValidityPublisherError::Conflict)?
-        != quantity_to_decimal(submission_id, "submission id")
+        != quantity_biguint(submission_id, "submission id")
             .map_err(PublicValidityPublisherError::Conflict)?
         || !same_hex(&stored.state_root, state_root)
     {

@@ -40,7 +40,6 @@ use plonky2_mle::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest as _, Sha256};
 
 use crate::{
     circuits::channel::{
@@ -56,7 +55,7 @@ use crate::{
     constants::MAX_SIG_CLUSTER,
     ethereum_types::{bytes32::Bytes32, u256::U256},
     l1_finality::{ANVIL_CHAIN_ID, L1FinalitySource, L1FinalizedCheckpoint},
-    l1_signer_reservation::{self, SignerReservation},
+    l1_signer_reservation::SignerReservation,
     public_close_prover::PublicCloseIntentDescriptor,
 };
 
@@ -286,6 +285,24 @@ pub enum PublicClosePublisherError {
 }
 
 type Result<T> = std::result::Result<T, PublicClosePublisherError>;
+
+use crate::l1_publisher_common::{
+    self, checked_output, checkpoint_advances, claim_signer_reservation, generated_hex,
+    inspect_private_file, keccak_hex, release_exact_signer_reservation, release_signer_reservation,
+    sha256_hex,
+};
+#[cfg(test)]
+use crate::l1_signer_reservation;
+
+l1_publisher_common::impl_from_l1_tool_error!(PublicClosePublisherError);
+
+fn sign_after_reservation<T>(
+    root: &Path,
+    reservation: &SignerReservation,
+    sign: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    l1_publisher_common::sign_after_reservation(root, reservation, sign)
+}
 
 #[derive(Clone, Debug)]
 pub struct PublicClosePublisherConfig {
@@ -1375,14 +1392,6 @@ fn selector(signature: &str) -> String {
     )
 }
 
-fn keccak_hex(bytes: &[u8]) -> String {
-    format!("0x{}", hex::encode(keccak_hash::keccak(bytes).0))
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    format!("0x{}", hex::encode(Sha256::digest(bytes)))
-}
-
 fn close_signer_reservation(
     chain_id: u64,
     signer: &str,
@@ -1415,39 +1424,6 @@ fn close_signer_reservation(
         &intent_hash,
     )
     .map_err(PublicClosePublisherError::Configuration)
-}
-
-fn claim_signer_reservation(root: &Path, reservation: &SignerReservation) -> Result<()> {
-    l1_signer_reservation::claim(root, reservation).map_err(|error| {
-        PublicClosePublisherError::Conflict(format!("signer reservation: {error}"))
-    })
-}
-
-fn release_signer_reservation(root: &Path, reservation: &SignerReservation) -> Result<()> {
-    l1_signer_reservation::release(root, reservation)
-        .map_err(|error| PublicClosePublisherError::Journal(format!("signer reservation: {error}")))
-}
-
-fn release_exact_signer_reservation(root: &Path, reservation: &SignerReservation) -> Result<bool> {
-    l1_signer_reservation::release_if_exact(root, reservation)
-        .map_err(|error| PublicClosePublisherError::Journal(format!("signer reservation: {error}")))
-}
-
-fn sign_after_reservation<T>(
-    root: &Path,
-    reservation: &SignerReservation,
-    sign: impl FnOnce() -> Result<T>,
-) -> Result<T> {
-    claim_signer_reservation(root, reservation)?;
-    match sign() {
-        Ok(value) => Ok(value),
-        Err(sign_error) => match release_signer_reservation(root, reservation) {
-            Ok(()) => Err(sign_error),
-            Err(release_error) => Err(PublicClosePublisherError::Journal(format!(
-                "offline signing failed ({sign_error}); reservation release also failed ({release_error})"
-            ))),
-        },
-    }
 }
 
 fn canonical_json(value: &Value) -> String {
@@ -1544,10 +1520,6 @@ fn normalize_decimal(value: &str, bits: usize, path: &str) -> Result<String> {
 
 fn expect_hex(value: &str, bytes: usize, path: &str) -> Result<String> {
     normalize_hex(value, bytes, path).map_err(PublicClosePublisherError::Bundle)
-}
-
-fn generated_hex(bytes: &[u8]) -> String {
-    format!("0x{}", hex::encode(bytes))
 }
 
 /// Which statement a wire-v3 fixture must carry; decides the public-input width and the canonical
@@ -3142,26 +3114,6 @@ fn backing_attestation_ready(
         && observed.signed_head_backing_processed_send_plus_one >= expected_processed_send_plus_one)
 }
 
-fn checkpoint_advances(
-    earlier: &L1FinalizedCheckpoint,
-    later: &L1FinalizedCheckpoint,
-) -> std::result::Result<(), String> {
-    earlier.validate()?;
-    later.validate()?;
-    if earlier.chain_id != later.chain_id || earlier.source != later.source {
-        return Err("durable checkpoint changed chain or finality source".into());
-    }
-    if later.block_number < earlier.block_number {
-        return Err("durable checkpoint regressed".into());
-    }
-    if later.block_number == earlier.block_number
-        && (later.block_hash != earlier.block_hash || later.parent_hash != earlier.parent_hash)
-    {
-        return Err("durable checkpoint was replaced at the same height".into());
-    }
-    Ok(())
-}
-
 fn validate_checkpoint_block(
     checkpoint: &L1FinalizedCheckpoint,
     block: &BlockObservation,
@@ -3319,41 +3271,6 @@ fn can_replace_pending(actual: &ObservedPendingClose, expected: &ExpectedClose) 
 }
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-fn inspect_private_file(path: &Path, maximum: u64) -> Result<Option<fs::Metadata>> {
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(PublicClosePublisherError::Journal(format!(
-                "inspect {}: {error}",
-                path.display()
-            )));
-        }
-    };
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
-        return Err(PublicClosePublisherError::Journal(format!(
-            "{} must be a regular non-symlink file",
-            path.display()
-        )));
-    }
-    if metadata.len() > maximum {
-        return Err(PublicClosePublisherError::Journal(format!(
-            "{} exceeds {maximum} bytes",
-            path.display()
-        )));
-    }
-    #[cfg(unix)]
-    if metadata.permissions().mode() & 0o077 != 0 {
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|error| {
-            PublicClosePublisherError::Journal(format!(
-                "repair {} permissions to 0600: {error}",
-                path.display()
-            ))
-        })?;
-    }
-    Ok(Some(metadata))
-}
 
 fn ensure_private_directory(path: &Path) -> Result<PathBuf> {
     fs::create_dir_all(path).map_err(|error| {
@@ -7371,7 +7288,7 @@ impl CastCloseBackend {
     fn output(&self, args: &[&str], what: &str, maximum: usize) -> Result<String> {
         let mut command = Command::new("cast");
         command.args(args);
-        checked_output(command, what, maximum)
+        Ok(checked_output(command, what, maximum)?)
     }
 
     fn rpc_block(&self, tag: &str) -> Result<Value> {
@@ -7569,27 +7486,6 @@ impl CastCloseBackend {
             )?,
         })
     }
-}
-
-fn checked_output(mut command: Command, what: &str, maximum: usize) -> Result<String> {
-    let output = command
-        .output()
-        .map_err(|error| PublicClosePublisherError::Command(format!("start {what}: {error}")))?;
-    if !output.status.success() {
-        return Err(PublicClosePublisherError::Command(format!(
-            "{what} returned {}: {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
-    }
-    if output.stdout.len() > maximum {
-        return Err(PublicClosePublisherError::Command(format!(
-            "{what} output exceeds {maximum} bytes"
-        )));
-    }
-    String::from_utf8(output.stdout).map_err(|error| {
-        PublicClosePublisherError::Command(format!("{what} output is not UTF-8: {error}"))
-    })
 }
 
 fn word_bool(word: &[u8; 32], what: &str) -> Result<bool> {
