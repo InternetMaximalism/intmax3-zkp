@@ -11,14 +11,11 @@
 
 use std::{
     collections::BTreeMap,
-    fs::{self, OpenOptions},
-    io::{Read as _, Write as _},
+    fs,
+    io::Write as _,
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
-
-#[cfg(unix)]
-use std::os::{fd::AsRawFd as _, unix::fs::OpenOptionsExt as _, unix::fs::PermissionsExt as _};
 
 use num_bigint::BigUint;
 #[cfg(test)]
@@ -35,6 +32,8 @@ use plonky2_mle::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+#[cfg(test)]
+use crate::l1_publisher_common::receipt_quantity;
 use crate::{
     circuits::channel::{
         close_asset_backing_circuit::{
@@ -283,12 +282,12 @@ type Result<T> = std::result::Result<T, PublicClosePublisherError>;
 use crate::{
     l1_abi_json::{self, AbiField, AbiJsonDialect, AbiKind, bytes32, uint},
     l1_publisher_common::{
-        self, ValidatedMleV2Artifact, canonical_json, checked_output, checkpoint_advances,
-        claim_signer_reservation, decode_hex, generated_hex, inspect_private_file, keccak_hex,
-        log_topic, log_topics, normalize_hex, quantity_biguint, quantity_u64,
-        read_bounded_nofollow, receipt_logs, receipt_quantity, release_exact_signer_reservation,
-        release_signer_reservation, same_hex, selector, serialize_json_bounded, sha256_hex,
-        stable_receipt_fields, validate_compact_mle_v2_fixture,
+        self, FinalizedReceiptIdentity, ValidatedMleV2Artifact, canonical_json, checked_output,
+        checkpoint_advances, claim_signer_reservation, decode_hex, exact_publish_needed,
+        finalized_receipt_unchanged, generated_hex, keccak_hex, log_topic, log_topics,
+        normalize_hex, quantity_u64, read_bounded_nofollow, receipt_logs,
+        release_exact_signer_reservation, release_signer_reservation, same_hex, selector,
+        serialize_json_bounded, sha256_hex, stable_receipt_fields, validate_compact_mle_v2_fixture,
     },
 };
 #[cfg(test)]
@@ -778,6 +777,17 @@ struct FinalizedReceipt {
     finalized_checkpoint: L1FinalizedCheckpoint,
 }
 
+impl FinalizedReceipt {
+    fn identity(&self) -> FinalizedReceiptIdentity<'_> {
+        FinalizedReceiptIdentity {
+            transaction_hash: &self.transaction_hash,
+            block_hash: &self.block_hash,
+            block_number: self.block_number,
+            finalized_checkpoint: &self.finalized_checkpoint,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct TransactionStep {
@@ -1132,22 +1142,16 @@ fn fixed_bundle_path(root: &Path, actual: &str, required: &str) -> Result<PathBu
 }
 
 fn inspect_regular_file(path: &Path, maximum: u64, what: &str) -> Result<fs::Metadata> {
-    let metadata = fs::symlink_metadata(path).map_err(|error| {
-        PublicClosePublisherError::Bundle(format!("inspect {what} {}: {error}", path.display()))
-    })?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
-        return Err(PublicClosePublisherError::Bundle(format!(
-            "{what} {} must be a regular non-symlink file",
+    match l1_publisher_common::inspect_regular_file(path, maximum, false) {
+        Ok(Some(metadata)) => Ok(metadata),
+        Ok(None) => Err(PublicClosePublisherError::Bundle(format!(
+            "inspect {what} {}: no such file",
             path.display()
-        )));
+        ))),
+        Err(error) => Err(PublicClosePublisherError::Bundle(format!(
+            "{what}: {error}"
+        ))),
     }
-    if metadata.len() > maximum {
-        return Err(PublicClosePublisherError::Bundle(format!(
-            "{what} {} exceeds {maximum} bytes",
-            path.display()
-        )));
-    }
-    Ok(metadata)
 }
 
 fn read_bounded(path: &Path, maximum: u64, what: &str) -> Result<Vec<u8>> {
@@ -2748,31 +2752,7 @@ fn can_replace_pending(actual: &ObservedPendingClose, expected: &ExpectedClose) 
 }
 
 fn ensure_private_directory(path: &Path) -> Result<PathBuf> {
-    fs::create_dir_all(path).map_err(|error| {
-        PublicClosePublisherError::Journal(format!("create {}: {error}", path.display()))
-    })?;
-    let canonical = fs::canonicalize(path).map_err(|error| {
-        PublicClosePublisherError::Journal(format!("canonicalize {}: {error}", path.display()))
-    })?;
-    let metadata = fs::symlink_metadata(&canonical).map_err(|error| {
-        PublicClosePublisherError::Journal(format!("inspect {}: {error}", canonical.display()))
-    })?;
-    if !metadata.is_dir() || metadata.file_type().is_symlink() {
-        return Err(PublicClosePublisherError::Journal(format!(
-            "{} must be a real directory",
-            canonical.display()
-        )));
-    }
-    #[cfg(unix)]
-    {
-        fs::set_permissions(&canonical, fs::Permissions::from_mode(0o700)).map_err(|error| {
-            PublicClosePublisherError::Journal(format!(
-                "set {} permissions to 0700: {error}",
-                canonical.display()
-            ))
-        })?;
-    }
-    Ok(canonical)
+    Ok(l1_publisher_common::ensure_private_directory(path, true)?)
 }
 
 fn atomic_write_private(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -2805,103 +2785,94 @@ fn load_or_create_journal(
     binding: PublicationBinding,
     signer: &str,
 ) -> Result<PublicationJournal> {
-    if inspect_private_file(path, MAX_JOURNAL_BYTES)?.is_some() {
-        let file = fs::File::open(path).map_err(|error| {
-            PublicClosePublisherError::Journal(format!("open {}: {error}", path.display()))
-        })?;
-        let mut bytes = Vec::new();
-        file.take(MAX_JOURNAL_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|error| {
-                PublicClosePublisherError::Journal(format!("read {}: {error}", path.display()))
-            })?;
-        if bytes.len() as u64 > MAX_JOURNAL_BYTES {
-            return Err(PublicClosePublisherError::Journal(
-                "journal is oversized".into(),
-            ));
-        }
-        let journal: PublicationJournal = serde_json::from_slice(&bytes).map_err(|error| {
-            PublicClosePublisherError::Journal(format!("parse {}: {error}", path.display()))
-        })?;
-        if journal.version != JOURNAL_VERSION
-            || journal.binding != binding
-            || !same_hex(&journal.submitter, signer)
-            || journal.attest.as_ref().is_some_and(|step| {
-                step.confirmation.is_some() && step.superseded_confirmation.is_some()
-            })
-            || journal.submit.as_ref().is_some_and(|step| {
-                step.confirmation.is_some() && step.superseded_confirmation.is_some()
-            })
-            || journal.finalize.as_ref().is_some_and(|step| {
-                step.confirmation.is_some() && step.superseded_confirmation.is_some()
-            })
-            || journal.materialize.as_ref().is_some_and(|step| {
-                step.confirmation.is_some() && step.superseded_confirmation.is_some()
-            })
-            || ((journal.submit.is_some()
-                || journal.submit_observation.is_some()
-                || journal.finalize_authorization.is_some()
-                || journal.finalize.is_some()
-                || journal.finalize_observation.is_some()
-                || journal.materialize.is_some()
-                || journal.materialize_observation.is_some()
-                || journal.completed.is_some())
-                && journal.attest_observation.is_none())
-            || (journal.finalize_authorization.is_some() && journal.submit_observation.is_none())
-            || ((journal.finalize.is_some()
-                || journal.finalize_observation.is_some()
-                || journal.materialize.is_some()
-                || journal.materialize_observation.is_some()
-                || journal.completed.is_some())
-                && journal.finalize_authorization.is_none())
-            || ((journal.materialize.is_some()
-                || journal.materialize_observation.is_some()
-                || journal.completed.is_some())
-                && journal.finalize_observation.is_none())
-            || (journal.completed.is_some() && journal.materialize_observation.is_none())
-        {
-            return Err(PublicClosePublisherError::Conflict(
-                "journal belongs to a sibling chain/deployment/artifact/signer".into(),
-            ));
-        }
-        if let Some(submitted) = journal.submit_observation.as_ref() {
-            require_after_attestation(&journal, submitted, "journaled CloseSubmitted")?;
-        }
-        if let Some(finalized) = journal.finalize_observation.as_ref() {
-            require_after_attestation(&journal, finalized, "journaled CloseFinalized")?;
-        }
-        if let Some(completed) = journal.completed.as_ref() {
-            if completed.schema_version != PUBLICATION_VERSION
-                || !same_hex(
-                    &completed.attest_transaction_hash,
-                    &attested_lower_bound(&journal)?.transaction_hash,
-                )
+    let binding_ref = &binding;
+    l1_publisher_common::load_or_create_journal(
+        path,
+        MAX_JOURNAL_BYTES,
+        "journal",
+        |journal: &PublicationJournal| {
+            if journal.version != JOURNAL_VERSION
+                || journal.binding != *binding_ref
+                || !same_hex(&journal.submitter, signer)
+                || journal.attest.as_ref().is_some_and(|step| {
+                    step.confirmation.is_some() && step.superseded_confirmation.is_some()
+                })
+                || journal.submit.as_ref().is_some_and(|step| {
+                    step.confirmation.is_some() && step.superseded_confirmation.is_some()
+                })
+                || journal.finalize.as_ref().is_some_and(|step| {
+                    step.confirmation.is_some() && step.superseded_confirmation.is_some()
+                })
+                || journal.materialize.as_ref().is_some_and(|step| {
+                    step.confirmation.is_some() && step.superseded_confirmation.is_some()
+                })
+                || ((journal.submit.is_some()
+                    || journal.submit_observation.is_some()
+                    || journal.finalize_authorization.is_some()
+                    || journal.finalize.is_some()
+                    || journal.finalize_observation.is_some()
+                    || journal.materialize.is_some()
+                    || journal.materialize_observation.is_some()
+                    || journal.completed.is_some())
+                    && journal.attest_observation.is_none())
+                || (journal.finalize_authorization.is_some()
+                    && journal.submit_observation.is_none())
+                || ((journal.finalize.is_some()
+                    || journal.finalize_observation.is_some()
+                    || journal.materialize.is_some()
+                    || journal.materialize_observation.is_some()
+                    || journal.completed.is_some())
+                    && journal.finalize_authorization.is_none())
+                || ((journal.materialize.is_some()
+                    || journal.materialize_observation.is_some()
+                    || journal.completed.is_some())
+                    && journal.finalize_observation.is_none())
+                || (journal.completed.is_some() && journal.materialize_observation.is_none())
             {
                 return Err(PublicClosePublisherError::Conflict(
-                    "journaled completed publication does not match its attestation provenance"
-                        .into(),
+                    "journal belongs to a sibling chain/deployment/artifact/signer".into(),
                 ));
             }
-        }
-        return Ok(journal);
-    }
-    let journal = PublicationJournal {
-        version: JOURNAL_VERSION,
-        binding,
-        submitter: signer.to_ascii_lowercase(),
-        attest: None,
-        attest_observation: None,
-        submit: None,
-        submit_observation: None,
-        finalize_authorization: None,
-        finalize: None,
-        finalize_observation: None,
-        materialize: None,
-        materialize_observation: None,
-        completed: None,
-    };
-    write_journal(path, &journal)?;
-    Ok(journal)
+            if let Some(submitted) = journal.submit_observation.as_ref() {
+                require_after_attestation(journal, submitted, "journaled CloseSubmitted")?;
+            }
+            if let Some(finalized) = journal.finalize_observation.as_ref() {
+                require_after_attestation(journal, finalized, "journaled CloseFinalized")?;
+            }
+            if let Some(completed) = journal.completed.as_ref() {
+                if completed.schema_version != PUBLICATION_VERSION
+                    || !same_hex(
+                        &completed.attest_transaction_hash,
+                        &attested_lower_bound(journal)?.transaction_hash,
+                    )
+                {
+                    return Err(PublicClosePublisherError::Conflict(
+                        "journaled completed publication does not match its attestation provenance"
+                            .into(),
+                    ));
+                }
+            }
+            Ok(())
+        },
+        || {
+            Ok(PublicationJournal {
+                version: JOURNAL_VERSION,
+                binding: binding.clone(),
+                submitter: signer.to_ascii_lowercase(),
+                attest: None,
+                attest_observation: None,
+                submit: None,
+                submit_observation: None,
+                finalize_authorization: None,
+                finalize: None,
+                finalize_observation: None,
+                materialize: None,
+                materialize_observation: None,
+                completed: None,
+            })
+        },
+        write_journal,
+    )
 }
 
 #[cfg(unix)]
@@ -2918,27 +2889,9 @@ impl FileLock {
             PublicClosePublisherError::Journal(format!("{} has no lock filename", path.display()))
         })?;
         let canonical_path = canonical_parent.join(filename);
-        inspect_private_file(&canonical_path, 4096)?;
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .mode(0o600)
-            .open(&canonical_path)
-            .map_err(|error| {
-                PublicClosePublisherError::Journal(format!(
-                    "open lock {}: {error}",
-                    canonical_path.display()
-                ))
-            })?;
-        let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if result != 0 {
-            return Err(PublicClosePublisherError::Conflict(format!(
-                "another publisher holds {}",
-                canonical_path.display()
-            )));
-        }
-        Ok(Self { _file: file })
+        Ok(Self {
+            _file: l1_publisher_common::acquire_exclusive_lock(&canonical_path)?,
+        })
     }
 }
 
@@ -2968,13 +2921,6 @@ fn receipt_status(receipt: &Value) -> Result<bool> {
     l1_publisher_common::receipt_status(receipt).map_err(PublicClosePublisherError::Evidence)
 }
 
-fn receipt_string<'a>(receipt: &'a Value, field: &str) -> std::result::Result<&'a str, String> {
-    receipt
-        .get(field)
-        .and_then(Value::as_str)
-        .ok_or_else(|| format!("receipt has no string {field}"))
-}
-
 fn validate_receipt_identity(
     receipt: &Value,
     transaction_hash: &str,
@@ -2982,43 +2928,13 @@ fn validate_receipt_identity(
     target: Option<&str>,
     require_success: bool,
 ) -> Result<(String, Bytes32, u64, u64)> {
-    if require_success && !receipt_status(receipt)? {
-        return Err(PublicClosePublisherError::Evidence(format!(
-            "transaction {transaction_hash} reverted"
-        )));
-    }
-    let actual_hash =
-        receipt_string(receipt, "transactionHash").map_err(PublicClosePublisherError::Evidence)?;
-    if !same_hex(actual_hash, transaction_hash) {
-        return Err(PublicClosePublisherError::Evidence(
-            "receipt transactionHash differs from the requested transaction".into(),
-        ));
-    }
-    for (field, expected) in [("from", signer), ("to", target)] {
-        let Some(expected) = expected else {
-            continue;
-        };
-        let actual = receipt_string(receipt, field).map_err(PublicClosePublisherError::Evidence)?;
-        if !same_hex(actual, expected) {
-            return Err(PublicClosePublisherError::Evidence(format!(
-                "receipt {field} differs from the signed transaction"
-            )));
-        }
-    }
-    let block_hash_text = normalize_hex(
-        receipt_string(receipt, "blockHash").map_err(PublicClosePublisherError::Evidence)?,
-        32,
-        "receipt.blockHash",
-    )
-    .map_err(PublicClosePublisherError::Evidence)?;
-    let block_hash = block_hash_text.parse::<Bytes32>().map_err(|error| {
-        PublicClosePublisherError::Evidence(format!("parse receipt block hash: {error}"))
-    })?;
-    let block_number =
-        receipt_quantity(receipt, "blockNumber").map_err(PublicClosePublisherError::Evidence)?;
-    let transaction_index = receipt_quantity(receipt, "transactionIndex")
-        .map_err(PublicClosePublisherError::Evidence)?;
-    Ok((block_hash_text, block_hash, block_number, transaction_index))
+    Ok(l1_publisher_common::validate_receipt_location_indexed(
+        receipt,
+        transaction_hash,
+        signer,
+        target,
+        require_success,
+    )?)
 }
 
 enum ReceiptState {
@@ -3115,17 +3031,9 @@ fn validate_stored_confirmation(
     stored: &FinalizedReceipt,
     current: &FinalizedReceipt,
 ) -> Result<()> {
-    stored
-        .finalized_checkpoint
-        .validate()
+    finalized_receipt_unchanged(stored.identity(), current.identity())
         .map_err(PublicClosePublisherError::Evidence)?;
-    checkpoint_advances(&stored.finalized_checkpoint, &current.finalized_checkpoint)
-        .map_err(PublicClosePublisherError::Evidence)?;
-    if !same_hex(&stored.transaction_hash, &current.transaction_hash)
-        || !same_hex(&stored.block_hash, &current.block_hash)
-        || stored.block_number != current.block_number
-        || stored.transaction_index != current.transaction_index
-    {
+    if stored.transaction_index != current.transaction_index {
         return Err(PublicClosePublisherError::Evidence(
             "stored transaction confirmation was replaced or orphaned".into(),
         ));
@@ -3631,23 +3539,20 @@ fn publish_exact_raw<B: ClosePublisherBackend>(
     signer: &str,
     transaction: &SignedTransaction,
 ) -> Result<bool> {
-    if backend.transaction_known(&transaction.transaction_hash)?
-        || backend.receipt(&transaction.transaction_hash)?.is_some()
-    {
+    let transaction_is_known = backend.transaction_known(&transaction.transaction_hash)?
+        || backend.receipt(&transaction.transaction_hash)?.is_some();
+    let current_nonce = if transaction_is_known {
+        transaction.nonce
+    } else {
+        backend.account_nonce(signer)?
+    };
+    if !exact_publish_needed(
+        transaction_is_known,
+        current_nonce,
+        transaction.nonce,
+        &transaction.transaction_hash,
+    )? {
         return Ok(false);
-    }
-    let nonce = backend.account_nonce(signer)?;
-    if nonce > transaction.nonce {
-        return Err(PublicClosePublisherError::Conflict(format!(
-            "signer nonce {} was consumed while exact transaction {} is unknown; sibling replacement refused",
-            transaction.nonce, transaction.transaction_hash
-        )));
-    }
-    if nonce < transaction.nonce {
-        return Err(PublicClosePublisherError::Conflict(format!(
-            "signed nonce {} is ahead of signer latest nonce {nonce}; earlier operation missing",
-            transaction.nonce
-        )));
     }
     let published = backend.publish_raw(&transaction.raw_signed_transaction)?;
     if !same_hex(&published, &transaction.transaction_hash) {
@@ -6937,36 +6842,8 @@ fn validate_decoded_transaction(
     target: &str,
     calldata: &str,
 ) -> Result<(String, u64)> {
-    let field = |name: &str| {
-        decoded.get(name).and_then(Value::as_str).ok_or_else(|| {
-            PublicClosePublisherError::Evidence(format!("decoded transaction has no string {name}"))
-        })
-    };
-    if quantity_u64(field("chainId")?, "transaction chainId")
-        .map_err(PublicClosePublisherError::Evidence)?
-        != chain_id
-        || !same_hex(field("signer")?, signer)
-        || !same_hex(field("to")?, target)
-        || quantity_biguint(field("value")?, "transaction value")
-            .map_err(PublicClosePublisherError::Evidence)?
-            != BigUint::from(0u8)
-        || !same_hex(field("input")?, calldata)
-    {
-        return Err(PublicClosePublisherError::Evidence(
-            "signed transaction chain/signer/target/value/calldata differs from request".into(),
-        ));
-    }
-    let transaction_type = field("type")?;
-    if transaction_type == "0x3" || transaction_type == "0x03" {
-        return Err(PublicClosePublisherError::Evidence(
-            "close publisher unexpectedly produced a blob transaction".into(),
-        ));
-    }
-    let hash = normalize_hex(field("hash")?, 32, "transaction hash")
-        .map_err(PublicClosePublisherError::Evidence)?;
-    let nonce = quantity_u64(field("nonce")?, "transaction nonce")
-        .map_err(PublicClosePublisherError::Evidence)?;
-    Ok((hash, nonce))
+    l1_publisher_common::validate_decoded_transaction(decoded, chain_id, signer, target, calldata)
+        .map_err(PublicClosePublisherError::Evidence)
 }
 
 impl ClosePublisherBackend for CastCloseBackend {

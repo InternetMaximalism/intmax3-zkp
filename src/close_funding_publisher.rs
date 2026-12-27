@@ -11,15 +11,12 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{self, OpenOptions},
+    fs,
     path::{Path, PathBuf},
     process::Command,
     str::FromStr as _,
     time::Duration,
 };
-
-#[cfg(unix)]
-use std::os::{fd::AsRawFd as _, unix::fs::OpenOptionsExt as _, unix::fs::PermissionsExt as _};
 
 use num_bigint::BigUint;
 #[cfg(test)]
@@ -112,13 +109,14 @@ type Result<T> = std::result::Result<T, CloseFundingPublisherError>;
 #[cfg(test)]
 use crate::l1_finality::L1FinalitySource;
 use crate::l1_publisher_common::{
-    self, account_nonce, atomic_write_private, canonical_json, cast_output, checked_output,
-    checkpoint_advances, claim_signer_reservation, generated_hex, inspect_regular_file, keccak_hex,
-    log_topic, log_topics, parse_checkpoint, quantity_biguint, quantity_u64, read_bounded_nofollow,
-    receipt_logs, release_exact_signer_reservation, release_signer_reservation, rpc_chain_id,
-    same_hex, selector, sha256_hex, stable_receipt_fields, stable_transaction_fields,
-    validate_compact_mle_v2_fixture, value_u64, view_address_at, view_bytes32_at, view_u64_at,
-    write_json_private,
+    self, FinalizedReceiptIdentity, account_nonce, atomic_write_private, canonical_json,
+    cast_output, checked_output, checkpoint_advances, claim_signer_reservation,
+    finalized_receipt_unchanged, generated_hex, inspect_regular_file, keccak_hex, log_topic,
+    log_topics, parse_checkpoint, quantity_biguint, read_bounded_nofollow, receipt_logs,
+    release_exact_signer_reservation, release_signer_reservation, require_nonzero_hex,
+    rpc_chain_id, same_hex, selector, sha256_hex, stable_receipt_fields, stable_transaction_fields,
+    validate_compact_mle_v2_fixture, validate_decoded_transaction, value_u64, view_address_at,
+    view_bytes32_at, view_u64_at, write_json_private,
 };
 #[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -417,18 +415,6 @@ fn validate_manifest_sha256(bytes: &[u8], expected: &str) -> Result<String> {
 fn stable_request_id(kind: &str, value: &Value) -> String {
     let digest = Sha256::digest(canonical_json(value).as_bytes());
     format!("{kind}:{}", hex::encode(digest))
-}
-
-fn require_nonzero_hex(
-    value: &str,
-    bytes: usize,
-    what: &str,
-) -> std::result::Result<String, String> {
-    let value = normalize_hex(value, bytes, what)?;
-    if value[2..].bytes().all(|byte| byte == b'0') {
-        return Err(format!("{what} must be nonzero"));
-    }
-    Ok(value)
 }
 
 fn parse_address(value: &str, what: &str) -> std::result::Result<Address, String> {
@@ -1390,30 +1376,7 @@ fn ensure_private_directory(path: &Path) -> Result<PathBuf> {
             path.display()
         )));
     }
-    fs::create_dir_all(path).map_err(|error| {
-        CloseFundingPublisherError::Journal(format!("create {}: {error}", path.display()))
-    })?;
-    let metadata = fs::symlink_metadata(path).map_err(|error| {
-        CloseFundingPublisherError::Journal(format!("inspect {}: {error}", path.display()))
-    })?;
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        return Err(CloseFundingPublisherError::Configuration(format!(
-            "{} must be a non-symlink directory",
-            path.display()
-        )));
-    }
-    #[cfg(unix)]
-    if metadata.permissions().mode() & 0o077 != 0 {
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|error| {
-            CloseFundingPublisherError::Journal(format!(
-                "repair {} permissions to 0700: {error}",
-                path.display()
-            ))
-        })?;
-    }
-    fs::canonicalize(path).map_err(|error| {
-        CloseFundingPublisherError::Journal(format!("canonicalize {}: {error}", path.display()))
-    })
+    Ok(l1_publisher_common::ensure_private_directory(path, false)?)
 }
 
 fn ensure_exact_private_file(path: &Path, bytes: &[u8], what: &str) -> Result<()> {
@@ -1673,6 +1636,17 @@ struct FinalizedReceipt {
     block_hash: String,
     block_number: u64,
     finalized_checkpoint: L1FinalizedCheckpoint,
+}
+
+impl FinalizedReceipt {
+    fn identity(&self) -> FinalizedReceiptIdentity<'_> {
+        FinalizedReceiptIdentity {
+            transaction_hash: &self.transaction_hash,
+            block_hash: &self.block_hash,
+            block_number: self.block_number,
+            finalized_checkpoint: &self.finalized_checkpoint,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1989,13 +1963,6 @@ fn rpc_block(rpc: &str, tag: &str) -> Result<Value> {
         tag,
         MAX_RPC_JSON_BYTES,
     )?)
-}
-
-fn json_string<'a>(value: &'a Value, field: &str) -> std::result::Result<&'a str, String> {
-    value
-        .get(field)
-        .and_then(Value::as_str)
-        .ok_or_else(|| format!("JSON object lacks string {field}"))
 }
 
 fn read_durable_checkpoint(
@@ -2819,35 +2786,6 @@ fn decode_signed_transaction(raw: &str) -> Result<Value> {
     )?)
 }
 
-fn validate_decoded_transaction(
-    decoded: &Value,
-    chain_id: u64,
-    signer: &str,
-    target: &str,
-    calldata: &str,
-) -> std::result::Result<(String, u64), String> {
-    if quantity_u64(json_string(decoded, "chainId")?, "transaction chainId")? != chain_id {
-        return Err("signed transaction targets another chain".into());
-    }
-    if !same_hex(json_string(decoded, "signer")?, signer)
-        || !same_hex(json_string(decoded, "to")?, target)
-        || !same_hex(json_string(decoded, "input")?, calldata)
-    {
-        return Err("signed transaction signer/target/calldata differs from pinned action".into());
-    }
-    if quantity_biguint(json_string(decoded, "value")?, "transaction value")? != BigUint::from(0u8)
-    {
-        return Err("close-funding transaction must carry zero msg.value".into());
-    }
-    let tx_type = json_string(decoded, "type")?;
-    if tx_type == "0x3" || tx_type == "0x03" {
-        return Err("close-funding call unexpectedly signed as a blob transaction".into());
-    }
-    let hash = require_nonzero_hex(json_string(decoded, "hash")?, 32, "transaction hash")?;
-    let nonce = quantity_u64(json_string(decoded, "nonce")?, "transaction nonce")?;
-    Ok((hash, nonce))
-}
-
 fn sign_transaction(
     config: &CloseFundingPublisherConfig,
     signer: &L1Signer,
@@ -2966,61 +2904,14 @@ fn validate_semantic_transaction(
     block_hash: &str,
     block_number: u64,
 ) -> std::result::Result<(), String> {
-    for (field, expected) in [("hash", transaction_hash), ("blockHash", block_hash)] {
-        if !transaction
-            .get(field)
-            .and_then(Value::as_str)
-            .is_some_and(|actual| same_hex(actual, expected))
-        {
-            return Err(format!(
-                "semantic completion transaction {field} differs from its receipt/log"
-            ));
-        }
-    }
-    require_nonzero_hex(
-        transaction
-            .get("from")
-            .and_then(Value::as_str)
-            .unwrap_or_default(),
-        20,
-        "semantic completion sender",
-    )?;
-    let transaction_from = transaction
-        .get("from")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "semantic completion transaction lacks sender".to_string())?;
-    let receipt_from = receipt
-        .get("from")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "semantic completion receipt lacks sender".to_string())?;
-    let transaction_to = transaction.get("to").unwrap_or(&Value::Null);
-    let receipt_to = receipt.get("to").unwrap_or(&Value::Null);
-    let same_to = match (transaction_to.as_str(), receipt_to.as_str()) {
-        (Some(left), Some(right)) => same_hex(left, right),
-        (None, None) => transaction_to.is_null() && receipt_to.is_null(),
-        _ => false,
-    };
-    if transaction
-        .get("blockNumber")
-        .ok_or_else(|| "semantic completion transaction lacks blockNumber".to_string())
-        .and_then(|value| value_u64(value, "semantic completion blockNumber"))?
-        != block_number
-        || !same_hex(transaction_from, receipt_from)
-        || !same_to
-        || transaction
-            .get("transactionIndex")
-            .ok_or_else(|| "semantic completion transaction lacks transactionIndex".to_string())
-            .and_then(|value| value_u64(value, "semantic completion transactionIndex"))?
-            != receipt
-                .get("transactionIndex")
-                .ok_or_else(|| "semantic completion receipt lacks transactionIndex".to_string())
-                .and_then(|value| value_u64(value, "semantic completion receipt index"))?
-    {
-        return Err(
-            "semantic completion transaction inclusion differs from its receipt/log".into(),
-        );
-    }
-    Ok(())
+    l1_publisher_common::validate_semantic_transaction(
+        transaction,
+        receipt,
+        transaction_hash,
+        block_hash,
+        block_number,
+        "semantic completion",
+    )
 }
 
 fn publish_exact_raw(rpc: &str, signer: &str, step: &RawTransactionStep) -> Result<()> {
@@ -3589,17 +3480,9 @@ fn validate_stored_confirmation(
     stored: &StepConfirmation,
     current: &StepConfirmation,
 ) -> Result<()> {
-    checkpoint_advances(
-        &stored.receipt.finalized_checkpoint,
-        &current.receipt.finalized_checkpoint,
-    )
-    .map_err(CloseFundingPublisherError::Evidence)?;
-    if !same_hex(
-        &stored.receipt.transaction_hash,
-        &current.receipt.transaction_hash,
-    ) || !same_hex(&stored.receipt.block_hash, &current.receipt.block_hash)
-        || stored.receipt.block_number != current.receipt.block_number
-        || stored.receipt_evidence_digest != current.receipt_evidence_digest
+    finalized_receipt_unchanged(stored.receipt.identity(), current.receipt.identity())
+        .map_err(CloseFundingPublisherError::Evidence)?;
+    if stored.receipt_evidence_digest != current.receipt_evidence_digest
         || stored.post_state_digest != current.post_state_digest
     {
         return Err(CloseFundingPublisherError::Evidence(format!(
@@ -3830,66 +3713,66 @@ fn load_or_create_journal(
             "journal path must be absolute".into(),
         ));
     }
-    if inspect_regular_file(path, MAX_JOURNAL_BYTES, true)?.is_some() {
-        let bytes = read_bounded(path, MAX_JOURNAL_BYTES, "close-funding WAL", true)?;
-        let journal: PublicationJournal = serde_json::from_slice(&bytes).map_err(|error| {
-            CloseFundingPublisherError::Journal(format!(
-                "parse close-funding WAL {}: {error}",
-                path.display()
-            ))
-        })?;
-        validate_binding_digest(&journal.binding).map_err(CloseFundingPublisherError::Conflict)?;
-        if journal.version != JOURNAL_VERSION
-            || journal.binding != *binding
-            || !same_hex(&journal.signer, signer)
-            || journal.signer_lock_root != signer_lock_root
-        {
-            return Err(CloseFundingPublisherError::Conflict(
-                "WAL belongs to a sibling chain/channel/deployment/artifact/signer/lock root"
-                    .into(),
-            ));
-        }
-        let allowed = specs
-            .iter()
-            .map(|spec| spec.action.id())
-            .collect::<BTreeSet<_>>();
-        if journal.steps.keys().any(|key| !allowed.contains(key))
-            || journal
-                .steps
+    l1_publisher_common::load_or_create_journal(
+        path,
+        MAX_JOURNAL_BYTES,
+        "close-funding WAL",
+        |journal: &PublicationJournal| {
+            validate_binding_digest(&journal.binding)
+                .map_err(CloseFundingPublisherError::Conflict)?;
+            if journal.version != JOURNAL_VERSION
+                || journal.binding != *binding
+                || !same_hex(&journal.signer, signer)
+                || journal.signer_lock_root != signer_lock_root
+            {
+                return Err(CloseFundingPublisherError::Conflict(
+                    "WAL belongs to a sibling chain/channel/deployment/artifact/signer/lock root"
+                        .into(),
+                ));
+            }
+            let allowed = specs
                 .iter()
-                .any(|(key, step)| *key != step.action.id())
-            || journal
-                .adopted_steps
-                .keys()
-                .any(|key| !allowed.contains(key))
-            || journal
-                .adopted_steps
-                .iter()
-                .any(|(key, step)| *key != step.action.id())
-            || journal.steps.iter().any(|(key, step)| {
-                (step.confirmation.is_some() && step.superseded_confirmation.is_some())
-                    || (step.superseded_confirmation.is_some()
-                        && !journal.adopted_steps.contains_key(key))
+                .map(|spec| spec.action.id())
+                .collect::<BTreeSet<_>>();
+            if journal.steps.keys().any(|key| !allowed.contains(key))
+                || journal
+                    .steps
+                    .iter()
+                    .any(|(key, step)| *key != step.action.id())
+                || journal
+                    .adopted_steps
+                    .keys()
+                    .any(|key| !allowed.contains(key))
+                || journal
+                    .adopted_steps
+                    .iter()
+                    .any(|(key, step)| *key != step.action.id())
+                || journal.steps.iter().any(|(key, step)| {
+                    (step.confirmation.is_some() && step.superseded_confirmation.is_some())
+                        || (step.superseded_confirmation.is_some()
+                            && !journal.adopted_steps.contains_key(key))
+                })
+            {
+                return Err(CloseFundingPublisherError::Conflict(
+                    "WAL contains an unknown, mis-keyed, or contradictory action".into(),
+                ));
+            }
+            Ok(())
+        },
+        || {
+            validate_binding_digest(binding).map_err(CloseFundingPublisherError::Artifact)?;
+            Ok(PublicationJournal {
+                version: JOURNAL_VERSION,
+                binding: binding.clone(),
+                signer: signer.to_ascii_lowercase(),
+                signer_lock_root: signer_lock_root.into(),
+                steps: BTreeMap::new(),
+                adopted_steps: BTreeMap::new(),
+                completed: None,
             })
-        {
-            return Err(CloseFundingPublisherError::Conflict(
-                "WAL contains an unknown, mis-keyed, or contradictory action".into(),
-            ));
-        }
-        return Ok(journal);
-    }
-    validate_binding_digest(binding).map_err(CloseFundingPublisherError::Artifact)?;
-    let journal = PublicationJournal {
-        version: JOURNAL_VERSION,
-        binding: binding.clone(),
-        signer: signer.to_ascii_lowercase(),
-        signer_lock_root: signer_lock_root.into(),
-        steps: BTreeMap::new(),
-        adopted_steps: BTreeMap::new(),
-        completed: None,
-    };
-    write_journal(path, &journal)?;
-    Ok(journal)
+        },
+        write_journal,
+    )
 }
 
 #[cfg(unix)]
@@ -3914,27 +3797,9 @@ impl AdvisoryLock {
         fs::create_dir_all(parent).map_err(|error| {
             CloseFundingPublisherError::Journal(format!("create {}: {error}", parent.display()))
         })?;
-        inspect_regular_file(&lock_path, 4096, true)?;
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .mode(0o600)
-            .open(&lock_path)
-            .map_err(|error| {
-                CloseFundingPublisherError::Journal(format!(
-                    "open lock {}: {error}",
-                    lock_path.display()
-                ))
-            })?;
-        let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if result != 0 {
-            return Err(CloseFundingPublisherError::Conflict(format!(
-                "another publisher holds {}",
-                lock_path.display()
-            )));
-        }
-        Ok(Self { _file: file })
+        Ok(Self {
+            _file: l1_publisher_common::acquire_exclusive_lock(&lock_path)?,
+        })
     }
 }
 

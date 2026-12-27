@@ -11,7 +11,7 @@
 
 use std::{
     collections::BTreeSet,
-    fs::{self, OpenOptions},
+    fs,
     path::{Path, PathBuf},
     process::Command,
     time::Duration,
@@ -20,7 +20,7 @@ use std::{
 #[cfg(unix)]
 use std::os::{
     fd::AsRawFd as _,
-    unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _},
+    unix::fs::{MetadataExt as _, PermissionsExt as _},
 };
 
 use num_bigint::BigUint;
@@ -100,12 +100,13 @@ type Result<T> = std::result::Result<T, PublicValidityPublisherError>;
 use crate::{
     l1_abi_json::{self, AbiField, AbiJsonDialect, AbiKind, bytes32, uint},
     l1_publisher_common::{
-        self, ValidatedMleV2Artifact, atomic_write_private, call_view_at, call_view_at_tag,
-        canonical_json, cast_output, checked_output, checkpoint_advances, claim_signer_reservation,
-        decode_abi_word, generated_hex, inspect_private_file, keccak_hex, log_topic, log_topics,
-        normalize_hex, parse_checkpoint, quantity_biguint, quantity_u64, read_bounded_nofollow,
-        receipt_logs, receipt_status, release_exact_signer_reservation, release_signer_reservation,
-        rpc_chain_id, same_hex, sha256_hex, stable_transaction_fields, validate_account_name,
+        self, FinalizedReceiptIdentity, ValidatedMleV2Artifact, atomic_write_private, call_view_at,
+        call_view_at_tag, canonical_json, cast_output, checked_output, checkpoint_advances,
+        claim_signer_reservation, decode_abi_word, finalized_receipt_unchanged, generated_hex,
+        inspect_private_file, keccak_hex, log_topic, log_topics, normalize_hex, parse_checkpoint,
+        quantity_biguint, quantity_u64, read_bounded_nofollow, receipt_logs, receipt_status,
+        release_exact_signer_reservation, release_signer_reservation, rpc_chain_id, same_hex,
+        sha256_hex, stable_transaction_fields, validate_account_name,
         validate_compact_mle_v2_fixture, view_bool_at, view_bytes32_at, write_json_private,
     },
 };
@@ -365,6 +366,17 @@ struct FinalizedReceipt {
     finalized_checkpoint: L1FinalizedCheckpoint,
 }
 
+impl FinalizedReceipt {
+    fn identity(&self) -> FinalizedReceiptIdentity<'_> {
+        FinalizedReceiptIdentity {
+            transaction_hash: &self.transaction_hash,
+            block_hash: &self.block_hash,
+            block_number: self.block_number,
+            finalized_checkpoint: &self.finalized_checkpoint,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawTransactionStep {
@@ -534,11 +546,7 @@ fn validity_signer_reservation(
 }
 
 fn validate_nonzero_hex(value: &str, bytes: usize, path: &str) -> std::result::Result<(), String> {
-    let decoded = decode_hex(&Value::String(value.to_string()), Some(bytes), path)?;
-    if decoded.iter().all(|byte| *byte == 0) {
-        return Err(format!("{path} must be nonzero"));
-    }
-    Ok(())
+    l1_publisher_common::require_nonzero_hex(value, bytes, path).map(drop)
 }
 
 fn object_field<'a>(
@@ -1714,44 +1722,44 @@ fn load_or_create_journal(
             "canonical signer lock root must have a UTF-8 representation".into(),
         )
     })?;
-    if inspect_private_file(path, MAX_JOURNAL_BYTES)?.is_some() {
-        let bytes = read_bounded(path, MAX_JOURNAL_BYTES, "publication journal")?;
-        let journal: PublicationJournal = serde_json::from_slice(&bytes).map_err(|error| {
-            PublicValidityPublisherError::Journal(format!(
-                "parse publication journal {}: {error}",
-                path.display()
-            ))
-        })?;
-        if journal.version != JOURNAL_VERSION {
-            return Err(PublicValidityPublisherError::Conflict(format!(
-                "journal version {} != supported {JOURNAL_VERSION}",
-                journal.version
-            )));
-        }
-        if journal.binding != binding
-            || !same_hex(&journal.submitter, submitter)
-            || journal.signer_lock_root != signer_lock_root
-        {
-            return Err(PublicValidityPublisherError::Conflict(
-                "journal belongs to a sibling chain/rollup/candidate/artifact/signer/lock-root"
-                    .into(),
-            ));
-        }
-        return Ok(journal);
-    }
-    let journal = PublicationJournal {
-        version: JOURNAL_VERSION,
-        binding,
-        submitter: submitter.to_ascii_lowercase(),
-        signer_lock_root: signer_lock_root.to_string(),
-        post: None,
-        attest: None,
-        finalize: None,
-        adopted_finalize: None,
-        completed: None,
-    };
-    write_journal(path, &journal)?;
-    Ok(journal)
+    let binding_ref = &binding;
+    l1_publisher_common::load_or_create_journal(
+        path,
+        MAX_JOURNAL_BYTES,
+        "publication journal",
+        |journal: &PublicationJournal| {
+            if journal.version != JOURNAL_VERSION {
+                return Err(PublicValidityPublisherError::Conflict(format!(
+                    "journal version {} != supported {JOURNAL_VERSION}",
+                    journal.version
+                )));
+            }
+            if journal.binding != *binding_ref
+                || !same_hex(&journal.submitter, submitter)
+                || journal.signer_lock_root != signer_lock_root
+            {
+                return Err(PublicValidityPublisherError::Conflict(
+                    "journal belongs to a sibling chain/rollup/candidate/artifact/signer/lock-root"
+                        .into(),
+                ));
+            }
+            Ok(())
+        },
+        || {
+            Ok(PublicationJournal {
+                version: JOURNAL_VERSION,
+                binding: binding.clone(),
+                submitter: submitter.to_ascii_lowercase(),
+                signer_lock_root: signer_lock_root.to_string(),
+                post: None,
+                attest: None,
+                finalize: None,
+                adopted_finalize: None,
+                completed: None,
+            })
+        },
+        write_journal,
+    )
 }
 
 #[cfg(unix)]
@@ -1773,28 +1781,9 @@ impl JournalLock {
         fs::create_dir_all(parent).map_err(|error| {
             PublicValidityPublisherError::Journal(format!("create {}: {error}", parent.display()))
         })?;
-        inspect_private_file(&lock_path, 4096)?;
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&lock_path)
-            .map_err(|error| {
-                PublicValidityPublisherError::Journal(format!(
-                    "open journal lock {}: {error}",
-                    lock_path.display()
-                ))
-            })?;
-        let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if result != 0 {
-            return Err(PublicValidityPublisherError::Conflict(format!(
-                "another publisher holds {}",
-                lock_path.display()
-            )));
-        }
-        Ok(Self(file))
+        Ok(Self(l1_publisher_common::acquire_exclusive_lock(
+            &lock_path,
+        )?))
     }
 }
 
@@ -1917,26 +1906,6 @@ fn object_quantity(value: &Value, field: &str, what: &str) -> std::result::Resul
     }
 }
 
-fn object_uint256(value: &Value, field: &str, what: &str) -> std::result::Result<BigUint, String> {
-    let quantity = match value.get(field) {
-        Some(Value::String(value)) => quantity_biguint(value, what)?,
-        Some(Value::Number(value)) => BigUint::from(
-            value
-                .as_u64()
-                .ok_or_else(|| format!("{what} is not unsigned"))?,
-        ),
-        _ => return Err(format!("{what} is missing or not numeric")),
-    };
-    if quantity.to_bytes_be().len() > 32 {
-        return Err(format!("{what} does not fit uint256"));
-    }
-    Ok(quantity)
-}
-
-/// Bind the transaction body to its receipt/inclusion only. The sender, outer target, calldata,
-/// value and nonce are deliberately not compared to the local finalize call: a watchtower may
-/// route a permissionless finalize through a batch wrapper. Exact Rollup events and same-block
-/// getters provide semantic authority instead.
 fn validate_semantic_transaction(
     transaction: &Value,
     receipt: &Value,
@@ -1944,73 +1913,14 @@ fn validate_semantic_transaction(
     block_hash: &str,
     block_number: u64,
 ) -> std::result::Result<(), String> {
-    for (field, expected) in [("hash", transaction_hash), ("blockHash", block_hash)] {
-        if !transaction
-            .get(field)
-            .and_then(Value::as_str)
-            .is_some_and(|actual| same_hex(actual, expected))
-        {
-            return Err(format!(
-                "semantic finalization transaction {field} differs from its receipt/log"
-            ));
-        }
-    }
-    let from = transaction
-        .get("from")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "semantic finalization transaction lacks sender".to_string())?;
-    validate_nonzero_hex(from, 20, "semantic finalization sender")?;
-    let receipt_from = receipt
-        .get("from")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "semantic finalization receipt lacks sender".to_string())?;
-    if !same_hex(from, receipt_from) {
-        return Err("semantic finalization sender differs between transaction and receipt".into());
-    }
-    let transaction_to = transaction.get("to").unwrap_or(&Value::Null);
-    let receipt_to = receipt.get("to").unwrap_or(&Value::Null);
-    let same_to = match (transaction_to.as_str(), receipt_to.as_str()) {
-        (Some(left), Some(right)) => {
-            normalize_hex(left, 20, "semantic finalization outer target")?;
-            same_hex(left, right)
-        }
-        (None, None) => transaction_to.is_null() && receipt_to.is_null(),
-        _ => false,
-    };
-    let input = transaction
-        .get("input")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "semantic finalization transaction lacks input".to_string())?;
-    decode_hex(
-        &Value::String(input.to_string()),
-        None,
-        "semantic finalization outer calldata",
-    )?;
-    object_uint256(transaction, "value", "semantic finalization value")?;
-    object_quantity(transaction, "nonce", "semantic finalization nonce")?;
-    let transaction_index = object_quantity(
+    l1_publisher_common::validate_semantic_transaction(
         transaction,
-        "transactionIndex",
-        "semantic finalization transactionIndex",
-    )?;
-    let receipt_index = object_quantity(
         receipt,
-        "transactionIndex",
-        "semantic finalization receipt transactionIndex",
-    )?;
-    if object_quantity(
-        transaction,
-        "blockNumber",
-        "semantic finalization blockNumber",
-    )? != block_number
-        || !same_to
-        || transaction_index != receipt_index
-    {
-        return Err(
-            "semantic finalization transaction inclusion differs from its receipt/log".into(),
-        );
-    }
-    Ok(())
+        transaction_hash,
+        block_hash,
+        block_number,
+        "semantic finalization",
+    )
 }
 
 #[cfg(test)]
@@ -2057,16 +1967,8 @@ fn revalidate_stored_confirmation(
     )?;
     if let Some(stored) = &step.confirmation {
         revalidate_checkpoint(rpc, &stored.finalized_checkpoint)?;
-        checkpoint_advances(&stored.finalized_checkpoint, &current.finalized_checkpoint)
+        finalized_receipt_unchanged(stored.identity(), current.identity())
             .map_err(PublicValidityPublisherError::Evidence)?;
-        if !same_hex(&stored.transaction_hash, &current.transaction_hash)
-            || !same_hex(&stored.block_hash, &current.block_hash)
-            || stored.block_number != current.block_number
-        {
-            return Err(PublicValidityPublisherError::Evidence(
-                "stored transaction receipt was replaced or orphaned".into(),
-            ));
-        }
     }
     Ok((receipt, current))
 }
@@ -2077,16 +1979,8 @@ fn validate_stored_receipt_progress(
     current: &FinalizedReceipt,
 ) -> Result<()> {
     revalidate_checkpoint(rpc, &stored.finalized_checkpoint)?;
-    checkpoint_advances(&stored.finalized_checkpoint, &current.finalized_checkpoint)
+    finalized_receipt_unchanged(stored.identity(), current.identity())
         .map_err(PublicValidityPublisherError::Evidence)?;
-    if !same_hex(&stored.transaction_hash, &current.transaction_hash)
-        || !same_hex(&stored.block_hash, &current.block_hash)
-        || stored.block_number != current.block_number
-    {
-        return Err(PublicValidityPublisherError::Evidence(
-            "stored transaction receipt was replaced or orphaned".into(),
-        ));
-    }
     Ok(())
 }
 
@@ -3679,16 +3573,8 @@ fn ensure_superseded_finalize_settled(
     validate_superseded_finalize_receipt(&receipt, rollup, submission_id, state_root)?;
     if let Some(stored) = &step.superseded_confirmation {
         revalidate_checkpoint(&config.rpc_url, &stored.finalized_checkpoint)?;
-        checkpoint_advances(&stored.finalized_checkpoint, &current.finalized_checkpoint)
+        finalized_receipt_unchanged(stored.identity(), current.identity())
             .map_err(PublicValidityPublisherError::Evidence)?;
-        if !same_hex(&stored.transaction_hash, &current.transaction_hash)
-            || !same_hex(&stored.block_hash, &current.block_hash)
-            || stored.block_number != current.block_number
-        {
-            return Err(PublicValidityPublisherError::Evidence(
-                "stored superseded finalize receipt was orphaned or replaced".into(),
-            ));
-        }
     }
     Ok(current)
 }

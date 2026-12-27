@@ -9,7 +9,7 @@ use std::{
     collections::BTreeMap,
     fs::{self, OpenOptions},
     io::{Read as _, Write as _},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -1322,4 +1322,273 @@ pub(crate) fn wait_for_finalized_inclusion(
         }
         std::thread::sleep(Duration::from_secs(6));
     }
+}
+
+pub(crate) fn require_nonzero_hex(
+    value: &str,
+    bytes: usize,
+    what: &str,
+) -> std::result::Result<String, String> {
+    let value = normalize_hex(value, bytes, what)?;
+    if value[2..].bytes().all(|byte| byte == b'0') {
+        return Err(format!("{what} must be nonzero"));
+    }
+    Ok(value)
+}
+
+/// A JSON quantity (hex string or number) that fits uint256.
+pub(crate) fn value_uint256(value: &Value, what: &str) -> std::result::Result<BigUint, String> {
+    let quantity = match value {
+        Value::String(value) => quantity_biguint(value, what)?,
+        Value::Number(value) => BigUint::from(
+            value
+                .as_u64()
+                .ok_or_else(|| format!("{what} is not unsigned"))?,
+        ),
+        _ => return Err(format!("{what} is not an unsigned quantity")),
+    };
+    if quantity.to_bytes_be().len() > 32 {
+        return Err(format!("{what} does not fit uint256"));
+    }
+    Ok(quantity)
+}
+
+/// Creates `path` if needed, requires a directory, repairs group/other permission bits to 0700
+/// and returns the canonical path. With `resolve_symlink` a symlinked `path` is resolved first and
+/// the checks apply to its target; without it a symlinked `path` is refused.
+pub(crate) fn ensure_private_directory(path: &Path, resolve_symlink: bool) -> Result<PathBuf> {
+    fs::create_dir_all(path)
+        .map_err(|error| L1ToolError::Journal(format!("create {}: {error}", path.display())))?;
+    let canonical = fs::canonicalize(path).map_err(|error| {
+        L1ToolError::Journal(format!("canonicalize {}: {error}", path.display()))
+    })?;
+    let inspected = if resolve_symlink { &canonical } else { path };
+    let metadata = fs::symlink_metadata(inspected).map_err(|error| {
+        L1ToolError::Journal(format!("inspect {}: {error}", inspected.display()))
+    })?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(L1ToolError::Journal(format!(
+            "{} must be a non-symlink directory",
+            inspected.display()
+        )));
+    }
+    #[cfg(unix)]
+    if metadata.permissions().mode() & 0o077 != 0 {
+        fs::set_permissions(&canonical, fs::Permissions::from_mode(0o700)).map_err(|error| {
+            L1ToolError::Journal(format!(
+                "repair {} permissions to 0700: {error}",
+                canonical.display()
+            ))
+        })?;
+    }
+    Ok(canonical)
+}
+
+/// Takes the exclusive advisory lock on `lock_path`, creating the 0600 lock file if needed. The
+/// lock is held for as long as the returned file is alive; a lock that another process holds is a
+/// conflict, not a wait. The caller prepares the parent directory.
+#[cfg(unix)]
+pub(crate) fn acquire_exclusive_lock(lock_path: &Path) -> Result<fs::File> {
+    use std::os::fd::AsRawFd as _;
+    inspect_private_file(lock_path, 4096)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(lock_path)
+        .map_err(|error| {
+            L1ToolError::Journal(format!("open lock {}: {error}", lock_path.display()))
+        })?;
+    let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if result != 0 {
+        return Err(L1ToolError::Conflict(format!(
+            "another publisher holds {}",
+            lock_path.display()
+        )));
+    }
+    Ok(file)
+}
+
+/// Loads the journal at `path` and has `validate` accept it, or — when no file exists — persists
+/// the journal `create` returns through `write`. The read is bounded, does not follow a symlink,
+/// and repairs loose permission bits first.
+pub(crate) fn load_or_create_journal<J, E>(
+    path: &Path,
+    maximum: u64,
+    what: &str,
+    validate: impl FnOnce(&J) -> std::result::Result<(), E>,
+    create: impl FnOnce() -> std::result::Result<J, E>,
+    write: impl FnOnce(&Path, &J) -> std::result::Result<(), E>,
+) -> std::result::Result<J, E>
+where
+    J: serde::de::DeserializeOwned,
+    E: From<L1ToolError>,
+{
+    if inspect_private_file(path, maximum)?.is_some() {
+        let bytes = read_bounded_nofollow(path, maximum, what).map_err(L1ToolError::Journal)?;
+        let journal: J = serde_json::from_slice(&bytes).map_err(|error| {
+            L1ToolError::Journal(format!("parse {what} {}: {error}", path.display()))
+        })?;
+        validate(&journal)?;
+        return Ok(journal);
+    }
+    let journal = create()?;
+    write(path, &journal)?;
+    Ok(journal)
+}
+
+/// Checks that a decoded signed transaction is the pinned zero-value, non-blob call from `signer`
+/// to `target` on `chain_id`, and returns its hash and nonce.
+pub(crate) fn validate_decoded_transaction(
+    decoded: &Value,
+    chain_id: u64,
+    signer: &str,
+    target: &str,
+    calldata: &str,
+) -> std::result::Result<(String, u64), String> {
+    let field = |name: &str| {
+        decoded
+            .get(name)
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("decoded transaction has no string {name}"))
+    };
+    if quantity_u64(field("chainId")?, "transaction chainId")? != chain_id {
+        return Err("signed transaction targets another chain".into());
+    }
+    if !same_hex(field("signer")?, signer)
+        || !same_hex(field("to")?, target)
+        || !same_hex(field("input")?, calldata)
+    {
+        return Err("signed transaction signer/target/calldata differs from pinned action".into());
+    }
+    if quantity_biguint(field("value")?, "transaction value")? != BigUint::from(0u8) {
+        return Err("signed transaction must carry zero msg.value".into());
+    }
+    let transaction_type = field("type")?;
+    if transaction_type == "0x3" || transaction_type == "0x03" {
+        return Err("call unexpectedly signed as a blob transaction".into());
+    }
+    let hash = require_nonzero_hex(field("hash")?, 32, "transaction hash")?;
+    let nonce = quantity_u64(field("nonce")?, "transaction nonce")?;
+    Ok((hash, nonce))
+}
+
+/// Binds the body of a transaction that someone else may have sent to its receipt and inclusion
+/// only. The sender, outer target, calldata, value and nonce must be well formed but are not
+/// compared to the local call: a permissionless call may be routed through a batch wrapper, and
+/// the contracts' exact events and same-block getters are the semantic authority. `what` names
+/// the transaction in messages.
+pub(crate) fn validate_semantic_transaction(
+    transaction: &Value,
+    receipt: &Value,
+    transaction_hash: &str,
+    block_hash: &str,
+    block_number: u64,
+    what: &str,
+) -> std::result::Result<(), String> {
+    for (field, expected) in [("hash", transaction_hash), ("blockHash", block_hash)] {
+        if !transaction
+            .get(field)
+            .and_then(Value::as_str)
+            .is_some_and(|actual| same_hex(actual, expected))
+        {
+            return Err(format!(
+                "{what} transaction {field} differs from its receipt/log"
+            ));
+        }
+    }
+    let quantity = |value: &Value, field: &str, label: &str| {
+        value
+            .get(field)
+            .ok_or_else(|| format!("{what} {label} is missing"))
+            .and_then(|value| value_u64(value, &format!("{what} {label}")))
+    };
+    let from = transaction
+        .get("from")
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("{what} transaction lacks sender"))?;
+    require_nonzero_hex(from, 20, &format!("{what} sender"))?;
+    let receipt_from = receipt
+        .get("from")
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("{what} receipt lacks sender"))?;
+    if !same_hex(from, receipt_from) {
+        return Err(format!(
+            "{what} sender differs between transaction and receipt"
+        ));
+    }
+    let transaction_to = transaction.get("to").unwrap_or(&Value::Null);
+    let receipt_to = receipt.get("to").unwrap_or(&Value::Null);
+    let same_to = match (transaction_to.as_str(), receipt_to.as_str()) {
+        (Some(left), Some(right)) => {
+            normalize_hex(left, 20, &format!("{what} outer target"))?;
+            same_hex(left, right)
+        }
+        (None, None) => transaction_to.is_null() && receipt_to.is_null(),
+        _ => false,
+    };
+    let input = transaction
+        .get("input")
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("{what} transaction lacks input"))?;
+    decode_hex(input, None, &format!("{what} outer calldata"))?;
+    value_uint256(
+        transaction
+            .get("value")
+            .ok_or_else(|| format!("{what} value is missing"))?,
+        &format!("{what} value"),
+    )?;
+    quantity(transaction, "nonce", "nonce")?;
+    let transaction_index = quantity(transaction, "transactionIndex", "transactionIndex")?;
+    let receipt_index = quantity(receipt, "transactionIndex", "receipt transactionIndex")?;
+    if quantity(transaction, "blockNumber", "blockNumber")? != block_number
+        || !same_to
+        || transaction_index != receipt_index
+    {
+        return Err(format!(
+            "{what} transaction inclusion differs from its receipt/log"
+        ));
+    }
+    Ok(())
+}
+
+/// [`validate_receipt_location`], also returning the receipt's transaction index.
+pub(crate) fn validate_receipt_location_indexed(
+    receipt: &Value,
+    transaction_hash: &str,
+    signer: Option<&str>,
+    target: Option<&str>,
+    require_success: bool,
+) -> Result<(String, Bytes32, u64, u64)> {
+    let (block_hash_text, block_hash, block_number) =
+        validate_receipt_location(receipt, transaction_hash, signer, target, require_success)?;
+    let transaction_index =
+        receipt_quantity(receipt, "transactionIndex").map_err(L1ToolError::Evidence)?;
+    Ok((block_hash_text, block_hash, block_number, transaction_index))
+}
+
+/// The part of a journaled finalized receipt that must never change once stored.
+pub(crate) struct FinalizedReceiptIdentity<'a> {
+    pub(crate) transaction_hash: &'a str,
+    pub(crate) block_hash: &'a str,
+    pub(crate) block_number: u64,
+    pub(crate) finalized_checkpoint: &'a L1FinalizedCheckpoint,
+}
+
+/// Checks that a freshly observed receipt is the stored one — same transaction, block hash and
+/// block number — and that the durable head it was observed under did not move backwards.
+pub(crate) fn finalized_receipt_unchanged(
+    stored: FinalizedReceiptIdentity<'_>,
+    current: FinalizedReceiptIdentity<'_>,
+) -> std::result::Result<(), String> {
+    checkpoint_advances(stored.finalized_checkpoint, current.finalized_checkpoint)?;
+    if !same_hex(stored.transaction_hash, current.transaction_hash)
+        || !same_hex(stored.block_hash, current.block_hash)
+        || stored.block_number != current.block_number
+    {
+        return Err("stored transaction receipt was replaced or orphaned".into());
+    }
+    Ok(())
 }
