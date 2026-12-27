@@ -15,27 +15,21 @@ use std::{
     io::{Read as _, Write as _},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::atomic::{AtomicU64, Ordering},
 };
 
 #[cfg(unix)]
 use std::os::{fd::AsRawFd as _, unix::fs::OpenOptionsExt as _, unix::fs::PermissionsExt as _};
 
 use num_bigint::BigUint;
+#[cfg(test)]
 use plonky2::field::goldilocks_field::GoldilocksField;
+#[cfg(test)]
+use plonky2_mle::fixture_v2::MleVerifierV2Fixture;
 use plonky2_mle::{
-    compact_v2::{decode_compact_v2, encode_compact_v2},
-    fixture_v2::{
-        MLE_VERIFIER_FIXTURE_SCHEMA_V2, MleProofV2Fixture, MleVerifierV2Fixture,
-        SOLIDITY_MLE_PROOF_ENCODING_V2, SOLIDITY_MLE_VERIFICATION_CONFIG_ENCODING_V2,
-        derive_whir_deployment_profile_v2, proof_encoding_size_upper_bound_v2,
-        solidity_abi_encode_mle_proof_v2, solidity_abi_encode_verification_config_v2,
-    },
+    fixture_v2::MLE_VERIFIER_FIXTURE_SCHEMA_V2,
     protocol_schema_v2::{
-        CIRCUIT_DIGEST_LENGTH_V2, COMPACT_LAYOUT_HASH_V2, COMPACT_MAGIC_V2,
-        MAX_COMPACT_PROOF_BYTES_V2, MAX_WHIR_HINT_BYTES_V2, MAX_WHIR_NARG_BYTES_V2,
-        MLE_PROOF_ABI_SIGNATURE_V2, MLE_PROOF_LAYOUT_HASH_V2, MLE_PROTOCOL_VERSION_CURRENT,
-        SCHEMA_VERSION_CURRENT,
+        COMPACT_LAYOUT_HASH_V2, COMPACT_MAGIC_V2, MLE_PROOF_ABI_SIGNATURE_V2,
+        MLE_PROOF_LAYOUT_HASH_V2, MLE_PROTOCOL_VERSION_CURRENT,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -286,16 +280,24 @@ pub enum PublicClosePublisherError {
 
 type Result<T> = std::result::Result<T, PublicClosePublisherError>;
 
-use crate::l1_publisher_common::{
-    self, checked_output, checkpoint_advances, claim_signer_reservation, decode_hex, generated_hex,
-    inspect_private_file, keccak_hex, log_topic, log_topics, normalize_hex, quantity_biguint,
-    quantity_u64, receipt_logs, receipt_quantity, release_exact_signer_reservation,
-    release_signer_reservation, same_hex, selector, sha256_hex, stable_receipt_fields,
+use crate::{
+    l1_abi_json::{self, AbiField, AbiJsonDialect, AbiKind, bytes32, uint},
+    l1_publisher_common::{
+        self, ValidatedMleV2Artifact, canonical_json, checked_output, checkpoint_advances,
+        claim_signer_reservation, decode_hex, generated_hex, inspect_private_file, keccak_hex,
+        log_topic, log_topics, normalize_hex, quantity_biguint, quantity_u64,
+        read_bounded_nofollow, receipt_logs, receipt_quantity, release_exact_signer_reservation,
+        release_signer_reservation, same_hex, selector, serialize_json_bounded, sha256_hex,
+        stable_receipt_fields, validate_compact_mle_v2_fixture,
+    },
 };
+#[cfg(test)]
+use std::sync::atomic::{AtomicU64, Ordering};
+
 #[cfg(test)]
 use crate::l1_signer_reservation;
 
-l1_publisher_common::impl_from_l1_tool_error!(PublicClosePublisherError);
+l1_publisher_common::impl_from_l1_tool_error!(PublicClosePublisherError, Evidence);
 
 fn sign_after_reservation<T>(
     root: &Path,
@@ -724,16 +726,6 @@ struct BackingAttestationIdentity {
     processed_send_plus_one: u64,
 }
 
-#[derive(Clone, Debug)]
-struct ValidatedMleV2Artifact {
-    compact_proof: Vec<u8>,
-    verification_config_digest: String,
-    circuit_config_digest: String,
-    whir_parameters_digest: String,
-    whir_protocol_id: String,
-    whir_session_id: String,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PublicationBinding {
@@ -1026,35 +1018,32 @@ trait ClosePublisherBackend {
     ) -> Result<Vec<String>>;
 }
 
-#[derive(Clone, Debug)]
-enum AbiKind {
-    Address,
-    Bool,
-    Uint(usize),
-    FixedBytes(usize),
-    Bytes,
-    Tuple(Vec<AbiField>),
-    FixedArray(Box<AbiKind>, usize),
+/// The close bundle is produced with canonical decimals and the Solidity field names.
+const ABI_JSON_DIALECT: AbiJsonDialect = AbiJsonDialect {
+    canonical_uint_only: true,
+    field_alias: |_| None,
+    evals_tuple_as_array: false,
+};
+
+fn parse_uint_value(
+    value: &Value,
+    bits: usize,
+    path: &str,
+) -> std::result::Result<BigUint, String> {
+    l1_abi_json::parse_uint_value(value, bits, path, &ABI_JSON_DIALECT)
 }
 
-#[derive(Clone, Debug)]
-struct AbiField {
-    name: &'static str,
-    kind: AbiKind,
+fn encode_sequence<'a>(
+    values: impl IntoIterator<Item = (&'a AbiKind, &'a Value, String)>,
+) -> std::result::Result<Vec<u8>, String> {
+    l1_abi_json::encode_sequence(values, &ABI_JSON_DIALECT)
 }
 
-impl AbiField {
-    fn new(name: &'static str, kind: AbiKind) -> Self {
-        Self { name, kind }
-    }
-}
-
-fn uint(name: &'static str, bits: usize) -> AbiField {
-    AbiField::new(name, AbiKind::Uint(bits))
-}
-
-fn bytes32(name: &'static str) -> AbiField {
-    AbiField::new(name, AbiKind::FixedBytes(32))
+fn encode_function(
+    name: &str,
+    args: &[(&AbiKind, &Value, &str)],
+) -> std::result::Result<String, String> {
+    l1_abi_json::encode_function(name, args, &ABI_JSON_DIALECT)
 }
 
 fn close_intent_fields() -> Vec<AbiField> {
@@ -1084,101 +1073,6 @@ fn close_intent_fields() -> Vec<AbiField> {
     ]
 }
 
-impl AbiKind {
-    fn signature(&self) -> String {
-        match self {
-            Self::Address => "address".into(),
-            Self::Bool => "bool".into(),
-            Self::Uint(bits) => format!("uint{bits}"),
-            Self::FixedBytes(size) => format!("bytes{size}"),
-            Self::Bytes => "bytes".into(),
-            Self::Tuple(fields) => format!(
-                "({})",
-                fields
-                    .iter()
-                    .map(|field| field.kind.signature())
-                    .collect::<Vec<_>>()
-                    .join(",")
-            ),
-            Self::FixedArray(element, length) => format!("{}[{length}]", element.signature()),
-        }
-    }
-
-    fn is_dynamic(&self) -> bool {
-        match self {
-            Self::Bytes => true,
-            Self::Tuple(fields) => fields.iter().any(|field| field.kind.is_dynamic()),
-            Self::FixedArray(element, _) => element.is_dynamic(),
-            Self::Address | Self::Bool | Self::Uint(_) | Self::FixedBytes(_) => false,
-        }
-    }
-
-    fn static_size(&self) -> std::result::Result<usize, String> {
-        if self.is_dynamic() {
-            return Err("dynamic ABI value has no static size".into());
-        }
-        match self {
-            Self::Address | Self::Bool | Self::Uint(_) | Self::FixedBytes(_) => Ok(32),
-            Self::Tuple(fields) => fields.iter().try_fold(0usize, |total, field| {
-                total
-                    .checked_add(field.kind.static_size()?)
-                    .ok_or_else(|| "ABI static tuple size overflow".to_string())
-            }),
-            Self::FixedArray(element, length) => element
-                .static_size()?
-                .checked_mul(*length)
-                .ok_or_else(|| "ABI fixed-array size overflow".into()),
-            Self::Bytes => unreachable!("dynamic checked above"),
-        }
-    }
-}
-
-fn json_member<'a>(
-    value: &'a Value,
-    field: &AbiField,
-    path: &str,
-) -> std::result::Result<&'a Value, String> {
-    let object = value
-        .as_object()
-        .ok_or_else(|| format!("{path} must be a JSON object"))?;
-    object
-        .get(field.name)
-        .ok_or_else(|| format!("{path}.{} is missing", field.name))
-}
-
-fn parse_uint_value(
-    value: &Value,
-    bits: usize,
-    path: &str,
-) -> std::result::Result<BigUint, String> {
-    let owned;
-    let text = match value {
-        Value::String(value) => value.as_str(),
-        Value::Number(value) => {
-            owned = value
-                .as_u64()
-                .ok_or_else(|| format!("{path} must be an unsigned integer"))?
-                .to_string();
-            owned.as_str()
-        }
-        _ => return Err(format!("{path} must be an unsigned integer")),
-    };
-    if text.is_empty()
-        || (text.len() > 1 && text.starts_with('0'))
-        || !text.bytes().all(|byte| byte.is_ascii_digit())
-    {
-        return Err(format!(
-            "{path} must be a canonical decimal unsigned integer"
-        ));
-    }
-    let parsed = BigUint::parse_bytes(text.as_bytes(), 10)
-        .ok_or_else(|| format!("{path} is not an unsigned integer"))?;
-    if bits == 0 || bits > 256 || parsed >= (BigUint::from(1u8) << bits) {
-        return Err(format!("{path} does not fit uint{bits}"));
-    }
-    Ok(parsed)
-}
-
 fn normalize_nonzero_hex(
     value: &str,
     bytes: usize,
@@ -1192,162 +1086,6 @@ fn normalize_nonzero_hex(
         return Err(format!("{path} must be nonzero"));
     }
     Ok(normalized)
-}
-
-fn abi_word_from_usize(value: usize) -> std::result::Result<Vec<u8>, String> {
-    let value = u64::try_from(value).map_err(|_| "ABI length/offset does not fit u64")?;
-    let mut word = vec![0u8; 32];
-    word[24..].copy_from_slice(&value.to_be_bytes());
-    Ok(word)
-}
-
-fn encode_sequence<'a>(
-    values: impl IntoIterator<Item = (&'a AbiKind, &'a Value, String)>,
-) -> std::result::Result<Vec<u8>, String> {
-    let values: Vec<_> = values.into_iter().collect();
-    let head_size = values.iter().try_fold(0usize, |total, (kind, _, _)| {
-        let size = if kind.is_dynamic() {
-            32
-        } else {
-            kind.static_size()?
-        };
-        total
-            .checked_add(size)
-            .ok_or_else(|| "ABI head size overflow".to_string())
-    })?;
-    let mut head = Vec::with_capacity(head_size);
-    let mut tail = Vec::new();
-    for (kind, value, path) in values {
-        if kind.is_dynamic() {
-            head.extend(abi_word_from_usize(
-                head_size
-                    .checked_add(tail.len())
-                    .ok_or_else(|| "ABI offset overflow".to_string())?,
-            )?);
-            tail.extend(encode_value_body(kind, value, &path)?);
-        } else {
-            head.extend(encode_value_body(kind, value, &path)?);
-        }
-    }
-    debug_assert_eq!(head.len(), head_size);
-    head.extend(tail);
-    Ok(head)
-}
-
-fn encode_value_body(
-    kind: &AbiKind,
-    value: &Value,
-    path: &str,
-) -> std::result::Result<Vec<u8>, String> {
-    match kind {
-        AbiKind::Address => {
-            let bytes = decode_hex(
-                value
-                    .as_str()
-                    .ok_or_else(|| format!("{path} must be a hex address"))?,
-                Some(20),
-                path,
-            )?;
-            if bytes.iter().all(|byte| *byte == 0) {
-                return Err(format!("{path} must be a nonzero address"));
-            }
-            let mut word = vec![0u8; 32];
-            word[12..].copy_from_slice(&bytes);
-            Ok(word)
-        }
-        AbiKind::Bool => {
-            let boolean = value
-                .as_bool()
-                .ok_or_else(|| format!("{path} must be a JSON boolean"))?;
-            let mut word = vec![0u8; 32];
-            word[31] = u8::from(boolean);
-            Ok(word)
-        }
-        AbiKind::Uint(bits) => {
-            let bytes = parse_uint_value(value, *bits, path)?.to_bytes_be();
-            let mut word = vec![0u8; 32];
-            word[32 - bytes.len()..].copy_from_slice(&bytes);
-            Ok(word)
-        }
-        AbiKind::FixedBytes(size) => {
-            let bytes = decode_hex(
-                value
-                    .as_str()
-                    .ok_or_else(|| format!("{path} must be hex"))?,
-                Some(*size),
-                path,
-            )?;
-            let mut word = vec![0u8; 32];
-            word[..*size].copy_from_slice(&bytes);
-            Ok(word)
-        }
-        AbiKind::Bytes => {
-            let bytes = decode_hex(
-                value
-                    .as_str()
-                    .ok_or_else(|| format!("{path} must be hex"))?,
-                None,
-                path,
-            )?;
-            let padded = bytes
-                .len()
-                .checked_add(31)
-                .ok_or_else(|| "ABI bytes length overflow".to_string())?
-                / 32
-                * 32;
-            let mut encoded = abi_word_from_usize(bytes.len())?;
-            encoded.resize(32 + padded, 0);
-            encoded[32..32 + bytes.len()].copy_from_slice(&bytes);
-            Ok(encoded)
-        }
-        AbiKind::Tuple(fields) => {
-            let members = fields
-                .iter()
-                .map(|field| {
-                    json_member(value, field, path)
-                        .map(|member| (&field.kind, member, format!("{path}.{}", field.name)))
-                })
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            encode_sequence(members)
-        }
-        AbiKind::FixedArray(element, expected) => {
-            let array = value
-                .as_array()
-                .ok_or_else(|| format!("{path} must be an array"))?;
-            if array.len() != *expected {
-                return Err(format!(
-                    "{path} has {} elements; expected exactly {expected}",
-                    array.len()
-                ));
-            }
-            encode_sequence(
-                array
-                    .iter()
-                    .enumerate()
-                    .map(|(index, value)| (element.as_ref(), value, format!("{path}[{index}]"))),
-            )
-        }
-    }
-}
-
-fn encode_function(
-    name: &str,
-    args: &[(&AbiKind, &Value, &str)],
-) -> std::result::Result<String, String> {
-    let signature = format!(
-        "{name}({})",
-        args.iter()
-            .map(|(kind, _, _)| kind.signature())
-            .collect::<Vec<_>>()
-            .join(",")
-    );
-    let selector = keccak_hash::keccak(signature.as_bytes()).0;
-    let mut calldata = selector[..4].to_vec();
-    calldata
-        .extend(encode_sequence(args.iter().map(|(kind, value, path)| {
-            (*kind, *value, (*path).to_string())
-        }))?);
-    Ok(format!("0x{}", hex::encode(calldata)))
 }
 
 fn close_signer_reservation(
@@ -1384,40 +1122,6 @@ fn close_signer_reservation(
     .map_err(PublicClosePublisherError::Configuration)
 }
 
-fn canonical_json(value: &Value) -> String {
-    match value {
-        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {
-            serde_json::to_string(value).expect("JSON scalar serialization")
-        }
-        Value::Array(values) => format!(
-            "[{}]",
-            values
-                .iter()
-                .map(canonical_json)
-                .collect::<Vec<_>>()
-                .join(",")
-        ),
-        Value::Object(object) => {
-            let sorted: BTreeMap<&str, &Value> = object
-                .iter()
-                .map(|(key, value)| (key.as_str(), value))
-                .collect();
-            format!(
-                "{{{}}}",
-                sorted
-                    .iter()
-                    .map(|(key, value)| format!(
-                        "{}:{}",
-                        serde_json::to_string(key).expect("JSON key serialization"),
-                        canonical_json(value)
-                    ))
-                    .collect::<Vec<_>>()
-                    .join(",")
-            )
-        }
-    }
-}
-
 fn fixed_bundle_path(root: &Path, actual: &str, required: &str) -> Result<PathBuf> {
     if actual != required {
         return Err(PublicClosePublisherError::Bundle(format!(
@@ -1448,21 +1152,7 @@ fn inspect_regular_file(path: &Path, maximum: u64, what: &str) -> Result<fs::Met
 
 fn read_bounded(path: &Path, maximum: u64, what: &str) -> Result<Vec<u8>> {
     inspect_regular_file(path, maximum, what)?;
-    let file = fs::File::open(path).map_err(|error| {
-        PublicClosePublisherError::Bundle(format!("open {what} {}: {error}", path.display()))
-    })?;
-    let mut bytes = Vec::new();
-    file.take(maximum + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|error| {
-            PublicClosePublisherError::Bundle(format!("read {what} {}: {error}", path.display()))
-        })?;
-    if bytes.len() as u64 > maximum {
-        return Err(PublicClosePublisherError::Bundle(format!(
-            "{what} exceeds {maximum} bytes"
-        )));
-    }
-    Ok(bytes)
+    read_bounded_nofollow(path, maximum, what).map_err(PublicClosePublisherError::Bundle)
 }
 
 fn parse_json<T: for<'de> Deserialize<'de>>(bytes: &[u8], what: &str) -> Result<T> {
@@ -1564,181 +1254,10 @@ fn validated_compact_mle_v2_fixture(
     json: &str,
     public_inputs: &[u64],
 ) -> Result<ValidatedMleV2Artifact> {
-    let fail = |message: String| PublicClosePublisherError::Bundle(message);
-    let fixture = MleVerifierV2Fixture::from_canonical_json(json)
-        .map_err(|error| fail(format!("strict canonical MLE/WHIR v2 fixture: {error}")))?;
-    fixture
-        .config_fixture()
-        .validate_self_consistency()
-        .map_err(|error| {
-            fail(format!(
-                "self-consistent MLE/WHIR deployment config: {error}"
-            ))
-        })?;
-    if fixture.schema != MLE_VERIFIER_FIXTURE_SCHEMA_V2
-        || fixture.schema_version != SCHEMA_VERSION_CURRENT
-        || fixture.protocol_version != MLE_PROTOCOL_VERSION_CURRENT
-        || fixture.proof.protocol_version != MLE_PROTOCOL_VERSION_CURRENT
-        || fixture.verification_key.protocol_version != MLE_PROTOCOL_VERSION_CURRENT
-        || fixture.proof_abi_signature != MLE_PROOF_ABI_SIGNATURE_V2
-        || fixture.proof_layout_hash != generated_hex(&MLE_PROOF_LAYOUT_HASH_V2)
-    {
-        return Err(fail(
-            "MLE/WHIR v2 fixture schema/protocol/proof-layout identity mismatch".into(),
-        ));
-    }
-
-    let proof = &fixture.proof;
-    let vk = &fixture.verification_key;
-    let config = &fixture.verification_config;
-    let pinned = &fixture.pinned_verifier;
-    let shape = fixture.compact_shape.decode();
-    let expected_gate_round_degree = config
-        .circuit
-        .quotient_degree_factor
-        .checked_add(2)
-        .ok_or_else(|| fail("MLE/WHIR v2 gate round degree overflow".into()))?;
-    if shape.circuit_digest_len != CIRCUIT_DIGEST_LENGTH_V2
-        || shape.max_whir_narg_bytes != MAX_WHIR_NARG_BYTES_V2
-        || shape.max_whir_hint_bytes != MAX_WHIR_HINT_BYTES_V2
-        || shape.max_encoded_bytes != MAX_COMPACT_PROOF_BYTES_V2
-        || shape.constituent_width != proof.constituent_width
-        || shape.constituent_width != vk.constituent_width
-        || shape.public_inputs_len != proof.public_inputs.len()
-        || shape.public_inputs_len != statement.public_input_count()
-        || shape.degree_bits != config.circuit.degree_bits
-        || shape.public_inputs_len != config.circuit.num_public_inputs
-        || shape.num_constants != config.circuit.num_constants
-        || shape.num_routed_wires != config.circuit.num_routed_wires
-        || shape.num_wires != config.circuit.num_wires
-        || shape.gate_round_degree != expected_gate_round_degree
-        || config.circuit.num_constants != vk.num_constants
-        || config.circuit.num_routed_wires != vk.num_routed_wires
-        || config.circuit.num_wires != vk.num_wires
-        || config.circuit.num_selectors != vk.num_selectors
-        || config.circuit.num_gate_constraints != vk.num_gate_constraints
-        || config.circuit.quotient_degree_factor != vk.quotient_degree_factor
-        || config.public_input_wire_map != vk.public_input_wire_map
-        || config.k_is != vk.k_is
-        || config.subgroup_gen_powers != vk.subgroup_gen_powers
-        || config.gates != vk.gates
-    {
-        return Err(fail(
-            "MLE/WHIR v2 fixture proof/VK/config/compact shape mismatch".into(),
-        ));
-    }
-    if proof.circuit_digest.len() != CIRCUIT_DIGEST_LENGTH_V2
-        || proof.circuit_digest != vk.circuit_digest
-        || pinned.circuit_digest.as_slice() != vk.circuit_digest.as_slice()
-        || proof.preprocessed_root != vk.preprocessed_commitment_root
-        || pinned.preprocessed_commitment_root != vk.preprocessed_commitment_root
-        || pinned.circuit_config_digest != vk.circuit_config_digest
-        || pinned.whir_protocol_id != vk.whir_protocol_id
-        || pinned.whir_session_id != vk.whir_session_id
-    {
-        return Err(fail(
-            "MLE/WHIR v2 fixture proof/VK/pinned views disagree".into(),
-        ));
-    }
-    vk.try_decode::<GoldilocksField>()
-        .map_err(|error| fail(format!("canonical MLE/WHIR v2 verification key: {error}")))?;
-
-    let recorded_solidity_abi = fixture
-        .solidity_abi_proof
-        .decode_and_validate(SOLIDITY_MLE_PROOF_ENCODING_V2)
-        .map_err(|error| fail(format!("MLE/WHIR v2 Solidity proof record: {error}")))?;
-    let expected_solidity_abi = solidity_abi_encode_mle_proof_v2(proof)
-        .map_err(|error| fail(format!("canonical MLE/WHIR v2 Solidity proof: {error}")))?;
-    if recorded_solidity_abi != expected_solidity_abi {
-        return Err(fail(
-            "MLE/WHIR v2 Solidity proof bytes disagree with the proof object".into(),
-        ));
-    }
-
-    let recorded_config_abi = fixture
-        .solidity_abi_verification_config
-        .decode_and_validate(SOLIDITY_MLE_VERIFICATION_CONFIG_ENCODING_V2)
-        .map_err(|error| fail(format!("MLE/WHIR v2 Solidity config record: {error}")))?;
-    let expected_config_abi = solidity_abi_encode_verification_config_v2(config)
-        .map_err(|error| fail(format!("canonical MLE/WHIR v2 Solidity config: {error}")))?;
-    if recorded_config_abi != expected_config_abi
-        || pinned.verification_config_digest != fixture.solidity_abi_verification_config.keccak256
-    {
-        return Err(fail(
-            "MLE/WHIR v2 Solidity config bytes/digest disagree with pinned views".into(),
-        ));
-    }
-
-    let compact_encoding = std::str::from_utf8(&COMPACT_MAGIC_V2).map_err(|error| {
-        fail(format!(
-            "generated compact-v2 encoding is not UTF-8: {error}"
-        ))
-    })?;
-    let compact = fixture
-        .compact_proof
-        .decode_and_validate(compact_encoding)
-        .map_err(|error| fail(format!("MLE/WHIR v2 compact proof record: {error}")))?;
-    if compact.is_empty() || compact.len() > MAX_COMPACT_PROOF_BYTES_V2 {
-        return Err(fail(format!(
-            "MLE/WHIR v2 compact proof length {} is outside 1..={MAX_COMPACT_PROOF_BYTES_V2}",
-            compact.len()
-        )));
-    }
-    let decoded = decode_compact_v2::<GoldilocksField>(&compact, &shape)
-        .map_err(|error| fail(format!("strict MLE/WHIR v2 compact decode: {error}")))?;
-    if MleProofV2Fixture::encode(&decoded) != *proof {
-        return Err(fail(
-            "MLE/WHIR v2 compact bytes disagree with the proof object".into(),
-        ));
-    }
-    let reencoded = encode_compact_v2(&decoded, &shape)
-        .map_err(|error| fail(format!("canonical MLE/WHIR v2 compact encode: {error}")))?;
-    if reencoded != compact {
-        return Err(fail(
-            "MLE/WHIR v2 compact proof is not canonically encoded".into(),
-        ));
-    }
-
-    let profile = derive_whir_deployment_profile_v2(shape.degree_bits, shape.constituent_width)
-        .map_err(|error| fail(format!("canonical MLE/WHIR v2 profile: {error}")))?;
-    if config.whir != profile.params
-        || vk.whir_protocol_id != generated_hex(&profile.protocol_id)
-        || vk.whir_session_id != generated_hex(&profile.session_id)
-        || pinned.whir_parameters_digest != generated_hex(&profile.parameters_digest)
-    {
-        return Err(fail(
-            "MLE/WHIR v2 native WHIR profile or pinned identifiers drifted".into(),
-        ));
-    }
-    let upper_bound = proof_encoding_size_upper_bound_v2(&shape)
-        .map_err(|error| fail(format!("MLE/WHIR v2 size upper bound: {error}")))?;
-    if fixture.size_upper_bound != upper_bound
-        || !upper_bound.fits_whir_blob_caps
-        || !upper_bound.fits_compact_cap
-        || compact.len() > upper_bound.max_compact_bytes
-        || recorded_solidity_abi.len() > upper_bound.max_solidity_abi_bytes
-        || decoded.whir_eval_proof.narg_string.len() != upper_bound.max_whir_transcript_bytes
-        || decoded.whir_eval_proof.hints.len() > upper_bound.max_whir_hint_bytes
-        || fixture.stats.solidity_abi_bytes != recorded_solidity_abi.len()
-        || fixture.stats.solidity_abi_verification_config_bytes != recorded_config_abi.len()
-        || fixture.stats.compact_bytes != compact.len()
-        || fixture.stats.whir_transcript_bytes != decoded.whir_eval_proof.narg_string.len()
-        || fixture.stats.whir_hint_bytes != decoded.whir_eval_proof.hints.len()
-    {
-        return Err(fail(
-            "MLE/WHIR v2 proof statistics or resource envelope mismatch".into(),
-        ));
-    }
-
-    validate_mle_public_inputs(statement, &proof.public_inputs, public_inputs)?;
-    Ok(ValidatedMleV2Artifact {
-        compact_proof: compact,
-        verification_config_digest: pinned.verification_config_digest.clone(),
-        circuit_config_digest: pinned.circuit_config_digest.clone(),
-        whir_parameters_digest: pinned.whir_parameters_digest.clone(),
-        whir_protocol_id: pinned.whir_protocol_id.clone(),
-        whir_session_id: pinned.whir_session_id.clone(),
-    })
+    let artifact = validate_compact_mle_v2_fixture(json, Some(statement.public_input_count()))
+        .map_err(PublicClosePublisherError::Bundle)?;
+    validate_mle_public_inputs(statement, &artifact.public_inputs, public_inputs)?;
+    Ok(artifact)
 }
 
 fn parse_public_input_array(value: &Value, path: &str) -> Result<Vec<u64>> {
@@ -3228,8 +2747,6 @@ fn can_replace_pending(actual: &ObservedPendingClose, expected: &ExpectedClose) 
         > (actual.final_epoch, actual.final_state_version)
 }
 
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
 fn ensure_private_directory(path: &Path) -> Result<PathBuf> {
     fs::create_dir_all(path).map_err(|error| {
         PublicClosePublisherError::Journal(format!("create {}: {error}", path.display()))
@@ -3267,56 +2784,20 @@ fn atomic_write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     // path. This prevents a caller-controlled symlinked parent from being swapped between the
     // permission check, temporary-file fsync, and atomic rename.
     let canonical_parent = ensure_private_directory(parent)?;
-    let filename = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| {
-            PublicClosePublisherError::Journal(format!("{} has no UTF-8 filename", path.display()))
-        })?;
-    let canonical_target = canonical_parent.join(filename);
-    inspect_private_file(&canonical_target, u64::MAX)?;
-    let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let temporary =
-        canonical_parent.join(format!(".{filename}.tmp.{}.{counter}", std::process::id()));
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    options.mode(0o600);
-    let mut file = options.open(&temporary).map_err(|error| {
-        PublicClosePublisherError::Journal(format!(
-            "create private temporary {}: {error}",
-            temporary.display()
-        ))
+    let filename = path.file_name().ok_or_else(|| {
+        PublicClosePublisherError::Journal(format!("{} has no filename", path.display()))
     })?;
-    let result = (|| -> std::io::Result<()> {
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&temporary, &canonical_target)?;
-        #[cfg(unix)]
-        fs::set_permissions(&canonical_target, fs::Permissions::from_mode(0o600))?;
-        fs::File::open(&canonical_parent)?.sync_all()
-    })();
-    if let Err(error) = result {
-        return Err(PublicClosePublisherError::Journal(format!(
-            "durably replace {}: {error}; temporary retained at {}",
-            path.display(),
-            temporary.display()
-        )));
-    }
-    Ok(())
+    Ok(l1_publisher_common::atomic_write_private(
+        &canonical_parent.join(filename),
+        bytes,
+    )?)
 }
 
 fn write_journal(path: &Path, journal: &PublicationJournal) -> Result<()> {
-    let bytes = serde_json::to_vec_pretty(journal).map_err(|error| {
-        PublicClosePublisherError::Journal(format!("serialize journal: {error}"))
-    })?;
-    if bytes.len() as u64 > MAX_JOURNAL_BYTES {
-        return Err(PublicClosePublisherError::Journal(format!(
-            "journal exceeds {MAX_JOURNAL_BYTES} bytes"
-        )));
-    }
-    atomic_write_private(path, &bytes)
+    atomic_write_private(
+        path,
+        &serialize_json_bounded(journal, MAX_JOURNAL_BYTES, "journal")?,
+    )
 }
 
 fn load_or_create_journal(

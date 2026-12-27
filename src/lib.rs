@@ -22,6 +22,8 @@ pub mod ethereum_types;
 pub mod faithfulness;
 pub mod falcon_sig;
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod l1_abi_json;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod l1_finality;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod l1_publisher_common;

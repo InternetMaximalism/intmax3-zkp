@@ -12,32 +12,25 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, OpenOptions},
-    io::{Read as _, Write as _},
     path::{Path, PathBuf},
     process::Command,
     str::FromStr as _,
-    sync::atomic::{AtomicU64, Ordering},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
 #[cfg(unix)]
 use std::os::{fd::AsRawFd as _, unix::fs::OpenOptionsExt as _, unix::fs::PermissionsExt as _};
 
 use num_bigint::BigUint;
+#[cfg(test)]
 use plonky2::field::goldilocks_field::GoldilocksField;
+#[cfg(test)]
+use plonky2_mle::fixture_v2::MleVerifierV2Fixture;
 use plonky2_mle::{
-    compact_v2::{decode_compact_v2, encode_compact_v2},
-    fixture_v2::{
-        MLE_VERIFIER_FIXTURE_SCHEMA_V2, MleProofV2Fixture, MleVerifierV2Fixture,
-        SOLIDITY_MLE_PROOF_ENCODING_V2, SOLIDITY_MLE_VERIFICATION_CONFIG_ENCODING_V2,
-        derive_whir_deployment_profile_v2, proof_encoding_size_upper_bound_v2,
-        solidity_abi_encode_mle_proof_v2, solidity_abi_encode_verification_config_v2,
-    },
+    fixture_v2::MLE_VERIFIER_FIXTURE_SCHEMA_V2,
     protocol_schema_v2::{
-        CIRCUIT_DIGEST_LENGTH_V2, COMPACT_LAYOUT_HASH_V2, COMPACT_MAGIC_V2,
-        MAX_COMPACT_PROOF_BYTES_V2, MAX_WHIR_HINT_BYTES_V2, MAX_WHIR_NARG_BYTES_V2,
-        MLE_PROOF_ABI_SIGNATURE_V2, MLE_PROOF_LAYOUT_HASH_V2, MLE_PROTOCOL_VERSION_CURRENT,
-        SCHEMA_VERSION_CURRENT,
+        COMPACT_LAYOUT_HASH_V2, COMPACT_MAGIC_V2, MLE_PROOF_ABI_SIGNATURE_V2,
+        MLE_PROOF_LAYOUT_HASH_V2, MLE_PROTOCOL_VERSION_CURRENT,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -55,7 +48,7 @@ use crate::{
     ethereum_types::{
         address::Address, bytes32::Bytes32, u32limb_trait::U32LimbTrait as _, u256::U256,
     },
-    l1_finality::{ANVIL_CHAIN_ID, L1FinalitySource, L1FinalizedCheckpoint},
+    l1_finality::{ANVIL_CHAIN_ID, L1FinalizedCheckpoint},
     l1_signer_reservation::SignerReservation,
     partial_withdrawal_payout::PartialWithdrawalLane,
     wallet_core::partial_withdrawal_auth_digest,
@@ -93,6 +86,7 @@ const MATERIALIZE_NATIVE_SELECTOR: &str = "0x8be4451f";
 const MATERIALIZE_ERC20_SELECTOR: &str = "0x45982c06";
 const MATERIALIZED_EVENT_SIGNATURE: &str =
     "CloseFundingMaterialized(address,uint8,bytes32,bytes32)";
+#[cfg(test)]
 static PRIVATE_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, thiserror::Error)]
@@ -115,13 +109,20 @@ pub enum CloseFundingPublisherError {
 
 type Result<T> = std::result::Result<T, CloseFundingPublisherError>;
 
+#[cfg(test)]
+use crate::l1_finality::L1FinalitySource;
 use crate::l1_publisher_common::{
-    self, account_nonce, cast_output, checked_output, checkpoint_advances,
-    claim_signer_reservation, decode_abi_word, generated_hex, keccak_hex, log_topic, log_topics,
-    quantity_biguint, quantity_u64, receipt_logs, receipt_quantity,
-    release_exact_signer_reservation, release_signer_reservation, rpc_chain_id, same_hex, selector,
-    sha256_hex, stable_receipt_fields, stable_transaction_fields, value_u64,
+    self, account_nonce, atomic_write_private, canonical_json, cast_output, checked_output,
+    checkpoint_advances, claim_signer_reservation, generated_hex, inspect_regular_file, keccak_hex,
+    log_topic, log_topics, parse_checkpoint, quantity_biguint, quantity_u64, read_bounded_nofollow,
+    receipt_logs, release_exact_signer_reservation, release_signer_reservation, rpc_chain_id,
+    same_hex, selector, sha256_hex, stable_receipt_fields, stable_transaction_fields,
+    validate_compact_mle_v2_fixture, value_u64, view_address_at, view_bytes32_at, view_u64_at,
+    write_json_private,
 };
+#[cfg(test)]
+use std::sync::atomic::{AtomicU64, Ordering};
+
 #[cfg(test)]
 use crate::l1_signer_reservation;
 
@@ -411,35 +412,6 @@ fn validate_manifest_sha256(bytes: &[u8], expected: &str) -> Result<String> {
         ));
     }
     Ok(actual)
-}
-
-fn canonical_json(value: &Value) -> String {
-    match value {
-        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => value.to_string(),
-        Value::Array(values) => format!(
-            "[{}]",
-            values
-                .iter()
-                .map(canonical_json)
-                .collect::<Vec<_>>()
-                .join(",")
-        ),
-        Value::Object(values) => {
-            let mut keys = values.keys().collect::<Vec<_>>();
-            keys.sort_unstable();
-            format!(
-                "{{{}}}",
-                keys.into_iter()
-                    .map(|key| format!(
-                        "{}:{}",
-                        serde_json::to_string(key).expect("map key serialization cannot fail"),
-                        canonical_json(&values[key])
-                    ))
-                    .collect::<Vec<_>>()
-                    .join(",")
-            )
-        }
-    }
 }
 
 fn stable_request_id(kind: &str, value: &Value) -> String {
@@ -813,167 +785,29 @@ fn validate_withdrawal_mle_v2_fixture(
     manifest: &DeploymentManifest,
     expected: &WithdrawalProofPublicInputs,
 ) -> std::result::Result<(), String> {
-    let fixture = MleVerifierV2Fixture::from_canonical_json(json)
-        .map_err(|error| format!("strict canonical withdrawal MLE/WHIR v2 fixture: {error}"))?;
-    fixture
-        .config_fixture()
-        .validate_self_consistency()
-        .map_err(|error| format!("self-consistent withdrawal MLE/WHIR config: {error}"))?;
-    if fixture.schema != MLE_VERIFIER_FIXTURE_SCHEMA_V2
-        || fixture.schema_version != SCHEMA_VERSION_CURRENT
-        || fixture.protocol_version != MLE_PROTOCOL_VERSION_CURRENT
-        || fixture.proof.protocol_version != MLE_PROTOCOL_VERSION_CURRENT
-        || fixture.verification_key.protocol_version != MLE_PROTOCOL_VERSION_CURRENT
-        || fixture.proof_abi_signature != MLE_PROOF_ABI_SIGNATURE_V2
-        || fixture.proof_layout_hash != generated_hex(&MLE_PROOF_LAYOUT_HASH_V2)
-    {
-        return Err("withdrawal MLE/WHIR v2 fixture schema/protocol/layout mismatch".into());
-    }
-
-    let proof = &fixture.proof;
-    let vk = &fixture.verification_key;
-    let config = &fixture.verification_config;
-    let pinned = &fixture.pinned_verifier;
-    let shape = fixture.compact_shape.decode();
-    let expected_gate_round_degree = config
-        .circuit
-        .quotient_degree_factor
-        .checked_add(2)
-        .ok_or_else(|| "withdrawal MLE/WHIR v2 gate round degree overflow".to_string())?;
-    if shape.circuit_digest_len != CIRCUIT_DIGEST_LENGTH_V2
-        || shape.max_whir_narg_bytes != MAX_WHIR_NARG_BYTES_V2
-        || shape.max_whir_hint_bytes != MAX_WHIR_HINT_BYTES_V2
-        || shape.max_encoded_bytes != MAX_COMPACT_PROOF_BYTES_V2
-        || shape.constituent_width != proof.constituent_width
-        || shape.constituent_width != vk.constituent_width
-        || shape.public_inputs_len != proof.public_inputs.len()
-        || shape.degree_bits != config.circuit.degree_bits
-        || shape.public_inputs_len != config.circuit.num_public_inputs
-        || shape.num_constants != config.circuit.num_constants
-        || shape.num_routed_wires != config.circuit.num_routed_wires
-        || shape.num_wires != config.circuit.num_wires
-        || shape.gate_round_degree != expected_gate_round_degree
-        || config.circuit.num_constants != vk.num_constants
-        || config.circuit.num_routed_wires != vk.num_routed_wires
-        || config.circuit.num_wires != vk.num_wires
-        || config.circuit.num_selectors != vk.num_selectors
-        || config.circuit.num_gate_constraints != vk.num_gate_constraints
-        || config.circuit.quotient_degree_factor != vk.quotient_degree_factor
-        || config.public_input_wire_map != vk.public_input_wire_map
-        || config.k_is != vk.k_is
-        || config.subgroup_gen_powers != vk.subgroup_gen_powers
-        || config.gates != vk.gates
-    {
-        return Err("withdrawal MLE/WHIR v2 proof/VK/config/compact shape mismatch".into());
-    }
-    if proof.circuit_digest.len() != CIRCUIT_DIGEST_LENGTH_V2
-        || proof.circuit_digest != vk.circuit_digest
-        || pinned.circuit_digest.as_slice() != vk.circuit_digest.as_slice()
-        || proof.preprocessed_root != vk.preprocessed_commitment_root
-        || pinned.preprocessed_commitment_root != vk.preprocessed_commitment_root
-        || pinned.circuit_config_digest != vk.circuit_config_digest
-        || pinned.whir_protocol_id != vk.whir_protocol_id
-        || pinned.whir_session_id != vk.whir_session_id
-    {
-        return Err("withdrawal MLE/WHIR v2 proof/VK/pinned views disagree".into());
-    }
-    vk.try_decode::<GoldilocksField>()
-        .map_err(|error| format!("canonical withdrawal MLE/WHIR v2 verification key: {error}"))?;
-
-    let recorded_proof_abi = fixture
-        .solidity_abi_proof
-        .decode_and_validate(SOLIDITY_MLE_PROOF_ENCODING_V2)
-        .map_err(|error| format!("withdrawal MLE/WHIR v2 Solidity proof record: {error}"))?;
-    let expected_proof_abi = solidity_abi_encode_mle_proof_v2(proof)
-        .map_err(|error| format!("canonical withdrawal MLE/WHIR v2 Solidity proof: {error}"))?;
-    if recorded_proof_abi != expected_proof_abi {
-        return Err(
-            "withdrawal MLE/WHIR v2 Solidity proof bytes disagree with proof object".into(),
-        );
-    }
-
-    let recorded_config_abi = fixture
-        .solidity_abi_verification_config
-        .decode_and_validate(SOLIDITY_MLE_VERIFICATION_CONFIG_ENCODING_V2)
-        .map_err(|error| format!("withdrawal MLE/WHIR v2 Solidity config record: {error}"))?;
-    let expected_config_abi = solidity_abi_encode_verification_config_v2(config)
-        .map_err(|error| format!("canonical withdrawal MLE/WHIR v2 Solidity config: {error}"))?;
-    if recorded_config_abi != expected_config_abi
-        || pinned.verification_config_digest != fixture.solidity_abi_verification_config.keccak256
-    {
-        return Err("withdrawal MLE/WHIR v2 Solidity config bytes/digest disagree".into());
-    }
-
-    let compact_encoding = std::str::from_utf8(&COMPACT_MAGIC_V2)
-        .map_err(|error| format!("generated compact-v2 encoding is not UTF-8: {error}"))?;
-    let compact = fixture
-        .compact_proof
-        .decode_and_validate(compact_encoding)
-        .map_err(|error| format!("withdrawal MLE/WHIR v2 compact proof record: {error}"))?;
-    if compact.is_empty() || compact.len() > MAX_COMPACT_PROOF_BYTES_V2 {
-        return Err(format!(
-            "withdrawal MLE/WHIR v2 compact proof length {} is outside 1..={MAX_COMPACT_PROOF_BYTES_V2}",
-            compact.len()
-        ));
-    }
-    let decoded = decode_compact_v2::<GoldilocksField>(&compact, &shape)
-        .map_err(|error| format!("strict withdrawal MLE/WHIR v2 compact decode: {error}"))?;
-    if MleProofV2Fixture::encode(&decoded) != *proof {
-        return Err("withdrawal MLE/WHIR v2 compact bytes disagree with proof object".into());
-    }
-    let reencoded = encode_compact_v2(&decoded, &shape)
-        .map_err(|error| format!("canonical withdrawal MLE/WHIR v2 compact encode: {error}"))?;
-    if reencoded != compact {
-        return Err("withdrawal MLE/WHIR v2 compact proof is not canonical".into());
-    }
-
-    let profile = derive_whir_deployment_profile_v2(shape.degree_bits, shape.constituent_width)
-        .map_err(|error| format!("canonical withdrawal MLE/WHIR v2 profile: {error}"))?;
-    if config.whir != profile.params
-        || vk.whir_protocol_id != generated_hex(&profile.protocol_id)
-        || vk.whir_session_id != generated_hex(&profile.session_id)
-        || pinned.whir_parameters_digest != generated_hex(&profile.parameters_digest)
-    {
-        return Err("withdrawal MLE/WHIR v2 native WHIR profile or identifiers drifted".into());
-    }
-    let upper_bound = proof_encoding_size_upper_bound_v2(&shape)
-        .map_err(|error| format!("withdrawal MLE/WHIR v2 size upper bound: {error}"))?;
-    if fixture.size_upper_bound != upper_bound
-        || !upper_bound.fits_whir_blob_caps
-        || !upper_bound.fits_compact_cap
-        || compact.len() > upper_bound.max_compact_bytes
-        || recorded_proof_abi.len() > upper_bound.max_solidity_abi_bytes
-        || decoded.whir_eval_proof.narg_string.len() != upper_bound.max_whir_transcript_bytes
-        || decoded.whir_eval_proof.hints.len() > upper_bound.max_whir_hint_bytes
-        || fixture.stats.solidity_abi_bytes != recorded_proof_abi.len()
-        || fixture.stats.solidity_abi_verification_config_bytes != recorded_config_abi.len()
-        || fixture.stats.compact_bytes != compact.len()
-        || fixture.stats.whir_transcript_bytes != decoded.whir_eval_proof.narg_string.len()
-        || fixture.stats.whir_hint_bytes != decoded.whir_eval_proof.hints.len()
-    {
-        return Err("withdrawal MLE/WHIR v2 proof statistics or resource envelope mismatch".into());
-    }
+    let artifact = validate_compact_mle_v2_fixture(json, None)
+        .map_err(|error| format!("withdrawal {error}"))?;
     if !same_hex(
-        &pinned.verification_config_digest,
+        &artifact.verification_config_digest,
         &manifest.withdrawal_mle_verification_config_digest,
     ) || !same_hex(
-        &pinned.circuit_config_digest,
+        &artifact.circuit_config_digest,
         &manifest.withdrawal_mle_circuit_config_digest,
     ) || !same_hex(
-        &pinned.whir_parameters_digest,
+        &artifact.whir_parameters_digest,
         &manifest.withdrawal_mle_whir_parameters_digest,
     ) || !same_hex(
-        &pinned.whir_protocol_id,
+        &artifact.whir_protocol_id,
         &manifest.withdrawal_mle_whir_protocol_id,
     ) || !same_hex(
-        &pinned.whir_session_id,
+        &artifact.whir_session_id,
         &manifest.withdrawal_mle_whir_session_id,
     ) {
         return Err(
             "withdrawal MLE/WHIR v2 fixture identity differs from deployment manifest".into(),
         );
     }
-    validate_withdrawal_public_inputs(&proof.public_inputs, expected)
+    validate_withdrawal_public_inputs(&artifact.public_inputs, expected)
 }
 
 fn parse_and_validate_payout(
@@ -1539,41 +1373,6 @@ fn validate_acknowledgement(
     Ok((value, checkpoint))
 }
 
-fn inspect_regular_file(path: &Path, maximum: u64, private: bool) -> Result<Option<fs::Metadata>> {
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(CloseFundingPublisherError::Journal(format!(
-                "inspect {}: {error}",
-                path.display()
-            )));
-        }
-    };
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
-        return Err(CloseFundingPublisherError::Journal(format!(
-            "{} must be a regular non-symlink file",
-            path.display()
-        )));
-    }
-    if metadata.len() > maximum {
-        return Err(CloseFundingPublisherError::Journal(format!(
-            "{} exceeds {maximum} bytes",
-            path.display()
-        )));
-    }
-    #[cfg(unix)]
-    if private && metadata.permissions().mode() & 0o077 != 0 {
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|error| {
-            CloseFundingPublisherError::Journal(format!(
-                "repair {} permissions to 0600: {error}",
-                path.display()
-            ))
-        })?;
-    }
-    Ok(Some(metadata))
-}
-
 fn read_bounded(path: &Path, maximum: u64, what: &str, private: bool) -> Result<Vec<u8>> {
     inspect_regular_file(path, maximum, private)?.ok_or_else(|| {
         CloseFundingPublisherError::Configuration(format!(
@@ -1581,21 +1380,7 @@ fn read_bounded(path: &Path, maximum: u64, what: &str, private: bool) -> Result<
             path.display()
         ))
     })?;
-    let file = fs::File::open(path).map_err(|error| {
-        CloseFundingPublisherError::Journal(format!("open {}: {error}", path.display()))
-    })?;
-    let mut bytes = Vec::new();
-    file.take(maximum + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|error| {
-            CloseFundingPublisherError::Journal(format!("read {}: {error}", path.display()))
-        })?;
-    if bytes.len() as u64 > maximum {
-        return Err(CloseFundingPublisherError::Journal(format!(
-            "{what} exceeds {maximum} bytes"
-        )));
-    }
-    Ok(bytes)
+    read_bounded_nofollow(path, maximum, what).map_err(CloseFundingPublisherError::Journal)
 }
 
 fn ensure_private_directory(path: &Path) -> Result<PathBuf> {
@@ -1631,63 +1416,6 @@ fn ensure_private_directory(path: &Path) -> Result<PathBuf> {
     })
 }
 
-fn atomic_write_private(path: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent).map_err(|error| {
-        CloseFundingPublisherError::Journal(format!("create {}: {error}", parent.display()))
-    })?;
-    let filename = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| {
-            CloseFundingPublisherError::Journal(format!("{} has no UTF-8 filename", path.display()))
-        })?;
-    if let Some(metadata) = inspect_regular_file(path, u64::MAX, true)? {
-        if metadata.file_type().is_symlink() {
-            unreachable!("regular-file inspection rejects symlinks")
-        }
-    }
-    let temporary = parent.join(format!(
-        ".{filename}.tmp.{}.{}.{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos(),
-        PRIVATE_TEMP_ID.fetch_add(1, Ordering::Relaxed)
-    ));
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    options.mode(0o600);
-    let mut file = options.open(&temporary).map_err(|error| {
-        CloseFundingPublisherError::Journal(format!(
-            "create temporary {}: {error}",
-            temporary.display()
-        ))
-    })?;
-    let write_result = (|| -> std::io::Result<()> {
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&temporary, path)?;
-        #[cfg(unix)]
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-        fs::File::open(parent)?.sync_all()
-    })();
-    if let Err(error) = write_result {
-        return Err(CloseFundingPublisherError::Journal(format!(
-            "durably replace {}: {error}; temporary retained at {}",
-            path.display(),
-            temporary.display()
-        )));
-    }
-    Ok(())
-}
-
 fn ensure_exact_private_file(path: &Path, bytes: &[u8], what: &str) -> Result<()> {
     if inspect_regular_file(path, bytes.len() as u64 + 1, true)?.is_some() {
         let actual = read_bounded(path, bytes.len() as u64 + 1, what, true)?;
@@ -1699,7 +1427,7 @@ fn ensure_exact_private_file(path: &Path, bytes: &[u8], what: &str) -> Result<()
         }
         return Ok(());
     }
-    atomic_write_private(path, bytes)
+    Ok(atomic_write_private(path, bytes)?)
 }
 
 fn materialize_lane_calldata(
@@ -2270,102 +1998,25 @@ fn json_string<'a>(value: &'a Value, field: &str) -> std::result::Result<&'a str
         .ok_or_else(|| format!("JSON object lacks string {field}"))
 }
 
-fn parse_checkpoint(
-    block: &Value,
-    chain_id: u64,
-    source: L1FinalitySource,
-) -> Result<L1FinalizedCheckpoint> {
-    let block_number = quantity_u64(
-        json_string(block, "number").map_err(CloseFundingPublisherError::Evidence)?,
-        "block number",
-    )
-    .map_err(CloseFundingPublisherError::Evidence)?;
-    let block_hash = parse_bytes32(
-        json_string(block, "hash").map_err(CloseFundingPublisherError::Evidence)?,
-        "block hash",
-    )
-    .map_err(CloseFundingPublisherError::Evidence)?;
-    let parent_hash = parse_bytes32(
-        json_string(block, "parentHash").map_err(CloseFundingPublisherError::Evidence)?,
-        "block parent hash",
-    )
-    .map_err(CloseFundingPublisherError::Evidence)?;
-    let checkpoint = L1FinalizedCheckpoint {
-        chain_id,
-        block_number,
-        block_hash,
-        parent_hash,
-        source,
-    };
-    checkpoint
-        .validate()
-        .map_err(CloseFundingPublisherError::Evidence)?;
-    Ok(checkpoint)
-}
-
 fn read_durable_checkpoint(
     rpc: &str,
     chain_id: u64,
     allow_unfinalized_devnet: bool,
 ) -> Result<L1FinalizedCheckpoint> {
-    let observed = rpc_chain_id(rpc)?;
-    if observed != chain_id {
-        return Err(CloseFundingPublisherError::Evidence(format!(
-            "RPC chain id {observed} differs from pinned chain {chain_id}"
-        )));
-    }
-    match rpc_block(rpc, "finalized")
-        .and_then(|block| parse_checkpoint(&block, chain_id, L1FinalitySource::RpcFinalized))
-    {
-        Ok(checkpoint) => Ok(checkpoint),
-        Err(_) if chain_id == ANVIL_CHAIN_ID && allow_unfinalized_devnet => {
-            rpc_block(rpc, "latest").and_then(|block| {
-                parse_checkpoint(&block, chain_id, L1FinalitySource::DevnetLatest)
-            })
-        }
-        Err(error) => Err(CloseFundingPublisherError::Evidence(format!(
-            "RPC cannot provide a valid finalized head: {error}"
-        ))),
-    }
+    Ok(l1_publisher_common::read_durable_checkpoint(
+        rpc,
+        chain_id,
+        allow_unfinalized_devnet,
+        MAX_RPC_JSON_BYTES,
+    )?)
 }
 
 fn revalidate_checkpoint(rpc: &str, checkpoint: &L1FinalizedCheckpoint) -> Result<()> {
-    checkpoint
-        .validate()
-        .map_err(CloseFundingPublisherError::Evidence)?;
-    let tag = format!("0x{:x}", checkpoint.block_number);
-    let canonical = parse_checkpoint(
-        &rpc_block(rpc, &tag)?,
-        checkpoint.chain_id,
-        checkpoint.source,
-    )?;
-    if canonical != *checkpoint {
-        return Err(CloseFundingPublisherError::Evidence(format!(
-            "stored durable checkpoint {} was replaced/reorged",
-            checkpoint.block_number
-        )));
-    }
-    Ok(())
-}
-
-fn call_view_at(
-    rpc: &str,
-    target: &str,
-    signature: &str,
-    args: &[&str],
-    block_number: u64,
-) -> Result<String> {
-    let block = format!("0x{block_number:x}");
-    let mut command = Command::new("cast");
-    command
-        .arg("call")
-        .arg(target)
-        .arg(signature)
-        .args(args)
-        .args(["--block", &block, "--rpc-url", rpc]);
-    Ok(checked_output(command, signature, 1024 * 1024)?
-        .trim()
-        .to_string())
+    Ok(l1_publisher_common::revalidate_checkpoint(
+        rpc,
+        checkpoint,
+        MAX_RPC_JSON_BYTES,
+    )?)
 }
 
 fn view_word_at(
@@ -2375,24 +2026,14 @@ fn view_word_at(
     args: &[&str],
     block_number: u64,
 ) -> Result<[u8; 32]> {
-    let raw = call_view_at(rpc, target, signature, args, block_number)?;
-    decode_abi_word(&raw, signature).map_err(CloseFundingPublisherError::Evidence)
-}
-
-fn view_address_at(
-    rpc: &str,
-    target: &str,
-    signature: &str,
-    args: &[&str],
-    block_number: u64,
-) -> Result<String> {
-    let word = view_word_at(rpc, target, signature, args, block_number)?;
-    if word[..12] != [0u8; 12] || word[12..] == [0u8; 20] {
-        return Err(CloseFundingPublisherError::Evidence(format!(
-            "{signature} returned a zero/noncanonical address"
-        )));
-    }
-    Ok(format!("0x{}", hex::encode(&word[12..])))
+    Ok(l1_publisher_common::view_word_at(
+        rpc,
+        target,
+        signature,
+        args,
+        None,
+        block_number,
+    )?)
 }
 
 fn view_bool_at(
@@ -2402,31 +2043,14 @@ fn view_bool_at(
     args: &[&str],
     block_number: u64,
 ) -> Result<bool> {
-    let word = view_word_at(rpc, target, signature, args, block_number)?;
-    if word[..31] != [0u8; 31] || word[31] > 1 {
-        return Err(CloseFundingPublisherError::Evidence(format!(
-            "{signature} returned a noncanonical bool"
-        )));
-    }
-    Ok(word[31] == 1)
-}
-
-fn view_u64_at(
-    rpc: &str,
-    target: &str,
-    signature: &str,
-    args: &[&str],
-    block_number: u64,
-) -> Result<u64> {
-    let word = view_word_at(rpc, target, signature, args, block_number)?;
-    if word[..24] != [0u8; 24] {
-        return Err(CloseFundingPublisherError::Evidence(format!(
-            "{signature} does not fit u64"
-        )));
-    }
-    Ok(u64::from_be_bytes(
-        word[24..].try_into().expect("eight bytes"),
-    ))
+    Ok(l1_publisher_common::view_bool_at(
+        rpc,
+        target,
+        signature,
+        args,
+        None,
+        block_number,
+    )?)
 }
 
 fn view_u256_at(
@@ -2445,19 +2069,6 @@ fn view_u256_at(
     )?))
 }
 
-fn view_bytes32_at(
-    rpc: &str,
-    target: &str,
-    signature: &str,
-    args: &[&str],
-    block_number: u64,
-) -> Result<String> {
-    Ok(format!(
-        "0x{}",
-        hex::encode(view_word_at(rpc, target, signature, args, block_number)?)
-    ))
-}
-
 fn view_channel_id_at(rpc: &str, target: &str, block_number: u64) -> Result<u32> {
     let word = view_word_at(rpc, target, "channelId()(bytes4)", &[], block_number)?;
     if word[4..] != [0u8; 28] {
@@ -2471,20 +2082,12 @@ fn view_channel_id_at(rpc: &str, target: &str, block_number: u64) -> Result<u32>
 }
 
 fn runtime_code_hash_at(rpc: &str, address: &str, block_number: u64) -> Result<String> {
-    let block = format!("0x{block_number:x}");
-    let code = cast_output(
-        &["code", address, "--block", &block, "--rpc-url", rpc],
-        "read deployed runtime code",
+    Ok(l1_publisher_common::runtime_code_hash_at(
+        rpc,
+        address,
+        block_number,
         MAX_RPC_JSON_BYTES,
-    )?;
-    let code = decode_hex(code.trim(), None, "deployed runtime code")
-        .map_err(CloseFundingPublisherError::Evidence)?;
-    if code.is_empty() {
-        return Err(CloseFundingPublisherError::Evidence(format!(
-            "no runtime code at {address}"
-        )));
-    }
-    Ok(keccak_hex(&code))
+    )?)
 }
 
 fn native_balance_at(rpc: &str, address: &str, block_number: u64) -> Result<BigUint> {
@@ -2974,51 +2577,13 @@ fn validate_receipt_location(
     target: Option<&str>,
     signer: Option<&str>,
 ) -> Result<(String, Bytes32, u64)> {
-    if !receipt
-        .get("transactionHash")
-        .and_then(Value::as_str)
-        .is_some_and(|actual| same_hex(actual, transaction_hash))
-    {
-        return Err(CloseFundingPublisherError::Evidence(
-            "receipt transactionHash differs from queried transaction".into(),
-        ));
-    }
-    if let Some(target) = target {
-        if !receipt
-            .get("to")
-            .and_then(Value::as_str)
-            .is_some_and(|actual| same_hex(actual, target))
-        {
-            return Err(CloseFundingPublisherError::Evidence(
-                "receipt target differs from signed/pinned transaction".into(),
-            ));
-        }
-    }
-    if let Some(signer) = signer {
-        if !receipt
-            .get("from")
-            .and_then(Value::as_str)
-            .is_some_and(|actual| same_hex(actual, signer))
-        {
-            return Err(CloseFundingPublisherError::Evidence(
-                "receipt sender differs from signed transaction".into(),
-            ));
-        }
-    }
-    let block_hash_text = require_nonzero_hex(
-        receipt
-            .get("blockHash")
-            .and_then(Value::as_str)
-            .unwrap_or_default(),
-        32,
-        "receipt block hash",
-    )
-    .map_err(CloseFundingPublisherError::Evidence)?;
-    let block_hash = parse_bytes32(&block_hash_text, "receipt block hash")
-        .map_err(CloseFundingPublisherError::Evidence)?;
-    let block_number =
-        receipt_quantity(receipt, "blockNumber").map_err(CloseFundingPublisherError::Evidence)?;
-    Ok((block_hash_text, block_hash, block_number))
+    Ok(l1_publisher_common::validate_receipt_location(
+        receipt,
+        transaction_hash,
+        signer,
+        target,
+        false,
+    )?)
 }
 
 fn validate_receipt_identity(
@@ -3027,13 +2592,13 @@ fn validate_receipt_identity(
     target: Option<&str>,
     signer: Option<&str>,
 ) -> Result<(String, Bytes32, u64)> {
-    let location = validate_receipt_location(receipt, transaction_hash, target, signer)?;
-    if !receipt_success(receipt) {
-        return Err(CloseFundingPublisherError::Evidence(format!(
-            "transaction {transaction_hash} reverted"
-        )));
-    }
-    Ok(location)
+    Ok(l1_publisher_common::validate_receipt_location(
+        receipt,
+        transaction_hash,
+        signer,
+        target,
+        true,
+    )?)
 }
 
 fn validate_acknowledgement_on_l1(
@@ -3459,44 +3024,14 @@ fn validate_semantic_transaction(
 }
 
 fn publish_exact_raw(rpc: &str, signer: &str, step: &RawTransactionStep) -> Result<()> {
-    if transaction_known(rpc, &step.transaction_hash)?
-        || rpc_receipt(rpc, &step.transaction_hash)?.is_some()
-    {
-        return Ok(());
-    }
-    let nonce = account_nonce(rpc, signer)?;
-    if nonce > step.nonce {
-        return Err(CloseFundingPublisherError::Conflict(format!(
-            "signer nonce {} was consumed while exact transaction {} is unknown; refusing sibling replacement",
-            step.nonce, step.transaction_hash
-        )));
-    }
-    if nonce < step.nonce {
-        return Err(CloseFundingPublisherError::Conflict(format!(
-            "signed nonce {} is ahead of signer nonce {nonce}; an earlier operation is missing",
-            step.nonce
-        )));
-    }
-    // On stdin, not argv: Linux refuses any single argument over 131,071 bytes.
-    let published =
-        match crate::l1_raw_transaction::send_raw_transaction(rpc, &step.raw_signed_transaction) {
-            Ok(published) => published,
-            Err(error) => {
-                if transaction_known(rpc, &step.transaction_hash)? {
-                    return Ok(());
-                }
-                return Err(CloseFundingPublisherError::Command(format!(
-                    "exact raw transaction publish failed after WAL fsync: {error}"
-                )));
-            }
-        };
-    if !same_hex(&published, &step.transaction_hash) {
-        return Err(CloseFundingPublisherError::Evidence(format!(
-            "RPC returned transaction {published}, expected {}",
-            step.transaction_hash
-        )));
-    }
-    Ok(())
+    Ok(l1_publisher_common::publish_exact_raw(
+        rpc,
+        signer,
+        &step.transaction_hash,
+        step.nonce,
+        &step.raw_signed_transaction,
+        MAX_RPC_JSON_BYTES,
+    )?)
 }
 
 /// Once another account wins a permissionless race, do not sign the next nonce until our already
@@ -3631,70 +3166,26 @@ fn wait_for_finalized_receipt(
     signer: Option<&str>,
     target: Option<&str>,
 ) -> Result<(Value, FinalizedReceipt)> {
-    let started = Instant::now();
-    loop {
-        if let Some(receipt) = rpc_receipt(&config.rpc_url, transaction_hash)? {
-            let (block_hash_text, block_hash, block_number) =
-                validate_receipt_identity(&receipt, transaction_hash, target, signer)?;
-            let before = read_durable_checkpoint(
-                &config.rpc_url,
-                expected_chain_id,
-                config.allow_unfinalized_devnet,
-            )?;
-            if block_number <= before.block_number {
-                let canonical = parse_checkpoint(
-                    &rpc_block(&config.rpc_url, &format!("0x{block_number:x}"))?,
-                    before.chain_id,
-                    before.source,
-                )?;
-                if canonical.block_hash != block_hash {
-                    return Err(CloseFundingPublisherError::Evidence(format!(
-                        "transaction {transaction_hash} receipt block is noncanonical"
-                    )));
-                }
-                before
-                    .covers_receipt(block_number, block_hash)
-                    .map_err(CloseFundingPublisherError::Evidence)?;
-                let second = rpc_receipt(&config.rpc_url, transaction_hash)?.ok_or_else(|| {
-                    CloseFundingPublisherError::Evidence(
-                        "receipt disappeared during finalized read-back".into(),
-                    )
-                })?;
-                if !stable_receipt_fields(&receipt, &second) {
-                    return Err(CloseFundingPublisherError::Evidence(
-                        "receipt changed during finalized read-back".into(),
-                    ));
-                }
-                revalidate_checkpoint(&config.rpc_url, &before)?;
-                let after = read_durable_checkpoint(
-                    &config.rpc_url,
-                    before.chain_id,
-                    config.allow_unfinalized_devnet,
-                )?;
-                checkpoint_advances(&before, &after)
-                    .map_err(CloseFundingPublisherError::Evidence)?;
-                after
-                    .covers_receipt(block_number, block_hash)
-                    .map_err(CloseFundingPublisherError::Evidence)?;
-                return Ok((
-                    receipt,
-                    FinalizedReceipt {
-                        transaction_hash: transaction_hash.to_ascii_lowercase(),
-                        block_hash: block_hash_text,
-                        block_number,
-                        finalized_checkpoint: after,
-                    },
-                ));
-            }
-        }
-        if started.elapsed() >= config.finality_timeout {
-            return Err(CloseFundingPublisherError::Timeout(format!(
-                "transaction {transaction_hash} is not canonical-finalized after {}s; exact raw transaction remains in the WAL",
-                config.finality_timeout.as_secs()
-            )));
-        }
-        std::thread::sleep(Duration::from_secs(6));
-    }
+    let inclusion = l1_publisher_common::wait_for_finalized_inclusion(
+        &config.rpc_url,
+        expected_chain_id,
+        config.allow_unfinalized_devnet,
+        config.finality_timeout,
+        transaction_hash,
+        signer,
+        target,
+        true,
+        MAX_RPC_JSON_BYTES,
+    )?;
+    Ok((
+        inclusion.receipt,
+        FinalizedReceipt {
+            transaction_hash: inclusion.transaction_hash,
+            block_hash: inclusion.block_hash,
+            block_number: inclusion.block_number,
+            finalized_checkpoint: inclusion.finalized_checkpoint,
+        },
+    ))
 }
 
 fn topic_matches_word(topic: &str, expected: &str) -> std::result::Result<bool, String> {
@@ -4303,15 +3794,12 @@ fn confirm_or_revalidate_step(
 }
 
 fn write_journal(path: &Path, journal: &PublicationJournal) -> Result<()> {
-    let bytes = serde_json::to_vec_pretty(journal).map_err(|error| {
-        CloseFundingPublisherError::Journal(format!("serialize close-funding WAL: {error}"))
-    })?;
-    if bytes.len() as u64 > MAX_JOURNAL_BYTES {
-        return Err(CloseFundingPublisherError::Journal(format!(
-            "close-funding WAL exceeds {MAX_JOURNAL_BYTES} bytes"
-        )));
-    }
-    atomic_write_private(path, &bytes)
+    Ok(write_json_private(
+        path,
+        journal,
+        MAX_JOURNAL_BYTES,
+        "close-funding WAL",
+    )?)
 }
 
 fn validate_binding_digest(binding: &PublicationBinding) -> std::result::Result<(), String> {

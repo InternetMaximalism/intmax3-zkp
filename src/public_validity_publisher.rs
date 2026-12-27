@@ -10,13 +10,11 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     fs::{self, OpenOptions},
-    io::{Read as _, Write as _},
     path::{Path, PathBuf},
     process::Command,
-    sync::atomic::{AtomicU64, Ordering},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
 #[cfg(unix)]
@@ -26,20 +24,13 @@ use std::os::{
 };
 
 use num_bigint::BigUint;
+#[cfg(test)]
 use plonky2::field::goldilocks_field::GoldilocksField;
 use plonky2_mle::{
-    compact_v2::{decode_compact_v2, encode_compact_v2},
-    fixture_v2::{
-        MLE_VERIFIER_FIXTURE_SCHEMA_V2, MleProofV2Fixture, MleVerifierV2Fixture,
-        SOLIDITY_MLE_PROOF_ENCODING_V2, SOLIDITY_MLE_VERIFICATION_CONFIG_ENCODING_V2,
-        derive_whir_deployment_profile_v2, proof_encoding_size_upper_bound_v2,
-        solidity_abi_encode_mle_proof_v2, solidity_abi_encode_verification_config_v2,
-    },
+    fixture_v2::MLE_VERIFIER_FIXTURE_SCHEMA_V2,
     protocol_schema_v2::{
-        CIRCUIT_DIGEST_LENGTH_V2, COMPACT_LAYOUT_HASH_V2, COMPACT_MAGIC_V2,
-        MAX_COMPACT_PROOF_BYTES_V2, MAX_WHIR_HINT_BYTES_V2, MAX_WHIR_NARG_BYTES_V2,
-        MLE_PROOF_ABI_SIGNATURE_V2, MLE_PROOF_LAYOUT_HASH_V2, MLE_PROTOCOL_VERSION_CURRENT,
-        SCHEMA_VERSION_CURRENT,
+        COMPACT_LAYOUT_HASH_V2, COMPACT_MAGIC_V2, MLE_PROOF_ABI_SIGNATURE_V2,
+        MLE_PROOF_LAYOUT_HASH_V2, MLE_PROTOCOL_VERSION_CURRENT,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -49,7 +40,7 @@ use sha2::{Digest as _, Sha256};
 use crate::{
     common::channel::deployment_digest,
     ethereum_types::{address::Address, bytes32::Bytes32, u32limb_trait::U32LimbTrait as _},
-    l1_finality::{ANVIL_CHAIN_ID, L1FinalitySource, L1FinalizedCheckpoint},
+    l1_finality::{ANVIL_CHAIN_ID, L1FinalizedCheckpoint},
     l1_signer_reservation::SignerReservation,
     proof_da::{
         DecodedBlobTransaction, ValidatedBlobSidecars, submitted_id_from_receipt,
@@ -85,7 +76,6 @@ const FRAUD_PROOF_SIGNATURE: &str =
     "fraudProof(uint256,bytes32,(uint64,bytes32,bytes32,uint64,bytes32,bytes32,address),bytes)";
 const ANVIL_PUBLIC_DEV_KEY: &str =
     "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
-static PRIVATE_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, thiserror::Error)]
 pub enum PublicValidityPublisherError {
@@ -107,16 +97,28 @@ pub enum PublicValidityPublisherError {
 
 type Result<T> = std::result::Result<T, PublicValidityPublisherError>;
 
-use crate::l1_publisher_common::{
-    self, account_nonce, cast_output, checked_output, checkpoint_advances,
-    claim_signer_reservation, generated_hex, inspect_private_file, keccak_hex, log_topic,
-    log_topics, normalize_hex, quantity_biguint, quantity_u64, receipt_logs, receipt_quantity,
-    receipt_status, release_exact_signer_reservation, release_signer_reservation, rpc_chain_id,
-    same_hex, sha256_hex, stable_receipt_fields, stable_transaction_fields, validate_account_name,
+use crate::{
+    l1_abi_json::{self, AbiField, AbiJsonDialect, AbiKind, bytes32, uint},
+    l1_publisher_common::{
+        self, ValidatedMleV2Artifact, atomic_write_private, call_view_at, call_view_at_tag,
+        canonical_json, cast_output, checked_output, checkpoint_advances, claim_signer_reservation,
+        decode_abi_word, generated_hex, inspect_private_file, keccak_hex, log_topic, log_topics,
+        normalize_hex, parse_checkpoint, quantity_biguint, quantity_u64, read_bounded_nofollow,
+        receipt_logs, receipt_status, release_exact_signer_reservation, release_signer_reservation,
+        rpc_chain_id, same_hex, sha256_hex, stable_transaction_fields, validate_account_name,
+        validate_compact_mle_v2_fixture, view_bool_at, view_bytes32_at, write_json_private,
+    },
 };
 #[cfg(test)]
 use std::process::Stdio;
 
+#[cfg(test)]
+use crate::l1_finality::L1FinalitySource;
+#[cfg(test)]
+use std::io::Write as _;
+
+#[cfg(test)]
+use crate::l1_publisher_common::stable_receipt_fields;
 #[cfg(test)]
 use crate::l1_signer_reservation;
 
@@ -249,16 +251,6 @@ struct PreparedEnvelope {
     expected_pending_chains: String,
     vpis: Value,
     binding_digest: String,
-}
-
-#[derive(Clone, Debug)]
-struct ValidatedMleV2Artifact {
-    compact_proof: Vec<u8>,
-    verification_config_digest: String,
-    circuit_config_digest: String,
-    whir_parameters_digest: String,
-    whir_protocol_id: String,
-    whir_session_id: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -424,34 +416,49 @@ struct AdoptedFinalization {
     confirmation: FinalizedReceipt,
 }
 
-#[derive(Clone, Debug)]
-enum AbiKind {
-    Uint(usize),
-    Address,
-    FixedBytes(usize),
-    Bytes,
-    Tuple(Vec<AbiField>),
-    DynamicArray(Box<AbiKind>),
+/// Validity public inputs are serialized in snake_case by the Rust producer, and exported
+/// sumcheck rounds are bare arrays where Solidity wraps each in a one-field `RoundPoly { evals }`.
+const ABI_JSON_DIALECT: AbiJsonDialect = AbiJsonDialect {
+    canonical_uint_only: false,
+    field_alias: |name| match name {
+        "initialBlockNumber" => Some("initial_block_number"),
+        "initialBlockChain" => Some("initial_block_chain"),
+        "initialExtCommitment" => Some("initial_ext_commitment"),
+        "finalBlockNumber" => Some("final_block_number"),
+        "finalBlockChain" => Some("final_block_chain"),
+        "finalExtCommitment" => Some("final_ext_commitment"),
+        _ => None,
+    },
+    evals_tuple_as_array: true,
+};
+
+fn json_member<'a>(
+    value: &'a Value,
+    field: &AbiField,
+    path: &str,
+) -> std::result::Result<&'a Value, String> {
+    l1_abi_json::json_member(value, field, path, &ABI_JSON_DIALECT)
 }
 
-#[derive(Clone, Debug)]
-struct AbiField {
-    name: &'static str,
-    kind: AbiKind,
+fn parse_uint_value(
+    value: &Value,
+    bits: usize,
+    path: &str,
+) -> std::result::Result<BigUint, String> {
+    l1_abi_json::parse_uint_value(value, bits, path, &ABI_JSON_DIALECT)
 }
 
-impl AbiField {
-    fn new(name: &'static str, kind: AbiKind) -> Self {
-        Self { name, kind }
-    }
+fn encode_sequence<'a>(
+    values: impl IntoIterator<Item = (&'a AbiKind, &'a Value, String)>,
+) -> std::result::Result<Vec<u8>, String> {
+    l1_abi_json::encode_sequence(values, &ABI_JSON_DIALECT)
 }
 
-fn uint(name: &'static str, bits: usize) -> AbiField {
-    AbiField::new(name, AbiKind::Uint(bits))
-}
-
-fn bytes32(name: &'static str) -> AbiField {
-    AbiField::new(name, AbiKind::FixedBytes(32))
+fn encode_function(
+    name: &str,
+    args: &[(&AbiKind, &Value, &str)],
+) -> std::result::Result<String, String> {
+    l1_abi_json::encode_function(name, args, &ABI_JSON_DIALECT)
 }
 
 fn vpis_fields() -> Vec<AbiField> {
@@ -475,103 +482,6 @@ fn post_sub_block_kind() -> AbiKind {
     ])
 }
 
-impl AbiKind {
-    fn signature(&self) -> String {
-        match self {
-            Self::Uint(bits) => format!("uint{bits}"),
-            Self::Address => "address".into(),
-            Self::FixedBytes(size) => format!("bytes{size}"),
-            Self::Bytes => "bytes".into(),
-            Self::Tuple(fields) => format!(
-                "({})",
-                fields
-                    .iter()
-                    .map(|field| field.kind.signature())
-                    .collect::<Vec<_>>()
-                    .join(",")
-            ),
-            Self::DynamicArray(element) => format!("{}[]", element.signature()),
-        }
-    }
-
-    fn is_dynamic(&self) -> bool {
-        match self {
-            Self::Bytes | Self::DynamicArray(_) => true,
-            Self::Tuple(fields) => fields.iter().any(|field| field.kind.is_dynamic()),
-            Self::Uint(_) | Self::Address | Self::FixedBytes(_) => false,
-        }
-    }
-
-    fn static_size(&self) -> std::result::Result<usize, String> {
-        if self.is_dynamic() {
-            return Err("dynamic ABI value has no static size".into());
-        }
-        match self {
-            Self::Uint(_) | Self::Address | Self::FixedBytes(_) => Ok(32),
-            Self::Tuple(fields) => fields.iter().try_fold(0usize, |total, field| {
-                total
-                    .checked_add(field.kind.static_size()?)
-                    .ok_or_else(|| "ABI static tuple size overflow".to_string())
-            }),
-            Self::Bytes | Self::DynamicArray(_) => unreachable!("checked dynamic above"),
-        }
-    }
-}
-
-fn json_member<'a>(
-    value: &'a Value,
-    field: &AbiField,
-    path: &str,
-) -> std::result::Result<&'a Value, String> {
-    // Validity public inputs are serialized in snake_case by the Rust producer.
-    let alias = match field.name {
-        "initialBlockNumber" => Some("initial_block_number"),
-        "initialBlockChain" => Some("initial_block_chain"),
-        "initialExtCommitment" => Some("initial_ext_commitment"),
-        "finalBlockNumber" => Some("final_block_number"),
-        "finalBlockChain" => Some("final_block_chain"),
-        "finalExtCommitment" => Some("final_ext_commitment"),
-        _ => None,
-    };
-    let object = value
-        .as_object()
-        .ok_or_else(|| format!("{path} must be a JSON object"))?;
-    object
-        .get(field.name)
-        .or_else(|| alias.and_then(|name| object.get(name)))
-        .ok_or_else(|| format!("{path}.{} is missing", field.name))
-}
-
-fn parse_uint_value(
-    value: &Value,
-    bits: usize,
-    path: &str,
-) -> std::result::Result<BigUint, String> {
-    let owned;
-    let text = match value {
-        Value::String(value) => value.as_str(),
-        Value::Number(value) => {
-            owned = value
-                .as_u64()
-                .ok_or_else(|| format!("{path} must be an unsigned integer"))?
-                .to_string();
-            owned.as_str()
-        }
-        _ => return Err(format!("{path} must be an unsigned integer")),
-    };
-    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err(format!(
-            "{path} must be a canonical decimal unsigned integer"
-        ));
-    }
-    let parsed = BigUint::parse_bytes(text.as_bytes(), 10)
-        .ok_or_else(|| format!("{path} is not an unsigned integer"))?;
-    if bits == 0 || bits > 256 || &parsed >= &(BigUint::from(1u8) << bits) {
-        return Err(format!("{path} does not fit uint{bits}"));
-    }
-    Ok(parsed)
-}
-
 fn decode_hex(
     value: &Value,
     exact: Option<usize>,
@@ -583,176 +493,11 @@ fn decode_hex(
     l1_publisher_common::decode_hex(text, exact, path)
 }
 
-fn abi_word_from_usize(value: usize) -> std::result::Result<Vec<u8>, String> {
-    let value = u64::try_from(value).map_err(|_| "ABI length/offset does not fit u64")?;
-    let mut word = vec![0u8; 32];
-    word[24..].copy_from_slice(&value.to_be_bytes());
-    Ok(word)
-}
-
-fn encode_sequence<'a>(
-    values: impl IntoIterator<Item = (&'a AbiKind, &'a Value, String)>,
-) -> std::result::Result<Vec<u8>, String> {
-    let values: Vec<_> = values.into_iter().collect();
-    let head_size = values.iter().try_fold(0usize, |total, (kind, _, _)| {
-        let size = if kind.is_dynamic() {
-            32
-        } else {
-            kind.static_size()?
-        };
-        total
-            .checked_add(size)
-            .ok_or_else(|| "ABI head size overflow".to_string())
-    })?;
-    let mut head = Vec::with_capacity(head_size);
-    let mut tail = Vec::new();
-    for (kind, value, path) in values {
-        if kind.is_dynamic() {
-            head.extend(abi_word_from_usize(
-                head_size
-                    .checked_add(tail.len())
-                    .ok_or_else(|| "ABI offset overflow".to_string())?,
-            )?);
-            tail.extend(encode_value_body(kind, value, &path)?);
-        } else {
-            head.extend(encode_value_body(kind, value, &path)?);
-        }
-    }
-    debug_assert_eq!(head.len(), head_size);
-    head.extend(tail);
-    Ok(head)
-}
-
-fn encode_value_body(
-    kind: &AbiKind,
-    value: &Value,
-    path: &str,
-) -> std::result::Result<Vec<u8>, String> {
-    match kind {
-        AbiKind::Uint(bits) => {
-            let bytes = parse_uint_value(value, *bits, path)?.to_bytes_be();
-            let mut word = vec![0u8; 32];
-            word[32 - bytes.len()..].copy_from_slice(&bytes);
-            Ok(word)
-        }
-        AbiKind::Address => {
-            let bytes = decode_hex(value, Some(20), path)?;
-            if bytes == [0u8; 20] {
-                return Err(format!("{path} must not be the zero address"));
-            }
-            let mut word = vec![0u8; 32];
-            word[12..].copy_from_slice(&bytes);
-            Ok(word)
-        }
-        AbiKind::FixedBytes(size) => {
-            let bytes = decode_hex(value, Some(*size), path)?;
-            let mut word = vec![0u8; 32];
-            word[..*size].copy_from_slice(&bytes);
-            Ok(word)
-        }
-        AbiKind::Bytes => {
-            let bytes = decode_hex(value, None, path)?;
-            let padded = bytes
-                .len()
-                .checked_add(31)
-                .ok_or_else(|| "ABI byte length overflow".to_string())?
-                / 32
-                * 32;
-            let mut encoded = abi_word_from_usize(bytes.len())?;
-            encoded.resize(32 + padded, 0);
-            encoded[32..32 + bytes.len()].copy_from_slice(&bytes);
-            Ok(encoded)
-        }
-        AbiKind::Tuple(fields) => {
-            // Exported sumcheck rounds are arrays directly, while Solidity wraps each one in a
-            // one-field `RoundPoly { evals }` tuple.
-            if let Some(_array) = value.as_array() {
-                if fields.len() == 1 && fields[0].name == "evals" {
-                    return encode_sequence([(&fields[0].kind, value, format!("{path}.evals"))]);
-                }
-            }
-            encode_sequence(
-                fields
-                    .iter()
-                    .map(|field| {
-                        json_member(value, field, path)
-                            .map(|member| (&field.kind, member, format!("{path}.{}", field.name)))
-                    })
-                    .collect::<std::result::Result<Vec<_>, _>>()?,
-            )
-        }
-        AbiKind::DynamicArray(element) => {
-            let array = value
-                .as_array()
-                .ok_or_else(|| format!("{path} must be an array"))?;
-            let mut encoded = abi_word_from_usize(array.len())?;
-            encoded.extend(encode_sequence(array.iter().enumerate().map(
-                |(index, value)| (element.as_ref(), value, format!("{path}[{index}]")),
-            ))?);
-            Ok(encoded)
-        }
-    }
-}
-
-fn encode_function(
-    name: &str,
-    args: &[(&AbiKind, &Value, &str)],
-) -> std::result::Result<String, String> {
-    let signature = format!(
-        "{name}({})",
-        args.iter()
-            .map(|(kind, _, _)| kind.signature())
-            .collect::<Vec<_>>()
-            .join(",")
-    );
-    let selector = keccak_hash::keccak(signature.as_bytes()).0;
-    let mut calldata = selector[..4].to_vec();
-    calldata
-        .extend(encode_sequence(args.iter().map(|(kind, value, path)| {
-            (*kind, *value, (*path).to_string())
-        }))?);
-    Ok(format!("0x{}", hex::encode(calldata)))
-}
-
 fn function_selector(signature: &str) -> String {
     format!(
         "0x{}",
         hex::encode(&keccak_hash::keccak(signature.as_bytes()).0[..4])
     )
-}
-
-fn canonical_json(value: &Value) -> String {
-    match value {
-        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {
-            serde_json::to_string(value).expect("serializing JSON scalar cannot fail")
-        }
-        Value::Array(values) => format!(
-            "[{}]",
-            values
-                .iter()
-                .map(canonical_json)
-                .collect::<Vec<_>>()
-                .join(",")
-        ),
-        Value::Object(object) => {
-            let sorted: BTreeMap<&str, &Value> = object
-                .iter()
-                .map(|(key, value)| (key.as_str(), value))
-                .collect();
-            format!(
-                "{{{}}}",
-                sorted
-                    .iter()
-                    .map(|(key, value)| format!(
-                        "{}:{}",
-                        serde_json::to_string(key).expect("JSON key"),
-                        canonical_json(value)
-                    ))
-                    .collect::<Vec<_>>()
-                    .join(",")
-            )
-        }
-    }
 }
 
 fn validity_signer_reservation(
@@ -901,154 +646,9 @@ fn validated_compact_mle_v2_fixture(
     json: &str,
     vpis: &Value,
 ) -> std::result::Result<ValidatedMleV2Artifact, String> {
-    let fixture = MleVerifierV2Fixture::from_canonical_json(json)
-        .map_err(|error| format!("strict canonical MLE/WHIR v2 fixture: {error}"))?;
-    fixture
-        .config_fixture()
-        .validate_self_consistency()
-        .map_err(|error| format!("self-consistent MLE/WHIR deployment config: {error}"))?;
-    if fixture.schema != MLE_VERIFIER_FIXTURE_SCHEMA_V2
-        || fixture.schema_version != SCHEMA_VERSION_CURRENT
-        || fixture.protocol_version != MLE_PROTOCOL_VERSION_CURRENT
-        || fixture.proof.protocol_version != MLE_PROTOCOL_VERSION_CURRENT
-        || fixture.verification_key.protocol_version != MLE_PROTOCOL_VERSION_CURRENT
-        || fixture.proof_abi_signature != MLE_PROOF_ABI_SIGNATURE_V2
-        || fixture.proof_layout_hash != generated_hex(&MLE_PROOF_LAYOUT_HASH_V2)
-    {
-        return Err("MLE/WHIR v2 fixture schema/protocol/proof-layout identity mismatch".into());
-    }
-
-    let proof = &fixture.proof;
-    let vk = &fixture.verification_key;
-    let config = &fixture.verification_config;
-    let pinned = &fixture.pinned_verifier;
-    let shape = fixture.compact_shape.decode();
-    let expected_gate_round_degree = config
-        .circuit
-        .quotient_degree_factor
-        .checked_add(2)
-        .ok_or_else(|| "MLE/WHIR v2 gate round degree overflow".to_string())?;
-    if shape.circuit_digest_len != CIRCUIT_DIGEST_LENGTH_V2
-        || shape.max_whir_narg_bytes != MAX_WHIR_NARG_BYTES_V2
-        || shape.max_whir_hint_bytes != MAX_WHIR_HINT_BYTES_V2
-        || shape.max_encoded_bytes != MAX_COMPACT_PROOF_BYTES_V2
-        || shape.constituent_width != proof.constituent_width
-        || shape.constituent_width != vk.constituent_width
-        || shape.public_inputs_len != proof.public_inputs.len()
-        || shape.degree_bits != config.circuit.degree_bits
-        || shape.public_inputs_len != config.circuit.num_public_inputs
-        || shape.num_constants != config.circuit.num_constants
-        || shape.num_routed_wires != config.circuit.num_routed_wires
-        || shape.num_wires != config.circuit.num_wires
-        || shape.gate_round_degree != expected_gate_round_degree
-        || config.circuit.num_constants != vk.num_constants
-        || config.circuit.num_routed_wires != vk.num_routed_wires
-        || config.circuit.num_wires != vk.num_wires
-        || config.circuit.num_selectors != vk.num_selectors
-        || config.circuit.num_gate_constraints != vk.num_gate_constraints
-        || config.circuit.quotient_degree_factor != vk.quotient_degree_factor
-        || config.public_input_wire_map != vk.public_input_wire_map
-        || config.k_is != vk.k_is
-        || config.subgroup_gen_powers != vk.subgroup_gen_powers
-        || config.gates != vk.gates
-    {
-        return Err("MLE/WHIR v2 fixture proof/VK/config/compact shape mismatch".into());
-    }
-    if proof.circuit_digest.len() != CIRCUIT_DIGEST_LENGTH_V2
-        || proof.circuit_digest != vk.circuit_digest
-        || pinned.circuit_digest.as_slice() != vk.circuit_digest.as_slice()
-        || proof.preprocessed_root != vk.preprocessed_commitment_root
-        || pinned.preprocessed_commitment_root != vk.preprocessed_commitment_root
-        || pinned.circuit_config_digest != vk.circuit_config_digest
-        || pinned.whir_protocol_id != vk.whir_protocol_id
-        || pinned.whir_session_id != vk.whir_session_id
-    {
-        return Err("MLE/WHIR v2 fixture proof/VK/pinned views disagree".into());
-    }
-    vk.try_decode::<GoldilocksField>()
-        .map_err(|error| format!("canonical MLE/WHIR v2 verification key: {error}"))?;
-
-    let recorded_solidity_abi = fixture
-        .solidity_abi_proof
-        .decode_and_validate(SOLIDITY_MLE_PROOF_ENCODING_V2)
-        .map_err(|error| format!("MLE/WHIR v2 Solidity proof record: {error}"))?;
-    let expected_solidity_abi = solidity_abi_encode_mle_proof_v2(proof)
-        .map_err(|error| format!("canonical MLE/WHIR v2 Solidity proof: {error}"))?;
-    if recorded_solidity_abi != expected_solidity_abi {
-        return Err("MLE/WHIR v2 Solidity proof bytes disagree with the proof object".into());
-    }
-
-    let recorded_config_abi = fixture
-        .solidity_abi_verification_config
-        .decode_and_validate(SOLIDITY_MLE_VERIFICATION_CONFIG_ENCODING_V2)
-        .map_err(|error| format!("MLE/WHIR v2 Solidity config record: {error}"))?;
-    let expected_config_abi = solidity_abi_encode_verification_config_v2(config)
-        .map_err(|error| format!("canonical MLE/WHIR v2 Solidity config: {error}"))?;
-    if recorded_config_abi != expected_config_abi
-        || pinned.verification_config_digest != fixture.solidity_abi_verification_config.keccak256
-    {
-        return Err("MLE/WHIR v2 Solidity config bytes/digest disagree with pinned views".into());
-    }
-
-    let compact_encoding = std::str::from_utf8(&COMPACT_MAGIC_V2)
-        .map_err(|error| format!("generated compact-v2 encoding is not UTF-8: {error}"))?;
-    let compact = fixture
-        .compact_proof
-        .decode_and_validate(compact_encoding)
-        .map_err(|error| format!("MLE/WHIR v2 compact proof record: {error}"))?;
-    if compact.is_empty() || compact.len() > MAX_COMPACT_PROOF_BYTES_V2 {
-        return Err(format!(
-            "MLE/WHIR v2 compact proof length {} is outside 1..={MAX_COMPACT_PROOF_BYTES_V2}",
-            compact.len()
-        ));
-    }
-    let decoded = decode_compact_v2::<GoldilocksField>(&compact, &shape)
-        .map_err(|error| format!("strict MLE/WHIR v2 compact decode: {error}"))?;
-    if MleProofV2Fixture::encode(&decoded) != *proof {
-        return Err("MLE/WHIR v2 compact bytes disagree with the proof object".into());
-    }
-    let reencoded = encode_compact_v2(&decoded, &shape)
-        .map_err(|error| format!("canonical MLE/WHIR v2 compact encode: {error}"))?;
-    if reencoded != compact {
-        return Err("MLE/WHIR v2 compact proof is not canonically encoded".into());
-    }
-
-    let profile = derive_whir_deployment_profile_v2(shape.degree_bits, shape.constituent_width)
-        .map_err(|error| format!("canonical MLE/WHIR v2 profile: {error}"))?;
-    if config.whir != profile.params
-        || vk.whir_protocol_id != generated_hex(&profile.protocol_id)
-        || vk.whir_session_id != generated_hex(&profile.session_id)
-        || pinned.whir_parameters_digest != generated_hex(&profile.parameters_digest)
-    {
-        return Err("MLE/WHIR v2 native WHIR profile or pinned identifiers drifted".into());
-    }
-    let upper_bound = proof_encoding_size_upper_bound_v2(&shape)
-        .map_err(|error| format!("MLE/WHIR v2 size upper bound: {error}"))?;
-    if fixture.size_upper_bound != upper_bound
-        || !upper_bound.fits_whir_blob_caps
-        || !upper_bound.fits_compact_cap
-        || compact.len() > upper_bound.max_compact_bytes
-        || recorded_solidity_abi.len() > upper_bound.max_solidity_abi_bytes
-        || decoded.whir_eval_proof.narg_string.len() != upper_bound.max_whir_transcript_bytes
-        || decoded.whir_eval_proof.hints.len() > upper_bound.max_whir_hint_bytes
-        || fixture.stats.solidity_abi_bytes != recorded_solidity_abi.len()
-        || fixture.stats.solidity_abi_verification_config_bytes != recorded_config_abi.len()
-        || fixture.stats.compact_bytes != compact.len()
-        || fixture.stats.whir_transcript_bytes != decoded.whir_eval_proof.narg_string.len()
-        || fixture.stats.whir_hint_bytes != decoded.whir_eval_proof.hints.len()
-    {
-        return Err("MLE/WHIR v2 proof statistics or resource envelope mismatch".into());
-    }
-
-    validate_public_inputs_hash(&proof.public_inputs, vpis)?;
-    Ok(ValidatedMleV2Artifact {
-        compact_proof: compact,
-        verification_config_digest: pinned.verification_config_digest.clone(),
-        circuit_config_digest: pinned.circuit_config_digest.clone(),
-        whir_parameters_digest: pinned.whir_parameters_digest.clone(),
-        whir_protocol_id: pinned.whir_protocol_id.clone(),
-        whir_session_id: pinned.whir_session_id.clone(),
-    })
+    let artifact = validate_compact_mle_v2_fixture(json, None)?;
+    validate_public_inputs_hash(&artifact.public_inputs, vpis)?;
+    Ok(artifact)
 }
 
 /// The block hash chain after `block`, exactly as `IntmaxRollup._postBlock` computes it when the
@@ -2079,107 +1679,16 @@ fn read_bounded(path: &Path, maximum: u64, what: &str) -> Result<Vec<u8>> {
             path.display()
         ))
     })?;
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    options.custom_flags(libc::O_NOFOLLOW);
-    let file = options.open(path).map_err(|error| {
-        PublicValidityPublisherError::Journal(format!("open {}: {error}", path.display()))
-    })?;
-    let opened = file.metadata().map_err(|error| {
-        PublicValidityPublisherError::Journal(format!("inspect opened {}: {error}", path.display()))
-    })?;
-    if !opened.is_file() || opened.len() > maximum {
-        return Err(PublicValidityPublisherError::Journal(format!(
-            "opened {what} is not a bounded regular file"
-        )));
-    }
-    let capacity = usize::try_from(maximum.min(8 * 1024 * 1024)).unwrap_or(0);
-    let mut bytes = Vec::with_capacity(capacity);
-    file.take(maximum + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|error| {
-            PublicValidityPublisherError::Journal(format!("read {}: {error}", path.display()))
-        })?;
-    if bytes.len() as u64 > maximum {
-        return Err(PublicValidityPublisherError::Journal(format!(
-            "{what} exceeds {maximum} bytes"
-        )));
-    }
-    Ok(bytes)
-}
-
-fn atomic_write_private(path: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent).map_err(|error| {
-        PublicValidityPublisherError::Journal(format!("create {}: {error}", parent.display()))
-    })?;
-    if let Some(metadata) = inspect_private_file(path, u64::MAX)? {
-        if metadata.file_type().is_symlink() {
-            unreachable!("inspect_private_file rejects symlinks")
-        }
-    }
-    let filename = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| {
-            PublicValidityPublisherError::Journal(format!(
-                "{} has no UTF-8 filename",
-                path.display()
-            ))
-        })?;
-    let temporary = parent.join(format!(
-        ".{filename}.tmp.{}.{}.{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos(),
-        PRIVATE_TEMP_ID.fetch_add(1, Ordering::Relaxed)
-    ));
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    options.mode(0o600);
-    let mut file = options.open(&temporary).map_err(|error| {
-        PublicValidityPublisherError::Journal(format!(
-            "create private temporary {}: {error}",
-            temporary.display()
-        ))
-    })?;
-    let write_result = (|| -> std::io::Result<()> {
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&temporary, path)?;
-        #[cfg(unix)]
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-        let directory = fs::File::open(parent)?;
-        directory.sync_all()
-    })();
-    if let Err(error) = write_result {
-        return Err(PublicValidityPublisherError::Journal(format!(
-            "durably replace {}: {error}; temporary file retained at {}",
-            path.display(),
-            temporary.display()
-        )));
-    }
-    Ok(())
+    read_bounded_nofollow(path, maximum, what).map_err(PublicValidityPublisherError::Journal)
 }
 
 fn write_journal(path: &Path, journal: &PublicationJournal) -> Result<()> {
-    let bytes = serde_json::to_vec_pretty(journal).map_err(|error| {
-        PublicValidityPublisherError::Journal(format!("serialize journal: {error}"))
-    })?;
-    if bytes.len() as u64 > MAX_JOURNAL_BYTES {
-        return Err(PublicValidityPublisherError::Journal(format!(
-            "journal would exceed {MAX_JOURNAL_BYTES} bytes"
-        )));
-    }
-    atomic_write_private(path, &bytes)
+    Ok(write_json_private(
+        path,
+        journal,
+        MAX_JOURNAL_BYTES,
+        "journal",
+    )?)
 }
 
 fn proof_payload_path(journal_path: &Path) -> Result<PathBuf> {
@@ -2297,71 +1806,17 @@ fn rpc_block(rpc: &str, tag: &str) -> Result<Value> {
     )?)
 }
 
-fn parse_checkpoint(
-    block: &Value,
-    chain_id: u64,
-    source: L1FinalitySource,
-) -> Result<L1FinalizedCheckpoint> {
-    let number = decoded_string(block, "number")
-        .and_then(|value| quantity_u64(value, "block number"))
-        .map_err(PublicValidityPublisherError::Evidence)?;
-    let block_hash = normalize_hex(
-        decoded_string(block, "hash").map_err(PublicValidityPublisherError::Evidence)?,
-        32,
-        "block hash",
-    )
-    .map_err(PublicValidityPublisherError::Evidence)?
-    .parse::<Bytes32>()
-    .map_err(|error| {
-        PublicValidityPublisherError::Evidence(format!("parse block hash: {error}"))
-    })?;
-    let parent_hash = normalize_hex(
-        decoded_string(block, "parentHash").map_err(PublicValidityPublisherError::Evidence)?,
-        32,
-        "block parentHash",
-    )
-    .map_err(PublicValidityPublisherError::Evidence)?
-    .parse::<Bytes32>()
-    .map_err(|error| {
-        PublicValidityPublisherError::Evidence(format!("parse block parent hash: {error}"))
-    })?;
-    let checkpoint = L1FinalizedCheckpoint {
-        chain_id,
-        block_number: number,
-        block_hash,
-        parent_hash,
-        source,
-    };
-    checkpoint
-        .validate()
-        .map_err(PublicValidityPublisherError::Evidence)?;
-    Ok(checkpoint)
-}
-
 fn read_durable_checkpoint(
     rpc: &str,
     chain_id: u64,
     allow_unfinalized_devnet: bool,
 ) -> Result<L1FinalizedCheckpoint> {
-    let observed = rpc_chain_id(rpc)?;
-    if observed != chain_id {
-        return Err(PublicValidityPublisherError::Evidence(format!(
-            "RPC chain id changed from {chain_id} to {observed}"
-        )));
-    }
-    match rpc_block(rpc, "finalized")
-        .and_then(|block| parse_checkpoint(&block, chain_id, L1FinalitySource::RpcFinalized))
-    {
-        Ok(checkpoint) => Ok(checkpoint),
-        Err(_finalized_error) if chain_id == ANVIL_CHAIN_ID && allow_unfinalized_devnet => {
-            rpc_block(rpc, "latest").and_then(|block| {
-                parse_checkpoint(&block, chain_id, L1FinalitySource::DevnetLatest)
-            })
-        }
-        Err(finalized_error) => Err(PublicValidityPublisherError::Evidence(format!(
-            "RPC cannot provide a valid finalized head: {finalized_error}"
-        ))),
-    }
+    Ok(l1_publisher_common::read_durable_checkpoint(
+        rpc,
+        chain_id,
+        allow_unfinalized_devnet,
+        MAX_RPC_JSON_BYTES,
+    )?)
 }
 
 fn validate_deployment_checkpoint_window(
@@ -2375,25 +1830,11 @@ fn validate_deployment_checkpoint_window(
 }
 
 fn revalidate_checkpoint(rpc: &str, checkpoint: &L1FinalizedCheckpoint) -> Result<()> {
-    checkpoint
-        .validate()
-        .map_err(PublicValidityPublisherError::Evidence)?;
-    let tag = format!("0x{:x}", checkpoint.block_number);
-    let canonical = parse_checkpoint(
-        &rpc_block(rpc, &tag)?,
-        checkpoint.chain_id,
-        checkpoint.source,
-    )?;
-    if canonical.block_hash != checkpoint.block_hash
-        || canonical.parent_hash != checkpoint.parent_hash
-        || canonical.block_number != checkpoint.block_number
-    {
-        return Err(PublicValidityPublisherError::Evidence(format!(
-            "stored durable checkpoint {} was reorged",
-            checkpoint.block_number
-        )));
-    }
-    Ok(())
+    Ok(l1_publisher_common::revalidate_checkpoint(
+        rpc,
+        checkpoint,
+        MAX_RPC_JSON_BYTES,
+    )?)
 }
 
 fn rpc_receipt(rpc: &str, transaction_hash: &str) -> Result<Option<Value>> {
@@ -2404,49 +1845,7 @@ fn rpc_receipt(rpc: &str, transaction_hash: &str) -> Result<Option<Value>> {
     )?)
 }
 
-fn validate_receipt_location(
-    receipt: &Value,
-    transaction_hash: &str,
-    signer: Option<&str>,
-    target: Option<&str>,
-    require_success: bool,
-) -> Result<(String, Bytes32, u64)> {
-    let success = receipt_status(receipt).map_err(PublicValidityPublisherError::Evidence)?;
-    if require_success && !success {
-        return Err(PublicValidityPublisherError::Evidence(format!(
-            "transaction {transaction_hash} reverted"
-        )));
-    }
-    let mut expected_fields = vec![("transactionHash", transaction_hash)];
-    if let Some(signer) = signer {
-        expected_fields.push(("from", signer));
-    }
-    if let Some(target) = target {
-        expected_fields.push(("to", target));
-    }
-    for (field, expected) in expected_fields {
-        let actual =
-            decoded_string(receipt, field).map_err(PublicValidityPublisherError::Evidence)?;
-        if !same_hex(actual, expected) {
-            return Err(PublicValidityPublisherError::Evidence(format!(
-                "receipt {field} differs from signed transaction"
-            )));
-        }
-    }
-    let block_hash_text = normalize_hex(
-        decoded_string(receipt, "blockHash").map_err(PublicValidityPublisherError::Evidence)?,
-        32,
-        "receipt blockHash",
-    )
-    .map_err(PublicValidityPublisherError::Evidence)?;
-    let block_hash = block_hash_text.parse::<Bytes32>().map_err(|error| {
-        PublicValidityPublisherError::Evidence(format!("parse receipt blockHash: {error}"))
-    })?;
-    let block_number =
-        receipt_quantity(receipt, "blockNumber").map_err(PublicValidityPublisherError::Evidence)?;
-    Ok((block_hash_text, block_hash, block_number))
-}
-
+#[allow(clippy::too_many_arguments)]
 fn wait_for_finalized_receipt_with_identity(
     rpc: &str,
     chain_id: u64,
@@ -2457,79 +1856,26 @@ fn wait_for_finalized_receipt_with_identity(
     target: Option<&str>,
     require_success: bool,
 ) -> Result<(Value, FinalizedReceipt)> {
-    let started = Instant::now();
-    loop {
-        if let Some(receipt) = rpc_receipt(rpc, transaction_hash)? {
-            let (block_hash_text, block_hash, block_number) = validate_receipt_location(
-                &receipt,
-                transaction_hash,
-                signer,
-                target,
-                require_success,
-            )?;
-            let durable_before = read_durable_checkpoint(rpc, chain_id, allow_unfinalized_devnet)?;
-            if block_number <= durable_before.block_number {
-                let tag = format!("0x{block_number:x}");
-                let canonical =
-                    parse_checkpoint(&rpc_block(rpc, &tag)?, chain_id, durable_before.source)?;
-                if canonical.block_number != block_number || canonical.block_hash != block_hash {
-                    return Err(PublicValidityPublisherError::Evidence(format!(
-                        "transaction {transaction_hash} receipt block is not canonical"
-                    )));
-                }
-                durable_before
-                    .covers_receipt(block_number, block_hash)
-                    .map_err(PublicValidityPublisherError::Evidence)?;
-                let second = rpc_receipt(rpc, transaction_hash)?.ok_or_else(|| {
-                    PublicValidityPublisherError::Evidence(
-                        "receipt disappeared during final read-back".into(),
-                    )
-                })?;
-                if !stable_receipt_fields(&receipt, &second) {
-                    return Err(PublicValidityPublisherError::Evidence(
-                        "receipt changed during final read-back".into(),
-                    ));
-                }
-                revalidate_checkpoint(rpc, &durable_before)?;
-                let durable_after =
-                    read_durable_checkpoint(rpc, chain_id, allow_unfinalized_devnet)?;
-                checkpoint_advances(&durable_before, &durable_after)
-                    .map_err(PublicValidityPublisherError::Evidence)?;
-                durable_after
-                    .covers_receipt(block_number, block_hash)
-                    .map_err(PublicValidityPublisherError::Evidence)?;
-                revalidate_checkpoint(rpc, &durable_after)?;
-                let canonical_after = parse_checkpoint(
-                    &rpc_block(rpc, &format!("0x{block_number:x}"))?,
-                    chain_id,
-                    durable_after.source,
-                )?;
-                if canonical_after.block_number != block_number
-                    || canonical_after.block_hash != block_hash
-                {
-                    return Err(PublicValidityPublisherError::Evidence(format!(
-                        "transaction {transaction_hash} receipt block changed during durable-head read-back"
-                    )));
-                }
-                return Ok((
-                    receipt,
-                    FinalizedReceipt {
-                        transaction_hash: transaction_hash.to_ascii_lowercase(),
-                        block_hash: block_hash_text,
-                        block_number,
-                        finalized_checkpoint: durable_after,
-                    },
-                ));
-            }
-        }
-        if started.elapsed() >= timeout {
-            return Err(PublicValidityPublisherError::Timeout(format!(
-                "transaction {transaction_hash} is not covered by a canonical durable head after {}s; exact raw transaction remains journaled",
-                timeout.as_secs()
-            )));
-        }
-        std::thread::sleep(Duration::from_secs(6));
-    }
+    let inclusion = l1_publisher_common::wait_for_finalized_inclusion(
+        rpc,
+        chain_id,
+        allow_unfinalized_devnet,
+        timeout,
+        transaction_hash,
+        signer,
+        target,
+        require_success,
+        MAX_RPC_JSON_BYTES,
+    )?;
+    Ok((
+        inclusion.receipt,
+        FinalizedReceipt {
+            transaction_hash: inclusion.transaction_hash,
+            block_hash: inclusion.block_hash,
+            block_number: inclusion.block_number,
+            finalized_checkpoint: inclusion.finalized_checkpoint,
+        },
+    ))
 }
 
 fn wait_for_finalized_receipt(
@@ -2551,14 +1897,6 @@ fn wait_for_finalized_receipt(
         Some(target),
         true,
     )
-}
-
-fn transaction_known(rpc: &str, transaction_hash: &str) -> Result<bool> {
-    Ok(l1_publisher_common::transaction_known(
-        rpc,
-        transaction_hash,
-        MAX_RPC_JSON_BYTES,
-    )?)
 }
 
 fn rpc_transaction(rpc: &str, transaction_hash: &str) -> Result<Option<Value>> {
@@ -2675,60 +2013,29 @@ fn validate_semantic_transaction(
     Ok(())
 }
 
+#[cfg(test)]
 fn exact_publish_needed(
     transaction_is_known: bool,
     current_nonce: u64,
     step: &RawTransactionStep,
 ) -> Result<bool> {
-    if transaction_is_known {
-        return Ok(false);
-    }
-    if current_nonce > step.nonce {
-        return Err(PublicValidityPublisherError::Conflict(format!(
-            "signer nonce {} was consumed while exact transaction {} is unknown; refusing a sibling replacement",
-            step.nonce, step.transaction_hash
-        )));
-    }
-    if current_nonce < step.nonce {
-        return Err(PublicValidityPublisherError::Conflict(format!(
-            "signed transaction nonce {} is ahead of signer latest nonce {current_nonce}; an earlier operation is missing",
-            step.nonce
-        )));
-    }
-    Ok(true)
+    Ok(l1_publisher_common::exact_publish_needed(
+        transaction_is_known,
+        current_nonce,
+        step.nonce,
+        &step.transaction_hash,
+    )?)
 }
 
 fn publish_exact_raw(rpc: &str, signer: &str, step: &RawTransactionStep) -> Result<()> {
-    let transaction_is_known = transaction_known(rpc, &step.transaction_hash)?
-        || rpc_receipt(rpc, &step.transaction_hash)?.is_some();
-    let current_nonce = if transaction_is_known {
-        step.nonce
-    } else {
-        account_nonce(rpc, signer)?
-    };
-    if !exact_publish_needed(transaction_is_known, current_nonce, step)? {
-        return Ok(());
-    }
-    // On stdin, not argv: a blob transaction is far over Linux's 131,071-byte argument limit.
-    let published =
-        match crate::l1_raw_transaction::send_raw_transaction(rpc, &step.raw_signed_transaction) {
-            Ok(published) => published,
-            Err(error) => {
-                if transaction_known(rpc, &step.transaction_hash)? {
-                    return Ok(());
-                }
-                return Err(PublicValidityPublisherError::Command(format!(
-                    "publish exact raw transaction failed after durable journaling: {error}"
-                )));
-            }
-        };
-    if !same_hex(&published, &step.transaction_hash) {
-        return Err(PublicValidityPublisherError::Evidence(format!(
-            "RPC reported transaction {published}, expected {}",
-            step.transaction_hash
-        )));
-    }
-    Ok(())
+    Ok(l1_publisher_common::publish_exact_raw(
+        rpc,
+        signer,
+        &step.transaction_hash,
+        step.nonce,
+        &step.raw_signed_transaction,
+        MAX_RPC_JSON_BYTES,
+    )?)
 }
 
 fn revalidate_stored_confirmation(
@@ -3061,56 +2368,13 @@ fn validate_finalization_events(
     }
 }
 
-fn call_view_at(
-    rpc: &str,
-    target: &str,
-    signature: &str,
-    args: &[&str],
-    from: Option<&str>,
-    block_number: u64,
-) -> Result<String> {
-    let block = format!("0x{block_number:x}");
-    call_view_at_tag(rpc, target, signature, args, from, &block)
-}
-
-fn call_view_at_tag(
-    rpc: &str,
-    target: &str,
-    signature: &str,
-    args: &[&str],
-    from: Option<&str>,
-    block: &str,
-) -> Result<String> {
-    let mut command = Command::new("cast");
-    command.arg("call").arg(target).arg(signature).args(args);
-    if let Some(from) = from {
-        command.arg("--from").arg(from);
-    }
-    command.args(["--block", &block, "--rpc-url", rpc]);
-    Ok(checked_output(command, signature, 1024 * 1024)?
-        .trim()
-        .to_string())
-}
-
 fn runtime_code_hash_at(rpc: &str, address: &str, block_number: u64) -> Result<String> {
-    let block = format!("0x{block_number:x}");
-    let code = cast_output(
-        &["code", address, "--block", &block, "--rpc-url", rpc],
-        "read deployed runtime code",
+    Ok(l1_publisher_common::runtime_code_hash_at(
+        rpc,
+        address,
+        block_number,
         MAX_RPC_JSON_BYTES,
-    )?;
-    let bytes = decode_hex(
-        &Value::String(code.trim().to_string()),
-        None,
-        "deployed runtime code",
-    )
-    .map_err(PublicValidityPublisherError::Evidence)?;
-    if bytes.is_empty() {
-        return Err(PublicValidityPublisherError::Evidence(format!(
-            "no deployed runtime code at {address}"
-        )));
-    }
-    Ok(keccak_hex(&bytes))
+    )?)
 }
 
 fn validate_deployment_identity(
@@ -3706,66 +2970,24 @@ fn validate_deployment_on_l1(
     Ok(())
 }
 
-fn decode_abi_word(raw: &str, what: &str) -> std::result::Result<Vec<u8>, String> {
-    decode_hex(&Value::String(raw.trim().to_string()), Some(32), what)
-}
-
-fn view_bytes32_at(
-    rpc: &str,
-    target: &str,
-    signature: &str,
-    args: &[&str],
-    block_number: u64,
-) -> Result<String> {
-    let raw = call_view_at(rpc, target, signature, args, None, block_number)?;
-    Ok(format!(
-        "0x{}",
-        hex::encode(
-            decode_abi_word(&raw, signature).map_err(PublicValidityPublisherError::Evidence)?
-        )
-    ))
-}
-
 fn view_address_at(rpc: &str, target: &str, signature: &str, block_number: u64) -> Result<String> {
-    let raw = call_view_at(rpc, target, signature, &[], None, block_number)?;
-    let word = decode_abi_word(&raw, signature).map_err(PublicValidityPublisherError::Evidence)?;
-    if word[..12] != [0u8; 12] || word[12..] == [0u8; 20] {
-        return Err(PublicValidityPublisherError::Evidence(format!(
-            "{signature} returned an invalid address"
-        )));
-    }
-    Ok(format!("0x{}", hex::encode(&word[12..])))
-}
-
-fn view_bool_at(
-    rpc: &str,
-    target: &str,
-    signature: &str,
-    args: &[&str],
-    from: Option<&str>,
-    block_number: u64,
-) -> Result<bool> {
-    let raw = call_view_at(rpc, target, signature, args, from, block_number)?;
-    let word = decode_abi_word(&raw, signature).map_err(PublicValidityPublisherError::Evidence)?;
-    if word[..31] != [0u8; 31] || word[31] > 1 {
-        return Err(PublicValidityPublisherError::Evidence(format!(
-            "{signature} returned a noncanonical bool"
-        )));
-    }
-    Ok(word[31] == 1)
+    Ok(l1_publisher_common::view_address_at(
+        rpc,
+        target,
+        signature,
+        &[],
+        block_number,
+    )?)
 }
 
 fn view_u64_at(rpc: &str, target: &str, signature: &str, block_number: u64) -> Result<u64> {
-    let raw = call_view_at(rpc, target, signature, &[], None, block_number)?;
-    let word = decode_abi_word(&raw, signature).map_err(PublicValidityPublisherError::Evidence)?;
-    if word[..24] != [0u8; 24] {
-        return Err(PublicValidityPublisherError::Evidence(format!(
-            "{signature} does not fit u64"
-        )));
-    }
-    Ok(u64::from_be_bytes(
-        word[24..].try_into().expect("eight bytes"),
-    ))
+    Ok(l1_publisher_common::view_u64_at(
+        rpc,
+        target,
+        signature,
+        &[],
+        block_number,
+    )?)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -4482,7 +3704,7 @@ fn ensure_proof_payload(path: &Path, expected: &[u8]) -> Result<()> {
         }
         return Ok(());
     }
-    atomic_write_private(path, expected)
+    Ok(atomic_write_private(path, expected)?)
 }
 
 /// Publish one candidate-bound API validity envelope to L1.
