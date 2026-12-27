@@ -1988,13 +1988,11 @@ fn verify_balance_state_shared(
         ));
     }
     // SECURITY (H-2, THE EXIT LANE — twin of the B-1b check above): per-slot Regev pk digests are
-    // IMMUTABLE across EVERY supported state transition. A digest is written at exactly three
-    // places, none of them a transition: genesis assembly (`assemble_genesis_state_backed`), a
-    // delegate join (`channel_member::join_delegate`, which binds the JOINER'S OWN
-    // `poseidon_digest()` — see the A-1 finding-1 comment there), and a §Q AddCosigner
-    // (`wallet_core::apply_member_set_update_to_state`, same discipline plus the delegate-region
-    // shift). None of those is dispatched through a `*UpdateWitness::verify`, so freezing the
-    // field here costs the legitimate writers nothing.
+    // IMMUTABLE across EVERY supported state transition. A digest is written at exactly two
+    // places, neither of them a transition: genesis assembly (`assemble_genesis_state_backed`) and
+    // a delegate join (`channel_member::join_delegate`, which binds the JOINER'S OWN
+    // `poseidon_digest()` — see the A-1 finding-1 comment there). Neither is dispatched through a
+    // `*UpdateWitness::verify`, so freezing the field here costs the legitimate writers nothing.
     //
     // What it stops: `ensure_slot_unchanged` / `ensure_row_unchanged_except` compare only
     // CIPHERTEXTS, `BalanceState::validate()` constrains only PADDING digests, and

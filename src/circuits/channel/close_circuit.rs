@@ -1591,72 +1591,7 @@ pub mod test_fixture {
         .with_computed_digest()
     }
 
-    pub(crate) fn close_witness_for(state: ChannelState) -> ChannelCloseWitness {
-        let close_tx = CloseWithdrawal {
-            channel_id: state.channel_id,
-            final_channel_state_digest: state.digest,
-            final_balance_state_h1: state.balance_state.h1(),
-            intmax_state_root: state.channel_fund.intmax_state_root,
-            burn_tx_hash: Bytes32::default(),
-            burn_amount: state.channel_fund.amounts[0],
-            zkp: vec![1, 2, 3],
-        };
-        let close_intent = CloseIntent::new(&state, &close_tx).unwrap();
-        ChannelCloseWitness {
-            final_channel_state: state,
-            close_tx,
-            close_intent,
-        }
-    }
-
-    /// Build a full close witness for `member_count` ACTIVE members: the final state, a REAL
-    /// genesis balance proof (settled_tx_chain = 0), and a REAL `FalconAggCircuit` proof over
-    /// the member Falcon signatures. Consumed by `generate_close_fixture` AND the in-tree tests.
-    pub fn build_close_full_witness_n(member_count: usize) -> ChannelCloseFullWitness<F, C, D> {
-        let fx = fixture();
-        let state = final_state_n(member_count, Bytes32::default());
-        let digest = state.digest;
-        let close = close_witness_for(state);
-        let mut rng = rand::thread_rng();
-        let final_balance_proof = fx
-            .balance_processor
-            .prove_initial(ChannelId::new(5).unwrap(), Salt::rand(&mut rng))
-            .expect("initial balance proof");
-        let (member_auth, agg_proof) = member_auth_for_digest_n(digest, 0xc105e, member_count);
-        ChannelCloseFullWitness {
-            close,
-            final_balance_proof,
-            member_auth,
-            agg_proof,
-        }
-    }
-
-    /// Multitoken Phase 5b: build a full close witness over a TWO-TOKEN final state for
-    /// `channel_id`, signed by the CALLER-SUPPLIED Falcon keys (slot order).
-    ///
-    /// Used by `generate_close_fixture` (see [`deterministic_falcon_keys`] and the Phase-2/-4
-    /// registration seam documented there). The state is the `final_state_n` shape with a
-    /// multi-token header: `token_registry = [0 (ETH), registry1]`, `token_count = 2`, and
-    /// `channel_fund.amounts = [77, amount1, 0..]` — BOTH the genesis burn leg (`amounts[0]`,
-    /// connected to the `channel_fund_amount` PI) and a nonzero non-genesis per-token settlement
-    /// leg (`amounts[1]`, settled L1-side against the `token_funds_digest` PI accrual) are
-    /// exercised.
-    pub fn build_close_full_witness_two_token(
-        channel_id: u32,
-        sks: &[FalconKeys],
-        registry1: u32,
-        amount1: U256,
-    ) -> ChannelCloseFullWitness<F, C, D> {
-        build_close_full_witness_two_token_with_state_root(
-            channel_id,
-            sks,
-            registry1,
-            amount1,
-            Bytes32::from_u32_slice(&[1, 2, 3, 4, 0, 0, 0, 0]).unwrap(),
-        )
-    }
-
-    /// Same closable two-token state as [`build_close_full_witness_two_token`], but with the
+    /// A closable two-token state with the
     /// channel fund's `intmax_state_root` supplied by the caller. The close circuit copies this
     /// value into the `channel_fund_intmax_state_root` public input; `ChannelSettlementManager`
     /// then requires it to be a state root the Rollup has finalized. The fixture generator passes

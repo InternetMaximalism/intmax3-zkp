@@ -10,8 +10,7 @@ import {FixtureLib} from "../script/FixtureLib.sol";
 ///         V2 compact artifact with the generated schema, protocol, ABI layout, magic, cap, length
 ///         and hash. One test per artifact makes stale/missing files visible by name.
 /// @dev Proof-free `*_config.json` artifacts have their own strict deployment parser and are not
-///      full proofs. The retired member-set-update fixture is intentionally isolated under
-///      `test/data/deprecated` and excluded from the live release manifest.
+///      full proofs. The retired member-set-update fixture no longer exists in the repository.
 contract V2FixtureCompletenessTest is Test {
     function _assertFullV2(string memory relativePath) private view returns (bytes memory compactProof) {
         string memory json = vm.readFile(string.concat(vm.projectRoot(), relativePath));

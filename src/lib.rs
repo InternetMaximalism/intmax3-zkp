@@ -15,11 +15,6 @@ pub mod close_funding;
 pub mod close_funding_publisher;
 pub mod common;
 pub mod constants;
-#[cfg(feature = "deprecated-msu")]
-#[deprecated(
-    note = "direct in-place member-set updates are retired; see doc/tasks/channel-change-msu.md"
-)]
-pub mod deprecated;
 pub mod ethereum_types;
 /// TEST-ONLY: mechanical faithfulness evidence support (Layer M of the ZKP audit plan).
 /// Compiled out of every non-test build; adds no runtime code path.

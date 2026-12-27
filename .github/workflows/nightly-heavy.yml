@@ -132,8 +132,8 @@ jobs:
           # Full proofs whose absence makes close_lifecycle_cli_e2e and two_token_cli_e2e return
           # green without doing anything (see their own skip lists), plus the six proof-free V2
           # configs DeployCloseCli.s.sol actually consumes. Direct member-set update is retired;
-          # its historical V1 artifacts are quarantined under test/data/deprecated and must never
-          # be restored to this production-path preflight.
+          # its historical V1 artifacts were removed and must never be restored to this
+          # production-path preflight.
           missing=0
           for f in close_lifecycle.json close_lifecycle_validity_mle.json close_withdrawal_mle.json \
                    close_intent_mle.json withdrawal_claim_mle.json post_close_claim_mle.json \

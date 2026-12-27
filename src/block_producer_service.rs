@@ -1048,59 +1048,6 @@ impl BlockProducerService {
         ))
     }
 
-    /// Deprecated audit-only implementation; excluded from every default/release build.
-    #[cfg(feature = "deprecated-msu")]
-    #[allow(dead_code, deprecated)]
-    fn post_member_set_update_future(
-        &mut self,
-        request_id: String,
-        signed_state: ChannelState,
-        old_members: Vec<MemberInfo>,
-        new_record: ChannelRecord,
-        new_members: Vec<MemberInfo>,
-    ) -> Result<BlockProducerReceipt, BlockProducerServiceError> {
-        self.ensure_healthy()?;
-        validate_request_id(&request_id)?;
-        let fingerprint = request_fingerprint(
-            "postMemberSetUpdate",
-            &MemberSetUpdateFingerprint {
-                signed_state: &signed_state,
-                old_members: &old_members,
-                new_record: &new_record,
-                new_members: &new_members,
-            },
-        )?;
-        if let Some(receipt) = self.idempotent_receipt(&request_id, fingerprint)? {
-            return Ok(receipt);
-        }
-        for entry in &self.disk.entries {
-            if let ProductionJournalAction::PostMemberSetUpdate {
-                signed_state: accepted,
-                ..
-            } = &entry.action
-            {
-                if accepted.digest == signed_state.digest {
-                    return Err(BlockProducerServiceError::Conflict(format!(
-                        "member-set update state {} was already admitted by request {}",
-                        signed_state.digest, entry.request_id
-                    )));
-                }
-            }
-        }
-        let timestamp = self.next_timestamp()?;
-        self.apply_and_persist(
-            request_id,
-            fingerprint,
-            ProductionJournalAction::PostMemberSetUpdate {
-                signed_state,
-                old_members,
-                new_record,
-                new_members,
-                timestamp,
-            },
-        )
-    }
-
     pub fn post_deposit(
         &mut self,
         request_id: String,

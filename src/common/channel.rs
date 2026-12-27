@@ -1985,30 +1985,6 @@ pub fn channel_balance_leaf_digest(
     )
 }
 
-pub fn user_fund_leaf_digest(
-    channel_id: ChannelId,
-    pk_g: Bytes32,
-    balance_ciphertext: &RegevCiphertext,
-) -> Bytes32 {
-    channel_balance_leaf_digest(channel_id, pk_g, balance_ciphertext)
-}
-
-pub fn merkle_root_from_proof(leaf: Bytes32, proof: &MerkleInclusionProof) -> Bytes32 {
-    let mut current = leaf;
-    let bits = proof.leaf_index.to_u32_vec();
-    for (depth, sibling) in proof.siblings.iter().enumerate() {
-        let limb = bits[bits.len() - 1 - (depth / 32)];
-        let bit = (limb >> (depth % 32)) & 1;
-        let pair = if bit == 0 {
-            [current.to_u32_vec(), sibling.to_u32_vec()].concat()
-        } else {
-            [sibling.to_u32_vec(), current.to_u32_vec()].concat()
-        };
-        current = hash_words(&pair);
-    }
-    current
-}
-
 pub(crate) fn split_u64(value: u64) -> Vec<u32> {
     vec![(value >> 32) as u32, value as u32]
 }
