@@ -338,3 +338,187 @@ pub(crate) fn decode_signed_transaction(
         ))
     })
 }
+
+pub(crate) fn same_hex(left: &str, right: &str) -> bool {
+    left.trim_start_matches("0x")
+        .trim_start_matches("0X")
+        .eq_ignore_ascii_case(right.trim_start_matches("0x").trim_start_matches("0X"))
+}
+
+pub(crate) fn selector(signature: &str) -> String {
+    let digest = keccak_hash::keccak(signature.as_bytes()).0;
+    format!("0x{}", hex::encode(&digest[..4]))
+}
+
+pub(crate) fn decode_hex(
+    value: &str,
+    exact: Option<usize>,
+    path: &str,
+) -> std::result::Result<Vec<u8>, String> {
+    let body = value
+        .strip_prefix("0x")
+        .or_else(|| value.strip_prefix("0X"))
+        .ok_or_else(|| format!("{path} must be 0x-prefixed hex"))?;
+    if body.len() % 2 != 0 || !body.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(format!("{path} is malformed hex"));
+    }
+    let decoded = hex::decode(body).map_err(|error| format!("decode {path}: {error}"))?;
+    if let Some(expected) = exact {
+        if decoded.len() != expected {
+            return Err(format!(
+                "{path} has {} bytes; expected exactly {expected}",
+                decoded.len()
+            ));
+        }
+    }
+    Ok(decoded)
+}
+
+pub(crate) fn normalize_hex(
+    value: &str,
+    bytes: usize,
+    path: &str,
+) -> std::result::Result<String, String> {
+    Ok(format!(
+        "0x{}",
+        hex::encode(decode_hex(value, Some(bytes), path)?)
+    ))
+}
+
+pub(crate) fn decode_abi_word(raw: &str, what: &str) -> std::result::Result<[u8; 32], String> {
+    decode_hex(raw.trim(), Some(32), what)?
+        .try_into()
+        .map_err(|_| format!("{what} is not one ABI word"))
+}
+
+pub(crate) fn value_u64(value: &Value, what: &str) -> std::result::Result<u64, String> {
+    match value {
+        Value::String(value) => quantity_u64(value, what),
+        Value::Number(value) => value.as_u64().ok_or_else(|| format!("{what} is not u64")),
+        _ => Err(format!("{what} is not an unsigned quantity")),
+    }
+}
+
+pub(crate) fn receipt_logs(receipt: &Value) -> std::result::Result<&Vec<Value>, String> {
+    receipt
+        .get("logs")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "receipt has no logs array".into())
+}
+
+pub(crate) fn log_topics(log: &Value) -> std::result::Result<&Vec<Value>, String> {
+    log.get("topics")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "event log has no topics array".into())
+}
+
+pub(crate) fn log_topic(log: &Value, index: usize) -> std::result::Result<&str, String> {
+    log_topics(log)?
+        .get(index)
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("event log has no string topic {index}"))
+}
+
+pub(crate) fn receipt_quantity(receipt: &Value, field: &str) -> std::result::Result<u64, String> {
+    match receipt.get(field) {
+        Some(Value::String(value)) => quantity_u64(value, &format!("receipt {field}")),
+        Some(Value::Number(value)) => value
+            .as_u64()
+            .ok_or_else(|| format!("receipt {field} is not unsigned")),
+        _ => Err(format!("receipt has no numeric {field}")),
+    }
+}
+
+pub(crate) fn receipt_status(receipt: &Value) -> std::result::Result<bool, String> {
+    let status = receipt_quantity(receipt, "status")?;
+    match status {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err("receipt status is neither canonical zero nor one".into()),
+    }
+}
+
+pub(crate) fn stable_receipt_fields(left: &Value, right: &Value) -> bool {
+    [
+        "transactionHash",
+        "blockHash",
+        "blockNumber",
+        "transactionIndex",
+        "status",
+        "from",
+        "to",
+        "logs",
+    ]
+    .iter()
+    .all(|field| left.get(field) == right.get(field))
+}
+
+pub(crate) fn validate_account_name(account: &str) -> std::result::Result<(), String> {
+    if account.is_empty()
+        || account.len() > 128
+        || !account
+            .chars()
+            .next()
+            .is_some_and(|character| character.is_ascii_alphanumeric())
+        || !account.chars().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | '-')
+        })
+    {
+        return Err(
+            "Foundry account must be 1..128 ASCII alphanumeric/._- characters and begin alphanumeric"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn rpc_receipt(
+    rpc: &str,
+    transaction_hash: &str,
+    max_json_bytes: usize,
+) -> Result<Option<Value>> {
+    let mut command = Command::new("cast");
+    command.args([
+        "receipt",
+        transaction_hash,
+        "--json",
+        "--async",
+        "--rpc-url",
+        rpc,
+    ]);
+    let output = command
+        .output()
+        .map_err(|error| L1ToolError::Command(format!("start receipt query: {error}")))?;
+    if !output.status.success() || output.stdout.is_empty() {
+        return Ok(None);
+    }
+    if output.stdout.len() > max_json_bytes {
+        return Err(L1ToolError::Evidence(
+            "receipt JSON exceeds size limit".into(),
+        ));
+    }
+    let value: Value = serde_json::from_slice(&output.stdout)
+        .map_err(|error| L1ToolError::Evidence(format!("parse receipt JSON: {error}")))?;
+    Ok((!value.is_null()).then_some(value))
+}
+
+pub(crate) fn transaction_known(
+    rpc: &str,
+    transaction_hash: &str,
+    max_json_bytes: usize,
+) -> Result<bool> {
+    let output = cast_output(
+        &[
+            "rpc",
+            "eth_getTransactionByHash",
+            transaction_hash,
+            "--rpc-url",
+            rpc,
+        ],
+        "query exact signed transaction",
+        max_json_bytes,
+    )?;
+    let value: Value = serde_json::from_str(output.trim())
+        .map_err(|error| L1ToolError::Evidence(format!("parse transaction lookup: {error}")))?;
+    Ok(!value.is_null())
+}

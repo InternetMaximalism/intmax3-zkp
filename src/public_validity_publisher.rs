@@ -109,9 +109,10 @@ type Result<T> = std::result::Result<T, PublicValidityPublisherError>;
 
 use crate::l1_publisher_common::{
     self, account_nonce, cast_output, checked_output, checkpoint_advances,
-    claim_signer_reservation, generated_hex, inspect_private_file, keccak_hex, quantity_biguint,
-    quantity_u64, release_exact_signer_reservation, release_signer_reservation, rpc_chain_id,
-    sha256_hex, stable_transaction_fields,
+    claim_signer_reservation, generated_hex, inspect_private_file, keccak_hex, log_topic,
+    log_topics, normalize_hex, quantity_biguint, quantity_u64, receipt_logs, receipt_quantity,
+    receipt_status, release_exact_signer_reservation, release_signer_reservation, rpc_chain_id,
+    same_hex, sha256_hex, stable_receipt_fields, stable_transaction_fields, validate_account_name,
 };
 #[cfg(test)]
 use std::process::Stdio;
@@ -579,23 +580,7 @@ fn decode_hex(
     let text = value
         .as_str()
         .ok_or_else(|| format!("{path} must be 0x-prefixed hex"))?;
-    let body = text
-        .strip_prefix("0x")
-        .or_else(|| text.strip_prefix("0X"))
-        .ok_or_else(|| format!("{path} must be 0x-prefixed hex"))?;
-    if body.len() % 2 != 0 || !body.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err(format!("{path} is malformed hex"));
-    }
-    let decoded = hex::decode(body).map_err(|error| format!("decode {path}: {error}"))?;
-    if let Some(expected) = exact {
-        if decoded.len() != expected {
-            return Err(format!(
-                "{path} has {} bytes; expected exactly {expected}",
-                decoded.len()
-            ));
-        }
-    }
-    Ok(decoded)
+    l1_publisher_common::decode_hex(text, exact, path)
 }
 
 fn abi_word_from_usize(value: usize) -> std::result::Result<Vec<u8>, String> {
@@ -803,22 +788,12 @@ fn validity_signer_reservation(
     .map_err(PublicValidityPublisherError::Configuration)
 }
 
-fn normalize_hex(value: &str, bytes: usize, path: &str) -> std::result::Result<String, String> {
-    let decoded = decode_hex(&Value::String(value.to_string()), Some(bytes), path)?;
-    Ok(format!("0x{}", hex::encode(decoded)))
-}
-
 fn validate_nonzero_hex(value: &str, bytes: usize, path: &str) -> std::result::Result<(), String> {
     let decoded = decode_hex(&Value::String(value.to_string()), Some(bytes), path)?;
     if decoded.iter().all(|byte| *byte == 0) {
         return Err(format!("{path} must be nonzero"));
     }
     Ok(())
-}
-
-fn same_hex(left: &str, right: &str) -> bool {
-    left.trim_start_matches("0x")
-        .eq_ignore_ascii_case(right.trim_start_matches("0x"))
 }
 
 fn object_field<'a>(
@@ -846,25 +821,6 @@ fn u64_field(value: &Value, name: &str, path: &str) -> std::result::Result<u64, 
     object_field(value, name, path)?
         .as_u64()
         .ok_or_else(|| format!("{path}.{name} must be a JSON-safe unsigned integer"))
-}
-
-fn validate_account_name(account: &str) -> std::result::Result<(), String> {
-    if account.is_empty()
-        || account.len() > 128
-        || !account
-            .chars()
-            .next()
-            .is_some_and(|character| character.is_ascii_alphanumeric())
-        || !account.chars().all(|character| {
-            character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | '-')
-        })
-    {
-        return Err(
-            "Foundry account must be 1..128 ASCII alphanumeric/._- characters and begin alphanumeric"
-                .into(),
-        );
-    }
-    Ok(())
 }
 
 fn packed_validity_public_inputs(vpis: &Value) -> std::result::Result<Vec<u8>, String> {
@@ -2441,64 +2397,11 @@ fn revalidate_checkpoint(rpc: &str, checkpoint: &L1FinalizedCheckpoint) -> Resul
 }
 
 fn rpc_receipt(rpc: &str, transaction_hash: &str) -> Result<Option<Value>> {
-    let mut command = Command::new("cast");
-    command.args([
-        "receipt",
-        transaction_hash,
-        "--json",
-        "--async",
-        "--rpc-url",
+    Ok(l1_publisher_common::rpc_receipt(
         rpc,
-    ]);
-    let output = command.output().map_err(|error| {
-        PublicValidityPublisherError::Command(format!("start receipt query: {error}"))
-    })?;
-    if !output.status.success() || output.stdout.is_empty() {
-        return Ok(None);
-    }
-    if output.stdout.len() > MAX_RPC_JSON_BYTES {
-        return Err(PublicValidityPublisherError::Evidence(
-            "receipt JSON exceeds size limit".into(),
-        ));
-    }
-    let value: Value = serde_json::from_slice(&output.stdout).map_err(|error| {
-        PublicValidityPublisherError::Evidence(format!("parse receipt: {error}"))
-    })?;
-    Ok((!value.is_null()).then_some(value))
-}
-
-fn receipt_quantity(receipt: &Value, field: &str) -> std::result::Result<u64, String> {
-    match receipt.get(field) {
-        Some(Value::String(value)) => quantity_u64(value, &format!("receipt {field}")),
-        Some(Value::Number(value)) => value
-            .as_u64()
-            .ok_or_else(|| format!("receipt {field} is not unsigned")),
-        _ => Err(format!("receipt has no numeric {field}")),
-    }
-}
-
-fn receipt_status(receipt: &Value) -> std::result::Result<bool, String> {
-    let status = receipt_quantity(receipt, "status")?;
-    match status {
-        0 => Ok(false),
-        1 => Ok(true),
-        _ => Err("receipt status is neither canonical zero nor one".into()),
-    }
-}
-
-fn stable_receipt_fields(left: &Value, right: &Value) -> bool {
-    [
-        "transactionHash",
-        "blockHash",
-        "blockNumber",
-        "transactionIndex",
-        "status",
-        "from",
-        "to",
-        "logs",
-    ]
-    .iter()
-    .all(|field| left.get(field) == right.get(field))
+        transaction_hash,
+        MAX_RPC_JSON_BYTES,
+    )?)
 }
 
 fn validate_receipt_location(
@@ -2651,21 +2554,11 @@ fn wait_for_finalized_receipt(
 }
 
 fn transaction_known(rpc: &str, transaction_hash: &str) -> Result<bool> {
-    let output = cast_output(
-        &[
-            "rpc",
-            "eth_getTransactionByHash",
-            transaction_hash,
-            "--rpc-url",
-            rpc,
-        ],
-        "query signed transaction hash",
+    Ok(l1_publisher_common::transaction_known(
+        rpc,
+        transaction_hash,
         MAX_RPC_JSON_BYTES,
-    )?;
-    let value: Value = serde_json::from_str(output.trim()).map_err(|error| {
-        PublicValidityPublisherError::Evidence(format!("parse transaction lookup: {error}"))
-    })?;
-    Ok(!value.is_null())
+    )?)
 }
 
 fn rpc_transaction(rpc: &str, transaction_hash: &str) -> Result<Option<Value>> {
@@ -2888,26 +2781,6 @@ fn validate_stored_receipt_progress(
         ));
     }
     Ok(())
-}
-
-fn log_topics(log: &Value) -> std::result::Result<&Vec<Value>, String> {
-    log.get("topics")
-        .and_then(Value::as_array)
-        .ok_or_else(|| "event log has no topics array".into())
-}
-
-fn log_topic<'a>(log: &'a Value, index: usize) -> std::result::Result<&'a str, String> {
-    log_topics(log)?
-        .get(index)
-        .and_then(Value::as_str)
-        .ok_or_else(|| format!("event log has no string topic {index}"))
-}
-
-fn receipt_logs(receipt: &Value) -> std::result::Result<&Vec<Value>, String> {
-    receipt
-        .get("logs")
-        .and_then(Value::as_array)
-        .ok_or_else(|| "receipt has no logs array".into())
 }
 
 fn indexed_address_matches(topic: &str, expected: &str) -> std::result::Result<bool, String> {

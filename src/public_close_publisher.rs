@@ -287,9 +287,10 @@ pub enum PublicClosePublisherError {
 type Result<T> = std::result::Result<T, PublicClosePublisherError>;
 
 use crate::l1_publisher_common::{
-    self, checked_output, checkpoint_advances, claim_signer_reservation, generated_hex,
-    inspect_private_file, keccak_hex, release_exact_signer_reservation, release_signer_reservation,
-    sha256_hex,
+    self, checked_output, checkpoint_advances, claim_signer_reservation, decode_hex, generated_hex,
+    inspect_private_file, keccak_hex, log_topic, log_topics, normalize_hex, quantity_biguint,
+    quantity_u64, receipt_logs, receipt_quantity, release_exact_signer_reservation,
+    release_signer_reservation, same_hex, selector, sha256_hex, stable_receipt_fields,
 };
 #[cfg(test)]
 use crate::l1_signer_reservation;
@@ -1178,37 +1179,6 @@ fn parse_uint_value(
     Ok(parsed)
 }
 
-fn decode_hex(
-    value: &str,
-    exact: Option<usize>,
-    path: &str,
-) -> std::result::Result<Vec<u8>, String> {
-    let body = value
-        .strip_prefix("0x")
-        .or_else(|| value.strip_prefix("0X"))
-        .ok_or_else(|| format!("{path} must be 0x-prefixed hex"))?;
-    if body.len() % 2 != 0 || !body.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err(format!("{path} is malformed hex"));
-    }
-    let decoded = hex::decode(body).map_err(|error| format!("decode {path}: {error}"))?;
-    if let Some(expected) = exact {
-        if decoded.len() != expected {
-            return Err(format!(
-                "{path} has {} bytes; expected exactly {expected}",
-                decoded.len()
-            ));
-        }
-    }
-    Ok(decoded)
-}
-
-fn normalize_hex(value: &str, bytes: usize, path: &str) -> std::result::Result<String, String> {
-    Ok(format!(
-        "0x{}",
-        hex::encode(decode_hex(value, Some(bytes), path)?)
-    ))
-}
-
 fn normalize_nonzero_hex(
     value: &str,
     bytes: usize,
@@ -1222,11 +1192,6 @@ fn normalize_nonzero_hex(
         return Err(format!("{path} must be nonzero"));
     }
     Ok(normalized)
-}
-
-fn same_hex(left: &str, right: &str) -> bool {
-    left.trim_start_matches("0x")
-        .eq_ignore_ascii_case(right.trim_start_matches("0x"))
 }
 
 fn abi_word_from_usize(value: usize) -> std::result::Result<Vec<u8>, String> {
@@ -1383,13 +1348,6 @@ fn encode_function(
             (*kind, *value, (*path).to_string())
         }))?);
     Ok(format!("0x{}", hex::encode(calldata)))
-}
-
-fn selector(signature: &str) -> String {
-    format!(
-        "0x{}",
-        hex::encode(&keccak_hash::keccak(signature.as_bytes()).0[..4])
-    )
 }
 
 fn close_signer_reservation(
@@ -3526,15 +3484,7 @@ fn global_signer_lock_path(root: &Path, chain_id: u64, signer: &str) -> Result<P
 }
 
 fn receipt_status(receipt: &Value) -> Result<bool> {
-    let status =
-        receipt_quantity(receipt, "status").map_err(PublicClosePublisherError::Evidence)?;
-    match status {
-        0 => Ok(false),
-        1 => Ok(true),
-        _ => Err(PublicClosePublisherError::Evidence(
-            "receipt status is neither canonical zero nor one".into(),
-        )),
-    }
+    l1_publisher_common::receipt_status(receipt).map_err(PublicClosePublisherError::Evidence)
 }
 
 fn receipt_string<'a>(receipt: &'a Value, field: &str) -> std::result::Result<&'a str, String> {
@@ -3542,50 +3492,6 @@ fn receipt_string<'a>(receipt: &'a Value, field: &str) -> std::result::Result<&'
         .get(field)
         .and_then(Value::as_str)
         .ok_or_else(|| format!("receipt has no string {field}"))
-}
-
-fn quantity_big(value: &str, what: &str) -> std::result::Result<BigUint, String> {
-    let value = value.trim();
-    let (digits, radix) = value
-        .strip_prefix("0x")
-        .or_else(|| value.strip_prefix("0X"))
-        .map_or((value, 10), |body| (body, 16));
-    if digits.is_empty()
-        || (radix == 10 && !digits.bytes().all(|byte| byte.is_ascii_digit()))
-        || (radix == 16 && !digits.bytes().all(|byte| byte.is_ascii_hexdigit()))
-    {
-        return Err(format!("{what} is not an unsigned quantity"));
-    }
-    BigUint::parse_bytes(digits.as_bytes(), radix).ok_or_else(|| format!("{what} is invalid"))
-}
-
-fn quantity_u64(value: &str, what: &str) -> std::result::Result<u64, String> {
-    u64::try_from(quantity_big(value, what)?).map_err(|_| format!("{what} does not fit u64"))
-}
-
-fn receipt_quantity(receipt: &Value, field: &str) -> std::result::Result<u64, String> {
-    match receipt.get(field) {
-        Some(Value::String(value)) => quantity_u64(value, &format!("receipt {field}")),
-        Some(Value::Number(value)) => value
-            .as_u64()
-            .ok_or_else(|| format!("receipt {field} is not unsigned")),
-        _ => Err(format!("receipt has no numeric {field}")),
-    }
-}
-
-fn stable_receipt_fields(left: &Value, right: &Value) -> bool {
-    [
-        "transactionHash",
-        "blockHash",
-        "blockNumber",
-        "transactionIndex",
-        "status",
-        "from",
-        "to",
-        "logs",
-    ]
-    .iter()
-    .all(|field| left.get(field) == right.get(field))
 }
 
 fn validate_receipt_identity(
@@ -3744,26 +3650,6 @@ fn validate_stored_confirmation(
         ));
     }
     Ok(())
-}
-
-fn receipt_logs(receipt: &Value) -> std::result::Result<&Vec<Value>, String> {
-    receipt
-        .get("logs")
-        .and_then(Value::as_array)
-        .ok_or_else(|| "receipt has no logs array".into())
-}
-
-fn log_topics(log: &Value) -> std::result::Result<&Vec<Value>, String> {
-    log.get("topics")
-        .and_then(Value::as_array)
-        .ok_or_else(|| "event log has no topics array".into())
-}
-
-fn log_topic(log: &Value, index: usize) -> std::result::Result<&str, String> {
-    log_topics(log)?
-        .get(index)
-        .and_then(Value::as_str)
-        .ok_or_else(|| format!("event log has no string topic {index}"))
 }
 
 fn decode_log_data(log: &Value, words: usize, what: &str) -> Result<Vec<u8>> {
@@ -4510,22 +4396,8 @@ fn observation_at_receipt<B: ClosePublisherBackend>(
 }
 
 fn validate_account_name(account: &str) -> Result<()> {
-    if account.is_empty()
-        || account.len() > 128
-        || !account
-            .chars()
-            .next()
-            .is_some_and(|character| character.is_ascii_alphanumeric())
-        || !account.chars().all(|character| {
-            character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | '-')
-        })
-    {
-        return Err(PublicClosePublisherError::Configuration(
-            "Foundry account must be 1..128 ASCII alphanumeric/._- characters and begin alphanumeric"
-                .into(),
-        ));
-    }
-    Ok(())
+    l1_publisher_common::validate_account_name(account)
+        .map_err(PublicClosePublisherError::Configuration)
 }
 
 fn validate_config(config: &PublicClosePublisherConfig) -> Result<()> {
@@ -7594,7 +7466,7 @@ fn validate_decoded_transaction(
         != chain_id
         || !same_hex(field("signer")?, signer)
         || !same_hex(field("to")?, target)
-        || quantity_big(field("value")?, "transaction value")
+        || quantity_biguint(field("value")?, "transaction value")
             .map_err(PublicClosePublisherError::Evidence)?
             != BigUint::from(0u8)
         || !same_hex(field("input")?, calldata)

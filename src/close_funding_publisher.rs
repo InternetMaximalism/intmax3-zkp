@@ -117,9 +117,10 @@ type Result<T> = std::result::Result<T, CloseFundingPublisherError>;
 
 use crate::l1_publisher_common::{
     self, account_nonce, cast_output, checked_output, checkpoint_advances,
-    claim_signer_reservation, generated_hex, keccak_hex, quantity_biguint, quantity_u64,
-    release_exact_signer_reservation, release_signer_reservation, rpc_chain_id, sha256_hex,
-    stable_transaction_fields,
+    claim_signer_reservation, decode_abi_word, generated_hex, keccak_hex, log_topic, log_topics,
+    quantity_biguint, quantity_u64, receipt_logs, receipt_quantity,
+    release_exact_signer_reservation, release_signer_reservation, rpc_chain_id, same_hex, selector,
+    sha256_hex, stable_receipt_fields, stable_transaction_fields, value_u64,
 };
 #[cfg(test)]
 use crate::l1_signer_reservation;
@@ -389,15 +390,7 @@ fn normalize_hex(
     byte_length: usize,
     what: &str,
 ) -> std::result::Result<String, String> {
-    let value = value.trim();
-    let body = value
-        .strip_prefix("0x")
-        .or_else(|| value.strip_prefix("0X"))
-        .ok_or_else(|| format!("{what} must start with 0x"))?;
-    if body.len() != byte_length * 2 || !body.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err(format!("{what} must contain exactly {byte_length} bytes"));
-    }
-    Ok(format!("0x{}", body.to_ascii_lowercase()))
+    l1_publisher_common::normalize_hex(value.trim(), byte_length, what)
 }
 
 fn decode_hex(
@@ -405,24 +398,7 @@ fn decode_hex(
     byte_length: Option<usize>,
     what: &str,
 ) -> std::result::Result<Vec<u8>, String> {
-    let normalized = value
-        .trim()
-        .strip_prefix("0x")
-        .or_else(|| value.trim().strip_prefix("0X"))
-        .ok_or_else(|| format!("{what} must start with 0x"))?;
-    if normalized.len() % 2 != 0 || !normalized.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err(format!("{what} is not canonical hex"));
-    }
-    if byte_length.is_some_and(|expected| normalized.len() != expected * 2) {
-        return Err(format!("{what} has the wrong byte length"));
-    }
-    hex::decode(normalized).map_err(|error| format!("decode {what}: {error}"))
-}
-
-fn same_hex(left: &str, right: &str) -> bool {
-    left.trim_start_matches("0x")
-        .trim_start_matches("0X")
-        .eq_ignore_ascii_case(right.trim_start_matches("0x").trim_start_matches("0X"))
+    l1_publisher_common::decode_hex(value.trim(), byte_length, what)
 }
 
 fn validate_manifest_sha256(bytes: &[u8], expected: &str) -> Result<String> {
@@ -435,11 +411,6 @@ fn validate_manifest_sha256(bytes: &[u8], expected: &str) -> Result<String> {
         ));
     }
     Ok(actual)
-}
-
-fn selector(signature: &str) -> String {
-    let digest = keccak_hash::keccak(signature.as_bytes()).0;
-    format!("0x{}", hex::encode(&digest[..4]))
 }
 
 fn canonical_json(value: &Value) -> String {
@@ -496,14 +467,6 @@ fn parse_address(value: &str, what: &str) -> std::result::Result<Address, String
 fn parse_bytes32(value: &str, what: &str) -> std::result::Result<Bytes32, String> {
     let value = normalize_hex(value, 32, what)?;
     Bytes32::from_str(&value).map_err(|error| format!("parse {what}: {error}"))
-}
-
-fn value_u64(value: &Value, what: &str) -> std::result::Result<u64, String> {
-    match value {
-        Value::String(value) => quantity_u64(value, what),
-        Value::Number(value) => value.as_u64().ok_or_else(|| format!("{what} is not u64")),
-        _ => Err(format!("{what} is not an unsigned quantity")),
-    }
 }
 
 fn exact_object_keys(value: &Value, keys: &[&str], what: &str) -> std::result::Result<(), String> {
@@ -2405,12 +2368,6 @@ fn call_view_at(
         .to_string())
 }
 
-fn decode_abi_word(raw: &str, what: &str) -> std::result::Result<[u8; 32], String> {
-    decode_hex(raw.trim(), Some(32), what)?
-        .try_into()
-        .map_err(|_| format!("{what} is not one ABI word"))
-}
-
 fn view_word_at(
     rpc: &str,
     target: &str,
@@ -2972,63 +2929,17 @@ fn validate_deployment_at(
 }
 
 fn rpc_receipt(rpc: &str, transaction_hash: &str) -> Result<Option<Value>> {
-    let mut command = Command::new("cast");
-    command.args([
-        "receipt",
-        transaction_hash,
-        "--json",
-        "--async",
-        "--rpc-url",
+    Ok(l1_publisher_common::rpc_receipt(
         rpc,
-    ]);
-    let output = command.output().map_err(|error| {
-        CloseFundingPublisherError::Command(format!("start receipt query: {error}"))
-    })?;
-    if !output.status.success() || output.stdout.is_empty() {
-        return Ok(None);
-    }
-    if output.stdout.len() > MAX_RPC_JSON_BYTES {
-        return Err(CloseFundingPublisherError::Evidence(
-            "receipt JSON exceeds size limit".into(),
-        ));
-    }
-    let value: Value = serde_json::from_slice(&output.stdout).map_err(|error| {
-        CloseFundingPublisherError::Evidence(format!("parse receipt JSON: {error}"))
-    })?;
-    Ok((!value.is_null()).then_some(value))
-}
-
-fn receipt_quantity(receipt: &Value, field: &str) -> std::result::Result<u64, String> {
-    receipt
-        .get(field)
-        .ok_or_else(|| format!("receipt lacks {field}"))
-        .and_then(|value| value_u64(value, &format!("receipt {field}")))
+        transaction_hash,
+        MAX_RPC_JSON_BYTES,
+    )?)
 }
 
 fn receipt_success(receipt: &Value) -> bool {
     receipt
         .get("status")
         .is_some_and(|value| value_u64(value, "receipt status").ok() == Some(1))
-}
-
-fn receipt_logs(receipt: &Value) -> std::result::Result<&Vec<Value>, String> {
-    receipt
-        .get("logs")
-        .and_then(Value::as_array)
-        .ok_or_else(|| "receipt lacks logs array".into())
-}
-
-fn log_topics(log: &Value) -> std::result::Result<&Vec<Value>, String> {
-    log.get("topics")
-        .and_then(Value::as_array)
-        .ok_or_else(|| "event log lacks topics array".into())
-}
-
-fn log_topic(log: &Value, index: usize) -> std::result::Result<&str, String> {
-    log_topics(log)?
-        .get(index)
-        .and_then(Value::as_str)
-        .ok_or_else(|| format!("event log lacks topic {index}"))
 }
 
 fn log_data(log: &Value, bytes: usize, what: &str) -> std::result::Result<Vec<u8>, String> {
@@ -3055,20 +2966,6 @@ fn relevant_logs<'a>(
                 && log_topic(log, 0).is_ok_and(|actual| same_hex(actual, topic0))
         })
         .collect())
-}
-
-fn stable_receipt_fields(left: &Value, right: &Value) -> bool {
-    [
-        "transactionHash",
-        "blockHash",
-        "blockNumber",
-        "status",
-        "from",
-        "to",
-        "logs",
-    ]
-    .iter()
-    .all(|field| left.get(field) == right.get(field))
 }
 
 fn validate_receipt_location(
@@ -3482,21 +3379,11 @@ fn validate_persisted_step(
 }
 
 fn transaction_known(rpc: &str, transaction_hash: &str) -> Result<bool> {
-    let output = cast_output(
-        &[
-            "rpc",
-            "eth_getTransactionByHash",
-            transaction_hash,
-            "--rpc-url",
-            rpc,
-        ],
-        "query exact signed transaction",
+    Ok(l1_publisher_common::transaction_known(
+        rpc,
+        transaction_hash,
         MAX_RPC_JSON_BYTES,
-    )?;
-    let value: Value = serde_json::from_str(output.trim()).map_err(|error| {
-        CloseFundingPublisherError::Evidence(format!("parse transaction lookup: {error}"))
-    })?;
-    Ok(!value.is_null())
+    )?)
 }
 
 fn rpc_transaction(rpc: &str, transaction_hash: &str) -> Result<Option<Value>> {
