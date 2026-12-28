@@ -1,4 +1,4 @@
-//! The burn nullifier and the stable IPW2 authorization identity.
+//! The burn nullifier.
 //!
 //! ## The defect these tests exist to prevent recurring
 //!
@@ -16,9 +16,8 @@
 //!
 //! Different hash family, different preimage, different arity: the two can never coincide. So the
 //! Under the retired IMPW schema that mismatch also changed the authorization digest and stranded
-//! the burn. IPW2 deliberately excludes this proof-only nullifier: its stable identity is the IMD2
-//! descriptor, which already binds source channel, base nonce, recipient, token, amount, and the
-//! co-signed burn transaction leaf. The proof still independently constrains its own nullifier.
+//! the burn. No authorization digest exists any more: L1 pays a burn leaf on its withdrawal proof
+//! alone, and the proof constrains its own nullifier.
 //!
 //! ## What each test proves
 //!
@@ -26,8 +25,6 @@
 //!   against an INDEPENDENT re-implementation of the circuit's preimage layout written out in this
 //!   file. It does not call `SettledTransfer`, so it fails if `burn_withdrawal_leaf` is ever
 //!   re-pointed at another hash, another field order, or another tuple.
-//! * `auth_v2_is_stable_across_proof_only_nullifier_derivations` — a wrong historical nullifier is
-//!   still not the circuit's nullifier, but cannot create a second authorization identity.
 //! * `h2_reconstruction_*` — the `pw-submit` pre-flight guard is not a dead guard: every field the
 //!   nullifier commits to also moves H2, so a wrong tuple cannot reproduce the co-signed `h2_tag`.
 //!
@@ -43,7 +40,7 @@ use intmax3_zkp::{
     utils::poseidon_hash_out::PoseidonHashOut,
     wallet_core::{
         INTER_CHANNEL_TRANSFER_INDEX, burn_withdrawal_leaf, inter_channel_base_transfer,
-        inter_channel_tx_v2, partial_withdrawal_auth_digest,
+        inter_channel_tx_v2,
     },
 };
 
@@ -113,16 +110,6 @@ impl Burn {
         let (_, tree) = inter_channel_tx_v2(self.channel_id, &t, self.tx_nonce);
         tree.get_root().into()
     }
-}
-
-/// The pre-fix `pw-submit` derivation, reproduced verbatim so the stranding test below is testing
-/// the REAL historical formula and not a paraphrase of it.
-fn legacy_cli_nullifier(tx_leaf: Bytes32, pre_burn_chain: Bytes32) -> Bytes32 {
-    let mut data = Vec::with_capacity(64);
-    data.extend_from_slice(&tx_leaf.to_bytes_be());
-    data.extend_from_slice(&pre_burn_chain.to_bytes_be());
-    let hash = keccak_hash::keccak(&data);
-    Bytes32::from_bytes_be(hash.as_bytes()).unwrap()
 }
 
 /// INDEPENDENT re-implementation of what the withdrawal circuit hashes, transcribed from
@@ -205,55 +192,6 @@ fn nullifier_binds_every_field_of_the_burn() {
         )
     };
     assert_ne!(base, b.leaf().nullifier, "recipient must bind");
-}
-
-/// IPW2 regression: proof-only nullifier variance must not mint a second authorization identity.
-/// A legacy invented nullifier remains unequal to the circuit's Poseidon nullifier, but the stable
-/// authorization is keyed by the IMD2 descriptor and payout tuple, not by that caller-carried
-/// proof field.
-#[test]
-fn auth_v2_is_stable_across_proof_only_nullifier_derivations() {
-    let b = a_burn();
-    let provable = b.leaf();
-
-    // The chain value the legacy formula folded in: any real pre-burn chain works — the point is
-    // structural, not value-specific.
-    let pre_burn_chain =
-        Bytes32::from_hex("0x5f653832430535e30f995e9c9c84a2ec813fb11c14b327d7615cd69247ea3fac")
-            .unwrap();
-    let legacy = legacy_cli_nullifier(b.aux_data, pre_burn_chain);
-
-    assert_ne!(
-        legacy, provable.nullifier,
-        "REGRESSION: the CLI's invented nullifier equals the provable one — either the second \
-         derivation is back, or the real one was changed to match it"
-    );
-
-    // IPW2's contract lookup is stable even if an off-chain caller carries the wrong nullifier.
-    let mut authorized_leaf = provable.clone();
-    authorized_leaf.nullifier = legacy;
-    assert_eq!(
-        partial_withdrawal_auth_digest(&authorized_leaf),
-        partial_withdrawal_auth_digest(&provable),
-        "IPW2 must exclude the proof-only nullifier; IMD2 aux_data is the stable burn identity"
-    );
-
-    // And the fix's postcondition: what `pw-submit` authorizes today IS what a provable leaf
-    // carries, so the same lookup hits.
-    let submitted = burn_withdrawal_leaf(
-        b.channel_id,
-        b.recipient_pk_g,
-        b.token_index,
-        b.amount,
-        b.aux_data,
-        b.tx_nonce,
-    )
-    .unwrap();
-    assert_eq!(
-        partial_withdrawal_auth_digest(&submitted),
-        partial_withdrawal_auth_digest(&provable),
-        "the authorization pw-submit writes must be the one the proven leaf resolves to"
-    );
 }
 
 /// The `pw-submit` pre-flight guard compares a rebuilt H2 against the co-signed `h2_tag`. A guard
