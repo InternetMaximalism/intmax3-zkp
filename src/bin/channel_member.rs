@@ -4238,62 +4238,18 @@ fn cmd_inspect_l1_deposit(args: &[String]) {
 /// `recipient_slot` may be `auto`, which resolves to the unique active slot whose B-1b bound
 /// recipient equals the on-chain depositor.
 fn cmd_cosign_l1_deposit_import(args: &[String]) {
-    const USAGE: &str = "cosign-l1-deposit-import <recipient_slot|auto> <tx_hash> <rpc_url> \
-                         [out.json] [min_confirmations] [--allow-unbound-depositor] \
-                         [--intmax-block-number=N]";
-
-    let (normalized, reservation_id) =
-        deposit_capacity::split_reservation_option(args).unwrap_or_else(|error| die(error));
-    let args = normalized.as_slice();
-
-    // Flags are position-independent; positional args are the non-flag remainder.
-    // SECURITY: an UNKNOWN `--flag` is refused rather than ignored. Silently dropping it would let
-    // a mistyped or misremembered option (e.g. `--min-confirmations=0`) look accepted while having
-    // no effect — the operator would believe they set a policy they did not.
-    if let Some(bad) = args.iter().skip(1).find(|a| {
-        a.starts_with("--")
-            && a.as_str() != "--allow-unbound-depositor"
-            && a.as_str() != PROPOSE_EXIT_KIT_FLAG
-            && !a.starts_with("--intmax-block-number=")
-    }) {
-        die(format!("unknown flag {bad:?}\nusage: {USAGE}"));
-    }
-    let allow_unbound = args.iter().any(|a| a == "--allow-unbound-depositor");
-    let intmax_block_number = args
-        .iter()
-        .filter_map(|arg| arg.strip_prefix("--intmax-block-number="))
-        .map(|value| {
-            value
-                .parse::<u64>()
-                .unwrap_or_else(|_| die("--intmax-block-number must be a u63 decimal"))
-        })
-        .collect::<Vec<_>>();
-    if intmax_block_number.len() > 1 {
-        die("--intmax-block-number may be specified only once");
-    }
-    let intmax_block_number = intmax_block_number.first().copied().unwrap_or_default();
-    if intmax_block_number == 0 {
-        eprintln!(
-            "cosign-l1-deposit-import WARNING: no producer-assigned INTMAX block number was \
-             supplied; this legacy/unassigned deposit cannot match a live receive_deposit proof"
-        );
-    }
-    let pos: Vec<&String> = args
-        .iter()
-        .skip(1)
-        .filter(|a| !a.starts_with("--"))
-        .collect();
-
-    let slot_arg = pos.first().unwrap_or_else(|| die(USAGE));
-    let tx_hash = pos.get(1).unwrap_or_else(|| die(USAGE));
-    let rpc = pos.get(2).unwrap_or_else(|| die(USAGE));
-    let out_path = pos
-        .get(3)
-        .map(|s| s.as_str())
-        .unwrap_or("l1_import_cosigned.json");
-    let explicit_min_conf: Option<u64> = pos
-        .get(4)
-        .map(|s| s.parse().unwrap_or_else(|_| die("bad [min_confirmations]")));
+    let L1DepositImportArgs {
+        args,
+        reservation_id,
+        allow_unbound,
+        intmax_block_number,
+        slot_arg,
+        tx_hash,
+        rpc,
+        out_path,
+        explicit_min_conf,
+    } = parse_l1_deposit_import_args(args);
+    let (args, tx_hash, rpc, out_path) = (args.as_slice(), &tx_hash, &rpc, out_path.as_str());
 
     let mut state = load_state();
     let (_, _, backing) = load_backing();
@@ -4309,62 +4265,7 @@ fn cmd_cosign_l1_deposit_import(args: &[String]) {
         die("channel_backing.json has no rollup address — cannot verify the deposit on-chain");
     }
 
-    // ── BACKING-DEPOSIT GUARD (adversarial review finding 5; deposit-import-threat-model.md §10)
-    // The channel's OWN backing deposits are real `Deposited` logs from this rollup to this
-    // `deposit_recipient`, so they pass every check in `fetch_onchain_deposit`. But their value is
-    // ALREADY counted — the `setup-backing` deposit by the genesis fund, `withdraw`'s deposits by
-    // the withdrawal proof — so importing one credits the channel twice against a single L1
-    // escrow and (per §10.5) irreversibly wedges the channel's exit. Refuse them by name.
-    //
-    // SECURITY (§10.6, the shape of this guard): the check is in TWO parts, and both must run.
-    //  1. SET MEMBERSHIP over every hash we know — unconditional. It used to be `if
-    //     !deposit_tx.is_empty() && …`, i.e. a guard that DISARMED ITSELF whenever the one recorded
-    //     hash was missing, which was every deferred-mode channel and (via §10.4) every channel's
-    //     `withdraw` deposit in EVERY mode.
-    //  2. APPLICABILITY — a stated conclusion about whether a backing deposit exists at all. An
-    //     empty set is only acceptable when the CLI can positively say "none is on-chain yet".
-    let known_backing_txs = backing.known_backing_deposit_txs();
-    if known_backing_txs.contains(&strip0x(tx_hash)) {
-        die(
-            "REFUSING: this is the channel's BACKING deposit (channel_backing.json \
-             backing_deposit_txs/deposit_tx). Its value is already counted against the channel's \
-             L1 escrow — importing it would credit the channel twice against one escrow.",
-        );
-    }
-    match backing.resolved_backing_deposit_status() {
-        // The set is authoritative and non-empty: the guard above really compared something.
-        BackingDepositStatus::Landed if !known_backing_txs.is_empty() => {}
-        // "Landed" with nothing to compare against is a self-contradictory record: a backing
-        // deposit exists on-chain but we cannot name it, so we cannot tell this import apart from
-        // it. FAIL CLOSED rather than let the guard evaluate to a vacuous truth.
-        BackingDepositStatus::Landed => die(
-            "REFUSING: channel_backing.json says the backing deposit has LANDED but records no \
-             transaction hash for it — the backing-deposit guard cannot tell this import apart \
-             from the channel's own deposit. Re-run `setup-backing`, or add the hash to \
-             `backing_deposit_txs`. Fail-closed.",
-        ),
-        // NOT APPLICABLE, and we say so. `setup-backing` deferred the deposit to `withdraw`, so
-        // no backing deposit is on-chain yet and no import can be one. This is a genuine, safe
-        // flow (mid-channel imports before `withdraw` runs — `tests/itx_faucet_cli_e2e.rs`), and
-        // blanket-failing-closed on an empty set would refuse it. The note exists so that "the
-        // guard did not run" is never indistinguishable from "the guard ran and passed".
-        BackingDepositStatus::Deferred => eprintln!(
-            "cosign-l1-deposit-import SECURITY NOTE: the backing-deposit guard is NOT APPLICABLE \
-             here — channel_backing.json records backing_deposit_status=deferred, i.e. \
-             `setup-backing` deferred the on-chain deposit to `withdraw` and no backing deposit \
-             exists on-chain yet, so this import cannot be one. The guard re-arms automatically \
-             once `withdraw` makes (and records) the deposit."
-        ),
-        // Pre-dates the field and carries no evidence either way. FAIL CLOSED: this is the state
-        // in which the old code silently skipped the guard.
-        BackingDepositStatus::Unknown => die(
-            "REFUSING: channel_backing.json does not record whether the channel's own backing \
-             deposit is on-chain (backing_deposit_status is absent/unknown and no deposit_tx is \
-             recorded). The backing-deposit guard cannot be evaluated, and a silent skip is what \
-             this refusal exists to prevent (deposit-import-threat-model.md §10). Re-run \
-             `setup-backing` to re-arm the guard. Fail-closed.",
-        ),
-    }
+    refuse_backing_deposit_import(&backing, tx_hash);
 
     let onchain = fetch_onchain_deposit(
         rpc,
@@ -4393,112 +4294,16 @@ fn cmd_cosign_l1_deposit_import(args: &[String]) {
     );
     let already_imported = state.imported_deposits.contains(&deposit_identity);
 
-    // ── CREDIT BINDING (threat model §5) ───────────────────────────────────────────────────
-    let balance_state = &state.snapshot.state.balance_state;
-    let active = balance_state.member_count as usize + balance_state.delegate_count as usize;
-    // UNCONDITIONAL: if the depositor is a channel participant's bound exit address, the deposit
-    // belongs to THAT slot. No flag may redirect it — this is the leg that blocks "Mallory imports
-    // Alice's genuine deposit into Mallory's slot".
-    //
-    // SECURITY (ambiguity, adversarial review finding 1): `join_delegate` does not enforce that
-    // B-1b recipients are DISTINCT, so a joining member can declare someone else's L1 address as
-    // its own bound recipient. A first-match lookup would then resolve the victim's deposit to the
-    // ATTACKER's slot (and `auto` is exactly what the chain-driven co-signer path uses). So we
-    // collect ALL matches and refuse on more than one — a duplicated exit address is itself the
-    // attack signature, and there is no safe way to pick. `cmd_init` also rejects the duplicate at
-    // join time; this is the defense-in-depth half for states created before that check existed.
-    let depositor_slots: Vec<usize> = (0..active)
-        .filter(|&i| balance_state.recipients[i] == onchain.depositor)
-        .collect();
-    if depositor_slots.len() > 1 {
-        die(format!(
-            "AMBIGUOUS BINDING REFUSED: the on-chain depositor {} is the bound (B-1b) recipient of \
-             {} ACTIVE slots {:?}. A duplicated exit address makes the credited slot ambiguous \
-             (and is how a joining member would try to capture someone else's deposit) — refusing.",
-            onchain.depositor.to_hex(),
-            depositor_slots.len(),
-            depositor_slots
-        ));
-    }
-    let depositor_slot = depositor_slots.first().copied();
+    let recipient_slot = resolve_import_recipient_slot(&state, &onchain, &slot_arg, allow_unbound);
 
-    let recipient_slot: usize = if slot_arg.as_str() == "auto" {
-        depositor_slot.unwrap_or_else(|| {
-            die(format!(
-                "`auto` could not resolve a slot: no ACTIVE slot's bound recipient equals the \
-                 on-chain depositor {} — pass an explicit slot",
-                onchain.depositor.to_hex()
-            ))
-        })
-    } else {
-        slot_arg.parse().unwrap_or_else(|_| die(USAGE))
-    };
-    if recipient_slot >= active {
-        die(format!(
-            "recipient_slot {recipient_slot} is not an ACTIVE slot (active = {active})"
-        ));
-    }
-    match depositor_slot {
-        Some(j) if j != recipient_slot => die(format!(
-            "CREDIT MISDIRECTION REFUSED: the on-chain depositor {} is the bound (B-1b) recipient \
-             of ACTIVE slot {j}, but this import would credit slot {recipient_slot}. This refusal \
-             is unconditional — --allow-unbound-depositor does NOT override it.",
-            onchain.depositor.to_hex()
-        )),
-        Some(_) => {}
-        None => {
-            // The depositor is bound to NO slot (a third party / the operator funding a slot whose
-            // recipient is a synthetic address, e.g. the $ITX faucet). Allowed only when the caller
-            // says so explicitly.
-            //
-            // WHO PASSES IT (keep in sync with doc/tasks/deposit-import-threat-model.md): the
-            // server-key api routes do — `api/routes/deposit.js` (both import paths) and
-            // `api/routes/channel-init.js` — because there the DEPOSITOR IS THE SERVER, not the
-            // member, so its address is bound to no slot by construction. The browser relays do
-            // NOT pass it: a MetaMask deposit comes from the member's own bound address.
-            //
-            // This flag can only widen the `None` arm above. It is NOT consulted on the
-            // misdirection arm (`Some(j) if j != recipient_slot`), which dies unconditionally, so
-            // it can never redirect a deposit that belongs to someone.
-            if !allow_unbound {
-                die(format!(
-                    "REFUSING: the on-chain depositor {} is not the bound (B-1b) recipient of \
-                     ACTIVE slot {recipient_slot} (which is {}), and is not bound to any slot. \
-                     Pass --allow-unbound-depositor to credit a third-party/operator deposit.",
-                    onchain.depositor.to_hex(),
-                    balance_state.recipients[recipient_slot].to_hex()
-                ));
-            }
-            eprintln!(
-                "cosign-l1-deposit-import: WARNING — crediting slot {recipient_slot} from \
-                 depositor {} which is bound to NO active slot (--allow-unbound-depositor).",
-                onchain.depositor.to_hex()
-            );
-        }
-    }
-
-    // Keep the reservation active throughout proving/signing (which may itself save receipts).
-    // Exclude it ONLY from this exact deposit's capacity calculation; release it with the WAL
-    // commit after N-of-N succeeds. A pre-sign receipt save cannot release reserved room early.
-    if let Some(id) = reservation_id.as_ref() {
-        let reservation = state
-            .deposit_capacity_reservations
-            .get(id)
-            .unwrap_or_else(|| {
-                die("deposit capacity reservation not found; do not send another deposit")
-            });
-        let expected_hash = Bytes32::from_hex(tx_hash).unwrap_or_else(|e| die(e));
-        if reservation.completed != already_imported
-            || reservation.tx_hash != Some(expected_hash)
-            || reservation.token_index != onchain.token_index
-            || reservation.amount != onchain.amount
-            || !reservation
-                .recipient_slots
-                .contains(&(recipient_slot as u32))
-        {
-            die("on-chain deposit differs from its reserved transaction/token/amount/recipient");
-        }
-    }
+    require_reserved_deposit_matches(
+        &state,
+        &reservation_id,
+        tx_hash,
+        &onchain,
+        recipient_slot,
+        already_imported,
+    );
     if already_imported {
         if let Some(result) = deposit_recovery::completed(tx_hash) {
             write_json(out_path, &result);
@@ -4513,37 +4318,12 @@ fn cmd_cosign_l1_deposit_import(args: &[String]) {
     }
     let amount = onchain.amount;
     let token_index = onchain.token_index;
-    let deposit = Deposit {
-        // REAL on-chain deposit index (the contract's monotone `depositCount`): this is what makes
-        // `Deposit::nullifier()` unique per real deposit. See the threat model §4 Finding A.
-        deposit_index: U63::new(onchain.deposit_index)
-            .unwrap_or_else(|e| die(format!("deposit_index out of range: {e:?}"))),
-        // The keyless producer's deposit-only INTMAX block, never the L1 receipt block. The API
-        // obtains this from the producer's durable receipt before asking members to cosign.
-        block_number: intmax3_zkp::common::u63::BlockNumber::new(intmax_block_number)
-            .unwrap_or_else(|e| die(format!("--intmax-block-number out of range: {e:?}"))),
-        depositor: onchain.depositor,
-        recipient: deposit_recipient,
-        token_index,
-        amount: U256::from(amount),
-        aux_data: onchain.aux_data,
-    };
+    let deposit = l1_import_deposit(&onchain, deposit_recipient, intmax_block_number);
 
     let snapshot = &state.snapshot;
     let bp_keys = keys_for(state.controlled[0].keygen_seed);
 
-    let recipient_regev_pk = &snapshot.members[recipient_slot].regev_pk;
-    // SECURITY: this seed is deliberately FIXED per channel, and that is safe here — unlike
-    // `cmd_send`, this randomness protects nothing. It encrypts `amount`, which is a PUBLIC L1
-    // deposit value (it is an argument of the `deposit()` transaction, in the deposit hash chain,
-    // and in the channel's `channel_fund` in the clear). Reuse across imports can therefore leak
-    // only the difference of two already-public numbers. Determinism is load-bearing instead: the
-    // TM-7 co-signer gate REBUILDS this exact `recipient_delta` from its own RNG and requires
-    // digest equality with the proposal (rebuild-equality), which is what refuses a divergent
-    // bundle. Do not "fix" this to fresh randomness without also reworking that gate.
-    let mut rng = StdRng::seed_from_u64(0xDE_0517 ^ channel_id_env() as u64);
-    let (recipient_delta, _) = encrypt_amount(&mut rng, recipient_regev_pk, amount)
-        .unwrap_or_else(|e| die(format!("encrypt deposit amount: {e:?}")));
+    let recipient_delta = deterministic_import_delta(snapshot, recipient_slot, amount);
 
     let built = build_l1_deposit_import(
         &bp_keys,
