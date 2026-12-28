@@ -77,7 +77,6 @@ use intmax3_zkp::{
             },
         },
     },
-    close_funding::{CloseFundingProposal, verify_close_funding_proposal},
     common::{
         balance_state::{BalanceState, tx_leaf_hash},
         channel::{
@@ -12824,7 +12823,6 @@ fn main() {
         "cosign-merge" => cmd_cosign_merge(&args),
         "cosign-batch" => cmd_cosign_batch(&args),
         "cosign-refresh" => cmd_cosign_refresh(&args),
-        "sign-close-funding" => cmd_sign_close_funding(&args),
         "cosign-inter-transfer" => cmd_cosign_inter_transfer(&args),
         "cosign-inter-credit" => inter_credit::cmd_cosign_inter_credit(&args),
         "recover-inter-transfers" => {
@@ -12885,7 +12883,7 @@ fn main() {
         "migrate-state" => cmd_migrate_state(&args),
         _ => {
             eprintln!(
-                "usage: channel_member <setup-backing|init|gen-contribution|gen-send|send|install-exit-kit|cosign|cosign-batch|cosign-burn-send|sign-close-funding|recover-inter-transfers|publish-snapshot|register-token|refresh|deploy-settlement|verify-settlement-binding|inspect-l1-deposit|cosign-l1-deposit-import|pw-finalize|close|settle|withdraw|claim|cancel-close|post-close-claim|late-incoming-binding|precompute-falcon-aggregate|migrate-state|...> ...\n  late-incoming-binding <descriptor.json> <close_intent_digest> <finalized_balance_state_h1> <out.json> [signed_head_digest]: prove the recipient binding of a post-close incoming payment under the closed head, or, when the payee has no slot there, under the archived N-of-N signed head it joined on together with that head's proof\n  install-exit-kit <public_backing_envelope.json>: cryptographically verify and fsync a content-addressed signer-independent kit receipt for the exact current head\n  export-close-deployment-manifest <out.json> <rpc_url>: write the public_close_publisher deployment manifest (schema 4) from the ACTIVE settlement binding, re-reading every runtime code hash and all five pinned compact-v2 adapter/core pairs at the activation checkpoint; prints the manifest SHA-256 pin\n  sign-close-funding <proposal.json> <out_state.json>: verify ACTIVE chain/rollup/manager/verifier binding, then permanently reserve and N-of-N sign the exact terminal child without advancing the head\n  verify-settlement-binding <manager> <rpc> <rollup> <verifier>: keyless read-back of the durable ACTIVE binding after participant and finalized-L1 revalidation\n  precompute-falcon-aggregate: prove + persist the current finalized state's reusable Falcon aggregate artifact\n  cosign-partial <payload.json> <out.json>: CLUSTER: run the co-sign gate and sign with THIS host slot(s) only (INTMAX_CLUSTER_SIGN_SLOTS); head not advanced\n  cosign-merge <payload.json> <signatures.json> <out_state.json>: CLUSTER: verify pooled signatures and adopt the N-of-N head, or print complete:false + missing slots (JSON) with exit 3\n  cosign-inter-transfer <debit_payload.json> <descriptor.json> <out.json>: SOURCE side of an inter-channel transfer: sign and commit the debit, validate the destination credit in memory, write the pending-credit package for the destination (no destination signature)\n  cosign-inter-credit <pending_credit.json> [--source-block=<n>]: DESTINATION side: re-verify the package from scratch, require the source block POSTED on L1 (postedHeadDigest), then sign and commit both import states; exit 3 = not posted yet (nothing written), idempotent\n  recover-inter-transfers: idempotently roll forward any fsynced PREPARED inter-transfer journal (single-leg, or a two-channel one left by an older build) before accepting another mutation\n  publish-snapshot [out.json]: atomically re-publish the authoritative private snapshot without signing or advancing state\n  migrate-state [--i-understand-this-resets-replay-ledgers] [--i-understand-this-resets-anti-equivocation-ledger]: one-time, EXPLICIT repair of a cli_state.json written before a required security ledger existed\n  multi-token (§N): send/gen-send take [token_slot]; claim takes [token_slot]; inspect-l1-deposit emits the canonical producer request; cosign-l1-deposit-import <slot|auto> <tx_hash> <rpc_url> reads amount/depositor/token_index FROM THE CHAIN; register-token <base_token_index> appends a cosigned registry entry; refresh <slot> [token_slot] re-encrypts a CLI member's own position so it can send again after a homomorphic credit"
+                "usage: channel_member <setup-backing|init|gen-contribution|gen-send|send|install-exit-kit|cosign|cosign-batch|cosign-burn-send|recover-inter-transfers|publish-snapshot|register-token|refresh|deploy-settlement|verify-settlement-binding|inspect-l1-deposit|cosign-l1-deposit-import|pw-finalize|close|settle|withdraw|claim|cancel-close|post-close-claim|late-incoming-binding|precompute-falcon-aggregate|migrate-state|...> ...\n  late-incoming-binding <descriptor.json> <close_intent_digest> <finalized_balance_state_h1> <out.json> [signed_head_digest]: prove the recipient binding of a post-close incoming payment under the closed head, or, when the payee has no slot there, under the archived N-of-N signed head it joined on together with that head's proof\n  install-exit-kit <public_backing_envelope.json>: cryptographically verify and fsync a content-addressed signer-independent kit receipt for the exact current head\n  export-close-deployment-manifest <out.json> <rpc_url>: write the public_close_publisher deployment manifest (schema 4) from the ACTIVE settlement binding, re-reading every runtime code hash and all five pinned compact-v2 adapter/core pairs at the activation checkpoint; prints the manifest SHA-256 pin\n  verify-settlement-binding <manager> <rpc> <rollup> <verifier>: keyless read-back of the durable ACTIVE binding after participant and finalized-L1 revalidation\n  precompute-falcon-aggregate: prove + persist the current finalized state's reusable Falcon aggregate artifact\n  cosign-partial <payload.json> <out.json>: CLUSTER: run the co-sign gate and sign with THIS host slot(s) only (INTMAX_CLUSTER_SIGN_SLOTS); head not advanced\n  cosign-merge <payload.json> <signatures.json> <out_state.json>: CLUSTER: verify pooled signatures and adopt the N-of-N head, or print complete:false + missing slots (JSON) with exit 3\n  cosign-inter-transfer <debit_payload.json> <descriptor.json> <out.json>: SOURCE side of an inter-channel transfer: sign and commit the debit, validate the destination credit in memory, write the pending-credit package for the destination (no destination signature)\n  cosign-inter-credit <pending_credit.json> [--source-block=<n>]: DESTINATION side: re-verify the package from scratch, require the source block POSTED on L1 (postedHeadDigest), then sign and commit both import states; exit 3 = not posted yet (nothing written), idempotent\n  recover-inter-transfers: idempotently roll forward any fsynced PREPARED inter-transfer journal (single-leg, or a two-channel one left by an older build) before accepting another mutation\n  publish-snapshot [out.json]: atomically re-publish the authoritative private snapshot without signing or advancing state\n  migrate-state [--i-understand-this-resets-replay-ledgers] [--i-understand-this-resets-anti-equivocation-ledger]: one-time, EXPLICIT repair of a cli_state.json written before a required security ledger existed\n  multi-token (§N): send/gen-send take [token_slot]; claim takes [token_slot]; inspect-l1-deposit emits the canonical producer request; cosign-l1-deposit-import <slot|auto> <tx_hash> <rpc_url> reads amount/depositor/token_index FROM THE CHAIN; register-token <base_token_index> appends a cosigned registry entry; refresh <slot> [token_slot] re-encrypts a CLI member's own position so it can send again after a homomorphic credit"
             );
             exit(2);
         }
@@ -14276,107 +14274,6 @@ fn cmd_cosign_refresh(args: &[String]) {
     println!(
         "balance-refresh co-signed for slot {} (head advanced).",
         payload.member_index
-    );
-}
-
-/// Pre-authorize the one terminal close-funding child without advancing the local channel head.
-/// The signature decision is durable before the signed state is published, and the first accepted
-/// terminal tuple permanently freezes this keyring to that exact successor/plan.
-fn cmd_sign_close_funding(args: &[String]) {
-    let proposal_path = args
-        .get(1)
-        .unwrap_or_else(|| die("sign-close-funding <proposal.json> <out_state.json>"));
-    let out_path = args
-        .get(2)
-        .map(String::as_str)
-        .unwrap_or("close_funding_signed_state.json");
-    let proposal: CloseFundingProposal = read_json(proposal_path);
-    let mut cli = load_state();
-    let predecessor = cli.snapshot.state.clone();
-
-    verify_snapshot(&cli.snapshot, None)
-        .unwrap_or_else(|e| die(format!("current channel snapshot is invalid: {e}")));
-    verify_all_signatures(&cli.snapshot.record, &cli.snapshot.members, &predecessor)
-        .unwrap_or_else(|e| {
-            die(format!(
-                "sign-close-funding requires the current predecessor to be fully N-of-N signed: {e}"
-            ))
-        });
-
-    // Resolve authority from the sticky ACTIVE binding and the configured RPC, never from the
-    // proposal alone. Production bindings additionally revalidate their finalized L1 checkpoint.
-    let rpc = std::env::var("RPC").unwrap_or_else(|_| "http://127.0.0.1:8545".to_string());
-    let durable = cli
-        .settlement_binding
-        .clone()
-        .unwrap_or_else(|| die("sign-close-funding requires a durable settlement binding"));
-    if durable.status != SettlementBindingStatus::Active {
-        die("sign-close-funding requires an ACTIVE settlement binding");
-    }
-    let durable_manager = durable
-        .manager
-        .clone()
-        .unwrap_or_else(|| die("ACTIVE settlement binding has no manager"));
-    let durable_verifier = durable
-        .verifier
-        .clone()
-        .unwrap_or_else(|| die("ACTIVE settlement binding has no verifier"));
-    let verifier_address = Address::from_hex(&durable_verifier)
-        .unwrap_or_else(|e| die(format!("ACTIVE verifier is not an address: {e:?}")));
-    if verifier_address == Address::default() {
-        die("ACTIVE settlement binding has the zero verifier");
-    }
-    let manager = proposal.plan.manager.to_hex();
-    let rollup = proposal.plan.rollup.to_hex();
-    require_active_settlement_binding(&rpc, &manager, Some(&durable_verifier), Some(&rollup));
-    if !same_hex_value(&durable_manager, &manager) || !same_hex_value(&durable.rollup, &rollup) {
-        die("close-funding plan manager/rollup differs from the durable ACTIVE settlement binding");
-    }
-    let chain_id = rpc_chain_id(&rpc);
-    if proposal.plan.chain_id != chain_id {
-        die(format!(
-            "close-funding plan chain {} differs from configured RPC chain {chain_id}",
-            proposal.plan.chain_id
-        ));
-    }
-
-    let record = cli.snapshot.record.clone();
-    let controlled = cli.controlled.clone();
-    let mut signed = proposal.proposed_state.clone();
-    for member in &controlled {
-        // Deliberately rerun canonical rebuild-equality immediately before EACH member decision.
-        // Future refactors cannot validate one object and then sign a mutated sibling in-loop.
-        verify_close_funding_proposal(&predecessor, &signed, &proposal.plan).unwrap_or_else(|e| {
-            die(format!(
-                "REFUSING close-funding signature for slot {}: {e}",
-                member.slot
-            ))
-        });
-        let signature = ledgered_state_signature(
-            &mut cli,
-            &record,
-            member,
-            &signed,
-            StateSigningPurpose::CloseFunding,
-            Some(proposal.plan.plan_digest),
-        )
-        .unwrap_or_else(|error| die(error));
-        add_signature(&mut signed, signature);
-    }
-    verify_all_signatures(&record, &cli.snapshot.members, &signed).unwrap_or_else(|e| {
-        die(format!(
-            "close-funding child is not fully N-of-N signed: {e}"
-        ))
-    });
-
-    // `cli.snapshot.state` intentionally remains the fully signed predecessor. Only the permanent
-    // ledger reservation and exact signatures are committed in this atomic/fsynced write.
-    save_state(&cli);
-    write_json(out_path, &signed);
-    println!(
-        "sign-close-funding OK: terminal successor {} / plan {} reserved permanently; signed \
-         state written to {out_path} without advancing the local head.",
-        signed.digest, proposal.plan.plan_digest
     );
 }
 

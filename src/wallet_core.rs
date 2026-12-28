@@ -4509,7 +4509,7 @@ pub const PARTIAL_WITHDRAWAL_DOMAIN: u32 = 0x49505732;
 /// NO LONGER CHECKED ON L1: the rollup's IPW2 latch (`authorizePartialWithdrawal` /
 /// `partialWithdrawalAuthorized`) was removed on 2026-10-09 and a burn leaf is paid by its
 /// withdrawal proof alone. The digest survives only as a stable leaf identity inside the retired
-/// cooperative close-funding plan (`close_funding_publisher`, whose binding digest pins it) and
+/// cooperative close-funding plan (whose binding digest pins it) and
 /// in the domain-separation registry; no caller may treat it as payout authority.
 ///
 /// The proof-only withdrawal nullifier is deliberately excluded: the signed IMD2 `aux_data`

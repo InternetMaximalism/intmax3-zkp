@@ -11,8 +11,6 @@ pub mod channel_credit_safety;
 pub mod circuits;
 pub mod claim_delegation;
 pub mod close_funding;
-#[cfg(not(target_arch = "wasm32"))]
-pub mod close_funding_publisher;
 pub mod common;
 pub mod constants;
 pub mod ethereum_types;

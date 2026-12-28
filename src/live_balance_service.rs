@@ -52,10 +52,7 @@ use crate::{
             SingleWithdrawalData,
         },
     },
-    close_funding::{
-        CloseFundingPlan, CloseFundingProposal, build_close_funding_proposal,
-        close_funding_chain_entry, verify_close_funding_proposal,
-    },
+    close_funding::{CloseFundingPlan, close_funding_chain_entry, verify_close_funding_proposal},
     common::{
         balance_state::{settled_send_entry_for_transfers, settled_tx_chain_push},
         channel::{ChannelRecord, ChannelState, token_funds_digest},
@@ -1874,42 +1871,6 @@ impl LiveBalanceService {
             false,
         )?;
         self.backing_artifact_of(&candidate)
-    }
-
-    /// Legacy library helper for fixture compatibility. Production command routing rejects this
-    /// cooperative terminal-child path; new closes use the already signed H plus its exit kit.
-    #[deprecated(note = "use the signer-independent signed-head exit kit")]
-    pub fn prepare_close_funding(
-        &self,
-        chain_id: u64,
-        rollup: Address,
-        manager: Address,
-    ) -> Result<CloseFundingProposal, LiveBalanceServiceError> {
-        self.ensure_healthy()?;
-        self.ensure_not_terminal()?;
-        if self.disk.awaiting_channel_binding {
-            return Err(LiveBalanceServiceError::InvalidRequest(
-                "bind the pending deposit before preparing terminal close funding".into(),
-            ));
-        }
-        let record = self.disk.channel_record.as_ref().ok_or_else(|| {
-            LiveBalanceServiceError::InvalidRequest(
-                "live balance has no pinned channel record".into(),
-            )
-        })?;
-        let head = self.disk.signed_head.as_ref().ok_or_else(|| {
-            LiveBalanceServiceError::InvalidRequest(
-                "live balance has no pinned N-of-N channel head".into(),
-            )
-        })?;
-        verify_all_signatures(record, &[], head).map_err(|e| {
-            LiveBalanceServiceError::InvalidRequest(format!(
-                "current close-funding source head is not N-of-N signed: {e}"
-            ))
-        })?;
-        verify_close_asset_vector(&self.disk, head)?;
-        build_close_funding_proposal(head, chain_id, rollup, manager, self.disk.base_nonce)
-            .map_err(|e| LiveBalanceServiceError::InvalidRequest(e.to_string()))
     }
 
     /// Recover the crash-durable public proof bundle for any accepted source send. Destination

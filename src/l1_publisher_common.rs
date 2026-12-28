@@ -1,7 +1,6 @@
-//! Helpers shared by the three L1 publishers (`close_funding_publisher`,
-//! `public_close_publisher`, `public_validity_publisher`).
+//! Helpers shared by the L1 publishers (`public_close_publisher`, `public_validity_publisher`).
 //!
-//! Only functions whose bodies were identical in every publisher that had them live here. A
+//! A
 //! function that depends on a size limit takes the limit as an argument, because each publisher
 //! pins its own.
 
