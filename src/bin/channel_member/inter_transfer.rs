@@ -613,3 +613,159 @@ pub(crate) fn source_accumulator_after_debit(
     }
     advanced
 }
+
+/// The optional `--producer-request-id=` of `cosign-inter-transfer`: one canonical operation id.
+pub(crate) fn producer_request_id_arg(args: &[String]) -> Option<String> {
+    let request_ids: Vec<_> = args
+        .iter()
+        .filter_map(|arg| arg.strip_prefix("--producer-request-id="))
+        .collect();
+    if request_ids.len() > 1
+        || request_ids.first().is_some_and(|id| {
+            id.is_empty()
+                || id.len() > 256
+                || !id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte))
+        })
+    {
+        die("--producer-request-id must be one nonempty canonical operation id");
+    }
+    let producer_request_id = request_ids.first().map(|id| (*id).to_string());
+    producer_request_id
+}
+
+/// The descriptor must leave THIS channel for a different one.
+pub(crate) fn require_outgoing_descriptor(descriptor: &InterChannelTransferDescriptor) {
+    // The descriptor must describe a transfer OUT of THIS channel (A) — defense in depth before the
+    // gates run; A is the source.
+    if descriptor.source_channel_id.as_u64() != channel_id_env() as u64 {
+        die(format!(
+            "descriptor.source_channel_id ({}) != this (source) channel {} — refusing",
+            descriptor.source_channel_id.as_u64(),
+            channel_id_env()
+        ));
+    }
+    // The destination MUST be a DIFFERENT channel than the source: dest == source would resolve the
+    // sibling B-state to A's own cli_state, and the B-write would clobber the A spent-ledger entry
+    // (a self-transfer is meaningless here anyway). Reject before any state is loaded/written.
+    if descriptor.destination_channel_id.as_u64() == channel_id_env() as u64 {
+        die(format!(
+            "descriptor.destination_channel_id ({}) == source channel — inter-channel transfer needs a DIFFERENT destination; refusing",
+            descriptor.destination_channel_id.as_u64()
+        ));
+    }
+}
+
+/// The source fund moved by exactly the descriptor amount, at exactly one token slot.
+pub(crate) fn require_source_fund_debited_exactly(
+    a_state: &CliState,
+    a_head: &ChannelState,
+    descriptor: &InterChannelTransferDescriptor,
+) {
+    // CONSERVATION (A side, full u64 precision, per token — TM-6): A's fund decreased by
+    // EXACTLY descriptor.amount at the LOCAL slot A's registry resolves for the descriptor's
+    // BASE token_index, and at NO other position (belt-and-braces over the witness's
+    // ensure_funds_unchanged_except).
+    let amt256 = intmax3_zkp::wallet_core::u64_to_u256(descriptor.amount);
+    let a_token_slot = resolve_local_token_slot(
+        &a_state.snapshot.state.balance_state,
+        descriptor.inter_channel_tx.token_index,
+    )
+    .unwrap_or_else(|e| die(format!("A-side token resolution: {e}")));
+    for t in 0..a_head.channel_fund.amounts.len() {
+        let (before, after) = (
+            a_state.snapshot.state.channel_fund.amounts[t],
+            a_head.channel_fund.amounts[t],
+        );
+        let ok = if t == a_token_slot {
+            after + amt256 == before
+        } else {
+            after == before
+        };
+        if !ok {
+            die(format!(
+                "conservation check FAILED: A channel_fund position {t} did not move by exactly \
+                 the expected delta (token slot {a_token_slot}, amount {})",
+                descriptor.amount
+            ));
+        }
+    }
+}
+
+/// Check the source evidence the destination will require and return the archived source kit.
+pub(crate) fn verified_source_debit_kit_envelope(
+    a_state: &CliState,
+    b_state: &CliState,
+    a_head: &ChannelState,
+    trusted_a_record: &ChannelRecord,
+    descriptor: &InterChannelTransferDescriptor,
+) -> serde_json::Value {
+    // Source evidence the destination will require (hunt-2 T1-5), checked now by B's own
+    // context so an unregistered or unfunded source is refused before its debit commits. The
+    // debit leg above verified and anchored A's pre-sign kit in this process; B reads A's L1
+    // registration itself, from B's own rollup context. The posted-block rule is NOT checked
+    // here: the block does not exist yet, and waiting for it is phase 2's business.
+    let a_debit_kit = a_state
+        .prepared_exit_kit_receipt
+        .as_ref()
+        .filter(|_| a_state.prepared_exit_kit_receipt_verified)
+        .map(|prepared| prepared.receipt.clone())
+        .unwrap_or_else(|| {
+            die("inter-channel transfer REFUSED: the source debit has no verified pre-sign exit kit in this process")
+        });
+    {
+        let b_dir = std::path::PathBuf::from(format!(
+            "../ch{}",
+            descriptor.destination_channel_id.as_u64()
+        ));
+        let (b_chain_id, b_rollup, _) = signer_exit_kit_context_at(&b_state, &b_dir)
+            .unwrap_or_else(|error| die(format!("inter-channel transfer REFUSED: {error}")));
+        if (b_chain_id, b_rollup) != (a_debit_kit.chain_id, a_debit_kit.rollup) {
+            die("inter-channel transfer REFUSED: source and destination are not on one Rollup");
+        }
+        if a_debit_kit.source_signed_head_digest != a_head.digest {
+            die(
+                "inter-channel transfer REFUSED: the source exit kit was verified for another head",
+            );
+        }
+        let l1_member_set_commitment =
+            CastExitKitL1View::open(&signer_rpc(), b_chain_id, b_rollup)
+                .and_then(|l1| l1.registered_member_set_commitment(trusted_a_record.channel_id))
+                .unwrap_or_else(|error| {
+                    die(format!(
+                        "inter-channel transfer REFUSED: cannot read the source channel's L1 registration: {error}"
+                    ))
+                });
+        verify_inter_channel_credit_source_evidence(
+            &a_head,
+            &trusted_a_record,
+            l1_member_set_commitment,
+            (
+                a_debit_kit.channel_id,
+                a_debit_kit.settled_tx_chain,
+                a_debit_kit.token_funds_digest,
+            ),
+            a_debit_kit.backing_processed_send_block_number,
+            a_debit_kit.backing_anchor_block_number,
+            &a_debit_kit.backing_root_anchor,
+        )
+        .unwrap_or_else(|error| die(format!("inter-channel transfer REFUSED: {}", error.0)));
+    }
+    // The destination verifies the source's kit itself in phase 2: hand it the exact envelope
+    // this process archived before the first source signature.
+    let a_debit_kit_envelope: serde_json::Value = {
+        let bytes = read_bounded_regular_file(
+            &exit_kit_receipt_archive_path(&a_debit_kit),
+            MAX_PUBLIC_BACKING_ENVELOPE_BYTES as u64,
+            "archived source pre-sign exit-kit envelope",
+        )
+        .unwrap_or_else(|error| die(error));
+        if sha256_bytes(&bytes) != a_debit_kit.archive_sha256 {
+            die("archived source pre-sign exit kit does not match its SHA-256 receipt");
+        }
+        serde_json::from_slice(&bytes)
+            .unwrap_or_else(|error| die(format!("parse archived source exit kit: {error}")))
+    };
+    a_debit_kit_envelope
+}
