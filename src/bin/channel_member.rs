@@ -4728,33 +4728,12 @@ fn verified_signer_exit_kit_receipt_at(
             "exit-kit source is not the signer's exact current head and channel record".into(),
         );
     }
-    let kit = envelope
-        .backing
-        .signed_head_exit_kit
-        .as_ref()
-        .ok_or_else(|| "verified public backing unexpectedly omitted its exit kit".to_string())?;
-    let receipt = SignerExitKitReceipt {
-        schema_version: SIGNER_EXIT_KIT_RECEIPT_SCHEMA_VERSION,
-        archive_sha256: sha256_bytes(envelope_bytes),
-        balance_verifier_data_sha256: vd_sha256,
-        chain_id,
-        rollup,
-        source_signed_head_digest: source_head.digest,
-        channel_id: kit.backing_public_inputs.channel_id,
-        settled_tx_chain: kit.backing_public_inputs.settled_tx_chain,
-        token_funds_digest: kit.backing_public_inputs.token_funds_digest,
-        backing_root: kit
-            .backing_public_inputs
-            .finalized_extended_state_commitment,
-        backing_anchor_block_number: kit.backing_public_inputs.anchor_block_number.as_u64(),
-        backing_processed_send_block_number: kit
-            .backing_public_inputs
-            .processed_send_block_number
-            .as_u64(),
-        // The ordinary (N-of-N head) verification establishes no anchor by itself: it also runs
-        // when a stored receipt is re-verified offline. `install-exit-kit` anchors explicitly.
-        backing_root_anchor: ExitKitAnchor::Unanchored,
-    };
+    let receipt = unanchored_exit_kit_receipt(
+        &envelope,
+        envelope_bytes,
+        (chain_id, rollup, vd_sha256),
+        source_head.digest,
+    )?;
     validate_exit_kit_receipt_for_head(&receipt, source_head)?;
     if require_current_source_head {
         validate_exit_kit_receipt_for_head(&receipt, &cli.snapshot.state)?;
@@ -4762,57 +4741,56 @@ fn verified_signer_exit_kit_receipt_at(
     Ok(receipt)
 }
 
-/// Cryptographically verify a PRE-SIGN exit-kit envelope for exactly `successor` and derive its
-/// receipt. The envelope carries the unsigned successor as its head; every Balance/backing proof
-/// check of the ordinary path applies, only the N-of-N check is replaced by digest equality.
 fn verified_prepared_exit_kit_receipt(
     cli: &CliState,
     envelope_bytes: &[u8],
     successor: &ChannelState,
 ) -> Result<SignerExitKitReceipt, String> {
+    verified_proposed_exit_kit_receipt(
+        cli,
+        envelope_bytes,
+        successor,
+        &cli.snapshot.record,
+        "prepared",
+    )
+}
+
+/// Cryptographically verify an exit-kit envelope whose head is the not-yet-signed `head` of the
+/// channel `record` describes, anchor its backing root to the real chain, and derive its receipt.
+/// `what` names the kit in messages.
+fn verified_proposed_exit_kit_receipt(
+    cli: &CliState,
+    envelope_bytes: &[u8],
+    head: &ChannelState,
+    record: &ChannelRecord,
+    what: &str,
+) -> Result<SignerExitKitReceipt, String> {
     let envelope = parse_public_close_backing_envelope(envelope_bytes)
-        .map_err(|error| format!("parse prepared signer exit-kit envelope: {error}"))?;
+        .map_err(|error| format!("parse {what} signer exit-kit envelope: {error}"))?;
     let (chain_id, rollup, vd_sha256) = signer_exit_kit_context(cli)?;
     let expected = PublicCloseExpectations {
-        channel_id: cli.snapshot.record.channel_id,
+        channel_id: record.channel_id,
         chain_id,
         rollup,
         balance_verifier_data_sha256: Some(vd_sha256),
     };
-    let verification = verify_public_backing_proposed(&envelope, &expected, successor.digest)
-        .map_err(|error| format!("cryptographically verify prepared exit kit: {error}"))?;
+    let verification = verify_public_backing_proposed(&envelope, &expected, head.digest)
+        .map_err(|error| format!("cryptographically verify {what} exit kit: {error}"))?;
     if !verification.self_verified {
         return Err("public backing verifier returned a non-verified receipt".into());
     }
-    if envelope.backing.channel_record != cli.snapshot.record {
-        return Err("prepared exit kit is not for the signer's exact channel record".into());
+    if envelope.backing.channel_record != *record {
+        return Err(format!(
+            "{what} exit kit is not for the expected channel record"
+        ));
     }
-    let kit = envelope
-        .backing
-        .signed_head_exit_kit
-        .as_ref()
-        .ok_or_else(|| "verified prepared backing unexpectedly omitted its exit kit".to_string())?;
-    let receipt = SignerExitKitReceipt {
-        schema_version: SIGNER_EXIT_KIT_RECEIPT_SCHEMA_VERSION,
-        archive_sha256: sha256_bytes(envelope_bytes),
-        balance_verifier_data_sha256: vd_sha256,
-        chain_id,
-        rollup,
-        source_signed_head_digest: successor.digest,
-        channel_id: kit.backing_public_inputs.channel_id,
-        settled_tx_chain: kit.backing_public_inputs.settled_tx_chain,
-        token_funds_digest: kit.backing_public_inputs.token_funds_digest,
-        backing_root: kit
-            .backing_public_inputs
-            .finalized_extended_state_commitment,
-        backing_anchor_block_number: kit.backing_public_inputs.anchor_block_number.as_u64(),
-        backing_processed_send_block_number: kit
-            .backing_public_inputs
-            .processed_send_block_number
-            .as_u64(),
-        backing_root_anchor: ExitKitAnchor::Unanchored,
-    };
-    validate_exit_kit_receipt_for_head(&receipt, successor)?;
+    let receipt = unanchored_exit_kit_receipt(
+        &envelope,
+        envelope_bytes,
+        (chain_id, rollup, vd_sha256),
+        head.digest,
+    )?;
+    validate_exit_kit_receipt_for_head(&receipt, head)?;
     // SECURITY (hunt-2 T1-4): the proofs above hold over ANY history a prover chose. Tie the
     // kit's root to the real chain now, from this signer's own journal and its own read of the
     // Rollup, and refuse when that fails. This is a read of current state; nothing here waits.
@@ -4821,8 +4799,42 @@ fn verified_prepared_exit_kit_receipt(
         backing_root_anchor,
         ..receipt
     };
-    require_anchored_exit_kit_receipt(&receipt, successor)?;
+    require_anchored_exit_kit_receipt(&receipt, head)?;
     Ok(receipt)
+}
+
+/// The receipt of a verified envelope's exit kit, before its backing root is anchored. `context`
+/// is the signer's chain id, Rollup and Balance verifier-data hash.
+fn unanchored_exit_kit_receipt(
+    envelope: &intmax3_zkp::public_close_prover::PublicCloseBackingEnvelope,
+    envelope_bytes: &[u8],
+    context: (u64, Address, [u8; 32]),
+    source_signed_head_digest: Bytes32,
+) -> Result<SignerExitKitReceipt, String> {
+    let (chain_id, rollup, balance_verifier_data_sha256) = context;
+    let kit = envelope
+        .backing
+        .signed_head_exit_kit
+        .as_ref()
+        .ok_or_else(|| "verified public backing unexpectedly omitted its exit kit".to_string())?;
+    let inputs = &kit.backing_public_inputs;
+    Ok(SignerExitKitReceipt {
+        schema_version: SIGNER_EXIT_KIT_RECEIPT_SCHEMA_VERSION,
+        archive_sha256: sha256_bytes(envelope_bytes),
+        balance_verifier_data_sha256,
+        chain_id,
+        rollup,
+        source_signed_head_digest,
+        channel_id: inputs.channel_id,
+        settled_tx_chain: inputs.settled_tx_chain,
+        token_funds_digest: inputs.token_funds_digest,
+        backing_root: inputs.finalized_extended_state_commitment,
+        backing_anchor_block_number: inputs.anchor_block_number.as_u64(),
+        backing_processed_send_block_number: inputs.processed_send_block_number.as_u64(),
+        // Verification alone establishes no anchor: it also runs when a stored receipt is
+        // re-verified offline. The caller anchors explicitly.
+        backing_root_anchor: ExitKitAnchor::Unanchored,
+    })
 }
 
 /// The anchor half of the pre-sign gate, on a receipt whose anchor was established by this
@@ -6490,16 +6502,12 @@ fn choose_close_head(
 
 fn read_finalized_state_root(rpc: &str, rollup: &str, root: &Bytes32) -> bool {
     const TRUE_WORD: &str = "0x0000000000000000000000000000000000000000000000000000000000000001";
-    cast(&[
-        "call",
+    cast_call(
+        rpc,
         rollup,
         "isFinalizedStateRoot(bytes32)",
-        &root.to_hex(),
-        "--rpc-url",
-        rpc,
-    ])
-    .trim()
-        == TRUE_WORD
+        &[&root.to_hex()],
+    ) == TRUE_WORD
 }
 
 /// One retained public exit-kit envelope: the head it was proved for, and the kit's backing
@@ -7379,28 +7387,18 @@ fn cmd_close(args: &[String]) {
     )
     .unwrap_or_else(|e| die(format!("stage close_intent_mle.json: {e}")));
     eprintln!("[close] submitCloseIntent via forge RunClose step…");
-    let mut forge = std::process::Command::new("forge");
-    forge.current_dir(&contracts_dir).args([
-        "script",
-        "script/RunClose.s.sol",
-        "--sig",
-        "closeIntentStep()",
-        "--rpc-url",
+    broadcast_run_close_step(
+        &contracts_dir,
         &rpc,
-        "--broadcast",
-    ]);
-    l1_signer.get().append_to_command(&mut forge);
-    let status = forge
-        .env("ROLLUP", &backing.rollup)
-        .env("MANAGER", &manager)
-        .env("SV", &sv)
-        .status()
-        .unwrap_or_else(|e| die(format!("forge submitCloseIntent failed to start: {e}")));
-    if !status.success() {
-        die(
-            "forge submitCloseIntent step failed (set CLOSE_SV to the settlement verifier address; ensure the close VK is initialized)",
-        );
-    }
+        l1_signer.get(),
+        ("closeIntentStep()", "submitCloseIntent"),
+        &[
+            ("ROLLUP", backing.rollup.as_str()),
+            ("MANAGER", manager.as_str()),
+            ("SV", sv.as_str()),
+        ],
+        "forge submitCloseIntent step failed (set CLOSE_SV to the settlement verifier address; ensure the close VK is initialized)",
+    );
     // The posted-head line is read by `api/lib/posted-head-close.js`; keep its shape.
     if let Some(posted_block_number) = posted_head_block_number {
         println!(
@@ -7990,6 +7988,48 @@ fn cmd_prove_claim_delegation() {
         .unwrap_or_else(|e| die(format!("prove-claim-delegation: write artifact: {e}")));
 }
 
+fn claim_recipient_from_env() -> Address {
+    std::env::var("CLAIM_RECIPIENT")
+        .ok()
+        .and_then(|s| Address::from_hex(&s).ok())
+        .unwrap_or_else(|| {
+            die("set CLAIM_RECIPIENT=0x<20-byte member L1 recipient> (must equal the registered recipient)")
+        })
+}
+
+/// Broadcasts one `RunClose.s.sol` step with the L1 signer. `step` is the script entry point and
+/// the name it is reported under; a step that does not succeed ends the process with `failure`.
+fn broadcast_run_close_step(
+    contracts_dir: &Path,
+    rpc: &str,
+    signer: &L1Signer,
+    step: (&str, &str),
+    environment: &[(&str, &str)],
+    failure: &str,
+) {
+    let (entry_point, name) = step;
+    let mut forge = Command::new("forge");
+    forge.current_dir(contracts_dir).args([
+        "script",
+        "script/RunClose.s.sol",
+        "--sig",
+        entry_point,
+        "--rpc-url",
+        rpc,
+        "--broadcast",
+    ]);
+    signer.append_to_command(&mut forge);
+    for (variable, value) in environment {
+        forge.env(variable, value);
+    }
+    let status = forge
+        .status()
+        .unwrap_or_else(|e| die(format!("forge {name} failed to start: {e}")));
+    if !status.success() {
+        die(failure);
+    }
+}
+
 /// A-3 P4: a member claims their slot balance from the CLOSED channel. Builds the withdrawal-claim
 /// MLE proof via the verified `WithdrawalClaimProver` (the amount is DERIVED by decrypting the
 /// member's own slot ciphertext, so it cannot over-claim), submits it (`submitWithdrawalClaim` via
@@ -8019,12 +8059,7 @@ fn cmd_claim(args: &[String]) {
         .map(|s| s.parse().unwrap_or_else(|_| die("bad [token_slot]")))
         .unwrap_or(0);
     require_active_settlement_binding(&rpc, &manager, None, None);
-    let recipient = std::env::var("CLAIM_RECIPIENT")
-        .ok()
-        .and_then(|s| Address::from_hex(&s).ok())
-        .unwrap_or_else(|| {
-            die("set CLAIM_RECIPIENT=0x<20-byte member L1 recipient> (must equal the registered recipient)")
-        });
+    let recipient = claim_recipient_from_env();
     let l1_signer = LazyL1Signer::new(&rpc);
 
     // A33 pull-only phase (opt-in): replay the exact proof-scoped nullifier recorded with the
@@ -8160,26 +8195,14 @@ fn cmd_claim(args: &[String]) {
     )
     .unwrap_or_else(|e| die(format!("stage withdrawal_claim_mle.json: {e}")));
     eprintln!("[claim] submitWithdrawalClaim via forge…");
-    let mut forge = std::process::Command::new("forge");
-    forge.current_dir(&contracts_dir).args([
-        "script",
-        "script/RunClose.s.sol",
-        "--sig",
-        "submitWithdrawalClaimStep()",
-        "--rpc-url",
+    broadcast_run_close_step(
+        &contracts_dir,
         &rpc,
-        "--broadcast",
-    ]);
-    l1_signer.get().append_to_command(&mut forge);
-    let status = forge
-        .env("MANAGER", &manager)
-        .status()
-        .unwrap_or_else(|e| die(format!("forge submitWithdrawalClaim failed to start: {e}")));
-    if !status.success() {
-        die(
-            "forge submitWithdrawalClaim step failed (ensure the withdrawal-claim VK is initialized and funds were pulled into the manager)",
-        );
-    }
+        l1_signer.get(),
+        ("submitWithdrawalClaimStep()", "submitWithdrawalClaim"),
+        &[("MANAGER", manager.as_str())],
+        "forge submitWithdrawalClaim step failed (ensure the withdrawal-claim VK is initialized and funds were pulled into the manager)",
+    );
     let recipient_hex = recipient.to_hex();
     eprintln!(
         "[claim] claimWithdrawalCredit({}) for exact proof payout (recipient {recipient_hex})…",
@@ -8718,27 +8741,14 @@ fn cmd_cancel_close(args: &[String]) {
     .unwrap_or_else(|e| die(format!("stage cancel_close_mle.json: {e}")));
     let sv = std::env::var("CANCEL_SV").unwrap_or_default();
     eprintln!("[cancel-close] cancelClose via forge RunClose step…");
-    let mut forge = Command::new("forge");
-    forge.current_dir(&contracts_dir).args([
-        "script",
-        "script/RunClose.s.sol",
-        "--sig",
-        "cancelCloseStep()",
-        "--rpc-url",
+    broadcast_run_close_step(
+        &contracts_dir,
         &rpc,
-        "--broadcast",
-    ]);
-    l1_signer.get().append_to_command(&mut forge);
-    let status = forge
-        .env("MANAGER", &manager)
-        .env("SV", &sv)
-        .status()
-        .unwrap_or_else(|e| die(format!("forge cancelClose failed to start: {e}")));
-    if !status.success() {
-        die(
-            "forge cancelClose step failed (set CANCEL_SV to the settlement verifier; ensure the cancel-close VK is initialized and a close is pending)",
-        );
-    }
+        l1_signer.get(),
+        ("cancelCloseStep()", "cancelClose"),
+        &[("MANAGER", manager.as_str()), ("SV", sv.as_str())],
+        "forge cancelClose step failed (set CANCEL_SV to the settlement verifier; ensure the cancel-close VK is initialized and a close is pending)",
+    );
     println!("[cancel-close] cancelClose submitted on-chain; channel status restored to Active.");
     // Immunefi #105667: the cancel opened a thaw. It exists so the block the freeze withheld can
     // post; no close can be requested before it ends.
@@ -8970,12 +8980,7 @@ fn cmd_post_close_claim(args: &[String]) {
         .cloned()
         .unwrap_or_else(|| "http://localhost:8545".to_string());
     require_active_settlement_binding(&rpc, &manager, None, None);
-    let recipient = std::env::var("CLAIM_RECIPIENT")
-        .ok()
-        .and_then(|s| Address::from_hex(&s).ok())
-        .unwrap_or_else(|| {
-            die("set CLAIM_RECIPIENT=0x<20-byte member L1 recipient> (must equal the registered recipient)")
-        });
+    let recipient = claim_recipient_from_env();
     let l1_signer = LazyL1Signer::new(&rpc);
     // F4: resolve + validate the contracts checkout BEFORE the heavy post-close-claim proof (see
     // `require_contracts_dir`).
@@ -9088,26 +9093,14 @@ fn cmd_post_close_claim(args: &[String]) {
     )
     .unwrap_or_else(|e| die(format!("stage post_close_claim_mle.json: {e}")));
     eprintln!("[post-close-claim] submitPostCloseClaim via forge RunClose step…");
-    let mut forge = Command::new("forge");
-    forge.current_dir(&contracts_dir).args([
-        "script",
-        "script/RunClose.s.sol",
-        "--sig",
-        "submitPostCloseClaimStep()",
-        "--rpc-url",
+    broadcast_run_close_step(
+        &contracts_dir,
         &rpc,
-        "--broadcast",
-    ]);
-    l1_signer.get().append_to_command(&mut forge);
-    let status = forge
-        .env("MANAGER", &manager)
-        .status()
-        .unwrap_or_else(|e| die(format!("forge submitPostCloseClaim failed to start: {e}")));
-    if !status.success() {
-        die(
-            "forge submitPostCloseClaim step failed (ensure the post-close-claim VK is initialized and the channel is finalized)",
-        );
-    }
+        l1_signer.get(),
+        ("submitPostCloseClaimStep()", "submitPostCloseClaim"),
+        &[("MANAGER", manager.as_str())],
+        "forge submitPostCloseClaim step failed (ensure the post-close-claim VK is initialized and the channel is finalized)",
+    );
     let recipient_hex = recipient.to_hex();
     eprintln!(
         "[post-close-claim] claimWithdrawalCredit({}) exact payout (recipient {recipient_hex})…",
@@ -9336,28 +9329,24 @@ fn load_or_create_full_withdrawal_operation(
 ) -> (PathBuf, PathBuf, FullWithdrawalOperationJournal) {
     let operation_dir = full_withdrawal_operation_dir(&key);
     let journal_path = operation_dir.join("operation.json");
-    if journal_path.exists() {
-        secure_private_path(&journal_path);
-        let bytes = fs::read(&journal_path)
-            .unwrap_or_else(|error| die(format!("read {}: {error}", journal_path.display())));
-        let journal: FullWithdrawalOperationJournal = serde_json::from_slice(&bytes)
-            .unwrap_or_else(|error| die(format!("parse {}: {error}", journal_path.display())));
-        if journal.version != FULL_WITHDRAWAL_JOURNAL_VERSION || journal.key != key {
-            die(format!(
-                "withdrawal operation slot {} already contains a different chain/rollup/channel/manager/amount/token lifecycle; refusing a second deposit",
-                journal_path.display()
-            ));
-        }
-        return (operation_dir, journal_path, journal);
-    }
-    let journal = FullWithdrawalOperationJournal {
-        version: FULL_WITHDRAWAL_JOURNAL_VERSION,
-        key,
-        artifacts: None,
-        calls: BTreeMap::new(),
-        complete: false,
-    };
-    write_private_json_at(&journal_path, &journal);
+    let journal = load_or_create_private_journal(
+        &journal_path,
+        |journal: &FullWithdrawalOperationJournal| {
+            if journal.version != FULL_WITHDRAWAL_JOURNAL_VERSION || journal.key != key {
+                die(format!(
+                    "withdrawal operation slot {} already contains a different chain/rollup/channel/manager/amount/token lifecycle; refusing a second deposit",
+                    journal_path.display()
+                ));
+            }
+        },
+        || FullWithdrawalOperationJournal {
+            version: FULL_WITHDRAWAL_JOURNAL_VERSION,
+            key: key.clone(),
+            artifacts: None,
+            calls: BTreeMap::new(),
+            complete: false,
+        },
+    );
     (operation_dir, journal_path, journal)
 }
 
@@ -9581,43 +9570,59 @@ fn load_or_create_proof_da_post_journal(
     state_root: &str,
     max_rounds: usize,
 ) -> ProofDaPostJournal {
+    load_or_create_private_journal(
+        path,
+        |journal: &ProofDaPostJournal| {
+            if journal.version != PROOF_DA_POST_JOURNAL_VERSION
+                || journal.chain_id != chain_id
+                || !same_hex_value(&journal.rollup, rollup)
+                || !same_hex_value(&journal.submitter, submitter)
+                || !same_hex_value(&journal.proof_hash, proof_hash)
+                || journal.proof_length != proof_length
+                || !same_hex_value(&journal.state_root, state_root)
+                || journal.rounds.len() > max_rounds
+                || journal
+                    .rounds
+                    .iter()
+                    .enumerate()
+                    .any(|(index, round)| round.round_index != index)
+            {
+                die(format!(
+                    "proof-DA journal {} does not describe this exact chain/rollup/proof lifecycle",
+                    path.display()
+                ));
+            }
+        },
+        || ProofDaPostJournal {
+            version: PROOF_DA_POST_JOURNAL_VERSION,
+            chain_id,
+            rollup: rollup.to_string(),
+            submitter: submitter.to_string(),
+            proof_hash: proof_hash.to_string(),
+            proof_length,
+            state_root: state_root.to_string(),
+            rounds: Vec::new(),
+        },
+    )
+}
+
+/// Reads the private JSON journal at `path` and has `check` accept it (it ends the process
+/// otherwise), or, when there is none, durably writes the one `create` returns.
+fn load_or_create_private_journal<T: Serialize + for<'de> Deserialize<'de>>(
+    path: &Path,
+    check: impl FnOnce(&T),
+    create: impl FnOnce() -> T,
+) -> T {
     if path.exists() {
         secure_private_path(path);
         let bytes =
             fs::read(path).unwrap_or_else(|error| die(format!("read {}: {error}", path.display())));
-        let journal: ProofDaPostJournal = serde_json::from_slice(&bytes)
+        let journal: T = serde_json::from_slice(&bytes)
             .unwrap_or_else(|error| die(format!("parse {}: {error}", path.display())));
-        if journal.version != PROOF_DA_POST_JOURNAL_VERSION
-            || journal.chain_id != chain_id
-            || !same_hex_value(&journal.rollup, rollup)
-            || !same_hex_value(&journal.submitter, submitter)
-            || !same_hex_value(&journal.proof_hash, proof_hash)
-            || journal.proof_length != proof_length
-            || !same_hex_value(&journal.state_root, state_root)
-            || journal.rounds.len() > max_rounds
-            || journal
-                .rounds
-                .iter()
-                .enumerate()
-                .any(|(index, round)| round.round_index != index)
-        {
-            die(format!(
-                "proof-DA journal {} does not describe this exact chain/rollup/proof lifecycle",
-                path.display()
-            ));
-        }
+        check(&journal);
         return journal;
     }
-    let journal = ProofDaPostJournal {
-        version: PROOF_DA_POST_JOURNAL_VERSION,
-        chain_id,
-        rollup: rollup.to_string(),
-        submitter: submitter.to_string(),
-        proof_hash: proof_hash.to_string(),
-        proof_length,
-        state_root: state_root.to_string(),
-        rounds: Vec::new(),
-    };
+    let journal = create();
     write_private_json_at(path, &journal);
     journal
 }
@@ -10249,17 +10254,9 @@ fn cmd_l1_call(args: &[String]) {
     );
 }
 
-/// Wait until the RPC has a receipt for `tx_hash` (as `cast send` does before it returns).
 fn wait_for_l1_receipt(rpc: &str, tx_hash: &str, what: &str) {
     for _ in 0..300 {
-        let output = Command::new("cast")
-            .args(["receipt", tx_hash, "--json", "--async", "--rpc-url", rpc])
-            .output()
-            .unwrap_or_else(|e| die(format!("cast receipt failed to start: {e}")));
-        if output.status.success()
-            && serde_json::from_slice::<serde_json::Value>(&output.stdout)
-                .is_ok_and(|value| value.is_object())
-        {
+        if try_blob_receipt(rpc, tx_hash).is_some_and(|receipt| receipt.is_object()) {
             return;
         }
         std::thread::sleep(std::time::Duration::from_secs(3));
@@ -10273,66 +10270,34 @@ fn full_withdrawal_intent_tx_hash_in_block(
     block: &serde_json::Value,
     intent: &FullWithdrawalCallIntent,
 ) -> Result<Option<String>, String> {
-    let transactions = block["transactions"]
-        .as_array()
-        .ok_or_else(|| "full block has no transactions array".to_string())?;
-    for transaction in transactions {
-        let Some(from) = transaction["from"].as_str() else {
-            continue;
-        };
-        if !from.eq_ignore_ascii_case(&intent.caller) {
-            continue;
-        }
-        let nonce = json_u64_quantity(&transaction["nonce"], "transaction nonce")?;
-        if nonce != intent.caller_nonce {
-            continue;
-        }
-        let target = transaction["to"].as_str().unwrap_or_default();
-        let calldata = transaction["input"]
-            .as_str()
-            .or_else(|| transaction["data"].as_str())
-            .ok_or_else(|| "transaction at intended nonce has no calldata".to_string())?;
-        let value = json_u64_quantity(&transaction["value"], "transaction value")?;
-        if !target.eq_ignore_ascii_case(&intent.target)
-            || !same_hex_value(calldata, &intent.calldata)
-            || value != intent.value
-        {
-            return Err(format!(
-                "sender nonce {} was replaced: target={target}, value={value}",
-                intent.caller_nonce
-            ));
-        }
-        return transaction["hash"]
-            .as_str()
-            .filter(|hash| !hash.is_empty())
-            .map(|hash| Some(hash.to_string()))
-            .ok_or_else(|| "exact transaction has no hash".to_string());
+    let Some((transaction, target, calldata)) =
+        sender_nonce_transaction(block, &intent.caller, intent.caller_nonce)?
+    else {
+        return Ok(None);
+    };
+    let value = json_u64_quantity(&transaction["value"], "transaction value")?;
+    if !target.eq_ignore_ascii_case(&intent.target)
+        || !same_hex_value(calldata, &intent.calldata)
+        || value != intent.value
+    {
+        return Err(format!(
+            "sender nonce {} was replaced: target={target}, value={value}",
+            intent.caller_nonce
+        ));
     }
-    Ok(None)
+    exact_transaction_hash(transaction).map(Some)
 }
 
 fn scan_finalized_full_withdrawal_intent(
     rpc: &str,
     intent: &FullWithdrawalCallIntent,
 ) -> Option<String> {
-    let durable = read_durable_l1_checkpoint(rpc, rpc_chain_id(rpc));
-    if durable.block_number < intent.start_block {
-        return None;
-    }
-    for block_number in intent.start_block..=durable.block_number {
-        let block_arg = block_number.to_string();
-        let raw = cast(&["block", &block_arg, "--full", "--json", "--rpc-url", rpc]);
-        let block: serde_json::Value = serde_json::from_str(raw.trim())
-            .unwrap_or_else(|error| die(format!("parse full block {block_number}: {error}")));
-        match full_withdrawal_intent_tx_hash_in_block(&block, intent) {
-            Ok(Some(hash)) => return Some(hash),
-            Ok(None) => {}
-            Err(error) => die(format!(
-                "full-withdrawal transaction at persisted sender nonce is not the exact intended call: {error}"
-            )),
-        }
-    }
-    None
+    scan_durable_blocks_for_intent(
+        rpc,
+        intent.start_block,
+        "full-withdrawal transaction",
+        |block| full_withdrawal_intent_tx_hash_in_block(block, intent),
+    )
 }
 
 fn wait_for_finalized_full_withdrawal_call(
@@ -10341,11 +10306,7 @@ fn wait_for_finalized_full_withdrawal_call(
     transaction_hash: &str,
     intent: &FullWithdrawalCallIntent,
 ) -> FullWithdrawalCallConfirmation {
-    let timeout_secs = std::env::var("INTMAX_L1_FINALITY_TIMEOUT_SECS")
-        .ok()
-        .and_then(|raw| raw.parse::<u64>().ok())
-        .unwrap_or(3_600)
-        .clamp(1, 86_400);
+    let timeout_secs = l1_finality_timeout_secs();
     let started = std::time::Instant::now();
     loop {
         if let Some(receipt) = try_blob_receipt(rpc, transaction_hash) {
@@ -10364,12 +10325,7 @@ fn wait_for_finalized_full_withdrawal_call(
             {
                 die("full-withdrawal receipt identity differs from the durable intent");
             }
-            let status = receipt["status"]
-                .as_str()
-                .map(|status| status == "0x1" || status == "1")
-                .or_else(|| receipt["status"].as_u64().map(|status| status == 1))
-                .unwrap_or(false);
-            if !status {
+            if !receipt_succeeded(&receipt) {
                 die(format!(
                     "full-withdrawal transaction {transaction_hash} reverted; the operation journal is retained and no alternative call will be attempted"
                 ));
@@ -10393,66 +10349,21 @@ fn wait_for_finalized_full_withdrawal_call(
                 .unwrap_or_else(|error| die(format!("parse receipt block hash: {error}")));
             let block_number = receipt_quantity(&receipt, "blockNumber");
             let durable_before = read_durable_l1_checkpoint(rpc, chain_id);
-            if block_number <= durable_before.block_number {
-                let block_tag = format!("0x{block_number:x}");
-                let canonical = rpc_block_json(rpc, &block_tag)
-                    .and_then(|raw| {
-                        parse_l1_checkpoint_block(&raw, chain_id, durable_before.source)
-                    })
-                    .unwrap_or_else(|error| {
-                        die(format!(
-                            "read canonical full-withdrawal receipt block: {error}"
-                        ))
-                    });
-                validate_receipt_block_evidence(
-                    block_number,
-                    block_hash,
-                    &canonical,
-                    &durable_before,
-                )
-                .unwrap_or_else(|error| {
-                    die(format!(
-                        "full-withdrawal transaction {transaction_hash} is not canonical/final: {error}"
-                    ))
-                });
-                let second = try_blob_receipt(rpc, transaction_hash).unwrap_or_else(|| {
-                    die("full-withdrawal receipt disappeared during final read-back")
-                });
-                for field in [
-                    "transactionHash",
-                    "blockHash",
-                    "blockNumber",
-                    "status",
-                    "from",
-                    "to",
-                    "logs",
-                ] {
-                    if receipt[field] != second[field] {
-                        die(format!(
-                            "full-withdrawal receipt field {field} changed during final read-back"
-                        ));
-                    }
-                }
-                revalidate_l1_checkpoint(rpc, &durable_before);
-                let durable_after = read_durable_l1_checkpoint(rpc, chain_id);
-                if durable_after.source != durable_before.source
-                    || durable_after.block_number < durable_before.block_number
-                    || (durable_after.block_number == durable_before.block_number
-                        && (durable_after.block_hash != durable_before.block_hash
-                            || durable_after.parent_hash != durable_before.parent_hash))
-                {
-                    die(
-                        "durable L1 head regressed or changed during full-withdrawal receipt read-back",
-                    );
-                }
-                durable_after
-                    .covers_receipt(block_number, block_hash)
-                    .unwrap_or_else(|error| die(format!("receipt lost finality: {error}")));
+            if let Some(finalized_checkpoint) = finalized_receipt_checkpoint(
+                rpc,
+                chain_id,
+                transaction_hash,
+                &receipt,
+                block_number,
+                block_hash,
+                &durable_before,
+                "full-withdrawal",
+            ) {
                 return FullWithdrawalCallConfirmation {
                     transaction_hash: transaction_hash.to_string(),
                     block_hash: block_hash_text.to_string(),
                     block_number,
-                    finalized_checkpoint: durable_after,
+                    finalized_checkpoint,
                 };
             }
         }
@@ -10903,12 +10814,7 @@ fn finalized_external_event_confirmation(
         .unwrap_or_else(|error| die(error));
     let receipt = try_blob_receipt(rpc, transaction_hash)
         .unwrap_or_else(|| die("external completion event transaction has no mined receipt"));
-    let status = receipt["status"]
-        .as_str()
-        .map(|status| status == "0x1" || status == "1")
-        .or_else(|| receipt["status"].as_u64().map(|status| status == 1))
-        .unwrap_or(false);
-    if !status
+    if !receipt_succeeded(&receipt)
         || !same_hex_value(
             receipt["transactionHash"].as_str().unwrap_or_default(),
             transaction_hash,
@@ -10982,40 +10888,19 @@ fn finalized_external_event_confirmation(
         }
     }
     let durable_before = read_durable_l1_checkpoint(rpc, chain_id);
-    let tag = format!("0x{block_number:x}");
-    let canonical = rpc_block_json(rpc, &tag)
-        .and_then(|raw| parse_l1_checkpoint_block(&raw, chain_id, durable_before.source))
-        .unwrap_or_else(|error| die(format!("read external completion block: {error}")));
-    validate_receipt_block_evidence(block_number, block_hash, &canonical, &durable_before)
-        .unwrap_or_else(|error| {
-            die(format!(
-                "external completion is not canonical/final: {error}"
-            ))
-        });
-    let second = try_blob_receipt(rpc, transaction_hash)
-        .unwrap_or_else(|| die("external completion receipt disappeared during read-back"));
-    for field in [
-        "transactionHash",
-        "blockHash",
-        "blockNumber",
-        "status",
-        "from",
-        "to",
-        "logs",
-    ] {
-        if receipt[field] != second[field] {
-            die(format!(
-                "external completion receipt field {field} changed during read-back"
-            ));
-        }
-    }
-    revalidate_l1_checkpoint(rpc, &durable_before);
-    let durable_after = read_durable_l1_checkpoint(rpc, chain_id);
-    validate_durable_checkpoint_advancement(&durable_before, &durable_after)
-        .unwrap_or_else(|error| die(format!("external completion checkpoint: {error}")));
-    durable_after
-        .covers_receipt(block_number, block_hash)
-        .unwrap_or_else(|error| die(format!("external completion lost finality: {error}")));
+    let durable_after = finalized_receipt_checkpoint(
+        rpc,
+        chain_id,
+        transaction_hash,
+        &receipt,
+        block_number,
+        block_hash,
+        &durable_before,
+        "external completion",
+    )
+    .unwrap_or_else(|| {
+        die("external completion is not canonical/final: its block is above the durable head")
+    });
     FullWithdrawalCallConfirmation {
         transaction_hash: transaction_hash.to_string(),
         block_hash: block_hash_text.to_string(),
@@ -11199,11 +11084,7 @@ fn wait_for_finalized_blob_submission(
     u64,
     intmax3_zkp::l1_finality::L1FinalizedCheckpoint,
 ) {
-    let timeout_secs = std::env::var("INTMAX_L1_FINALITY_TIMEOUT_SECS")
-        .ok()
-        .and_then(|raw| raw.parse::<u64>().ok())
-        .unwrap_or(3_600)
-        .clamp(1, 86_400);
+    let timeout_secs = l1_finality_timeout_secs();
     let started = std::time::Instant::now();
     loop {
         if let Some(receipt) = try_blob_receipt(rpc, tx_hash) {
@@ -11230,57 +11111,16 @@ fn wait_for_finalized_blob_submission(
                 .unwrap_or_else(|error| die(format!("parse blob-post block hash: {error}")));
             let block_number = receipt_quantity(&receipt, "blockNumber");
             let durable_before = read_durable_l1_checkpoint(rpc, chain_id);
-            if block_number <= durable_before.block_number {
-                let receipt_block_tag = format!("0x{block_number:x}");
-                let canonical_receipt_block = rpc_block_json(rpc, &receipt_block_tag)
-                    .and_then(|raw| {
-                        parse_l1_checkpoint_block(&raw, chain_id, durable_before.source)
-                    })
-                    .unwrap_or_else(|error| {
-                        die(format!("read canonical blob receipt block: {error}"))
-                    });
-                validate_receipt_block_evidence(
-                    block_number,
-                    block_hash,
-                    &canonical_receipt_block,
-                    &durable_before,
-                )
-                .unwrap_or_else(|error| {
-                    die(format!(
-                        "blob transaction {tx_hash} is not canonical/final: {error}"
-                    ))
-                });
-
-                let second = try_blob_receipt(rpc, tx_hash)
-                    .unwrap_or_else(|| die("blob-post receipt disappeared during final read-back"));
-                for field in [
-                    "transactionHash",
-                    "blockHash",
-                    "blockNumber",
-                    "status",
-                    "from",
-                    "to",
-                    "logs",
-                ] {
-                    if receipt[field] != second[field] {
-                        die(format!(
-                            "blob-post receipt field {field} changed during final read-back"
-                        ));
-                    }
-                }
-                revalidate_l1_checkpoint(rpc, &durable_before);
-                let durable_after = read_durable_l1_checkpoint(rpc, chain_id);
-                if durable_after.source != durable_before.source
-                    || durable_after.block_number < durable_before.block_number
-                    || (durable_after.block_number == durable_before.block_number
-                        && (durable_after.block_hash != durable_before.block_hash
-                            || durable_after.parent_hash != durable_before.parent_hash))
-                {
-                    die("durable L1 head regressed or changed during blob receipt read-back");
-                }
-                durable_after
-                    .covers_receipt(block_number, block_hash)
-                    .unwrap_or_else(|error| die(format!("blob receipt lost finality: {error}")));
+            if let Some(durable_after) = finalized_receipt_checkpoint(
+                rpc,
+                chain_id,
+                tx_hash,
+                &receipt,
+                block_number,
+                block_hash,
+                &durable_before,
+                "blob-post",
+            ) {
                 let submission_id = submitted_id_from_receipt(
                     &receipt,
                     rollup,
@@ -12628,7 +12468,7 @@ fn cmd_withdraw(args: &[String]) {
         &rpc,
         &rollup,
         "pendingWithdrawals(address)",
-        &manager,
+        &[&manager],
         pull_native_confirmation.finalized_checkpoint.block_number,
     ) != 0
     {
@@ -12716,12 +12556,11 @@ fn cmd_withdraw(args: &[String]) {
                 intent.value,
             )
         };
-        if read_u64_view2_at(
+        if read_u64_view_at(
             &rpc,
             &rollup,
             "pendingTokenWithdrawals(uint32,address)",
-            &token_index_text,
-            &manager,
+            &[&token_index_text, &manager],
             confirmation.finalized_checkpoint.block_number,
         ) != 0
         {
@@ -16796,21 +16635,6 @@ fn prepare_real_settlement_binding(
     }
 }
 
-fn settlement_artifact_quantity(value: &serde_json::Value, what: &str) -> Result<u64, String> {
-    if let Some(value) = value.as_u64() {
-        return Ok(value);
-    }
-    let raw = value
-        .as_str()
-        .ok_or_else(|| format!("{what} is neither a JSON integer nor a quantity string"))?;
-    if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
-        u64::from_str_radix(hex, 16).map_err(|e| format!("parse {what} {raw:?}: {e}"))
-    } else {
-        raw.parse::<u64>()
-            .map_err(|e| format!("parse {what} {raw:?}: {e}"))
-    }
-}
-
 fn settlement_artifact_string<'a>(
     value: &'a serde_json::Value,
     key: &str,
@@ -17380,7 +17204,7 @@ fn validate_settlement_mle_v2_pair(
         pin.circuit_digest[0], pin.circuit_digest[1], pin.circuit_digest[2], pin.circuit_digest[3]
     );
     if core_args.len() != 6
-        || settlement_artifact_quantity(
+        || json_u64_quantity(
             &serde_json::Value::String(core_args.first().copied().unwrap_or_default().into()),
             &format!("{core_what} chain id"),
         )? != chain_id
@@ -17504,7 +17328,7 @@ fn validate_settlement_broadcast_value(
     let artifact_chain = artifact
         .get("chain")
         .ok_or_else(|| "broadcast artifact has no chain".to_string())?;
-    if settlement_artifact_quantity(artifact_chain, "broadcast chain")? != intent.chain_id {
+    if json_u64_quantity(artifact_chain, "broadcast chain")? != intent.chain_id {
         return Err(format!(
             "broadcast artifact chain does not match pinned chain {}",
             intent.chain_id
@@ -17530,7 +17354,7 @@ fn validate_settlement_broadcast_value(
         let nonce = transaction
             .get("nonce")
             .ok_or_else(|| format!("{what} has no nonce"))?;
-        let nonce = settlement_artifact_quantity(nonce, &format!("{what} nonce"))?;
+        let nonce = json_u64_quantity(nonce, &format!("{what} nonce"))?;
         let expected_nonce = intent
             .start_nonce
             .checked_add(i as u64)
@@ -17543,12 +17367,12 @@ fn validate_settlement_broadcast_value(
         let tx_chain = transaction
             .get("chainId")
             .ok_or_else(|| format!("{what} has no chainId"))?;
-        if settlement_artifact_quantity(tx_chain, &format!("{what} chainId"))? != intent.chain_id {
+        if json_u64_quantity(tx_chain, &format!("{what} chainId"))? != intent.chain_id {
             return Err(format!("{what} chainId differs from the pinned chain"));
         }
         if transaction
             .get("value")
-            .map(|value| settlement_artifact_quantity(value, &format!("{what} value")))
+            .map(|value| json_u64_quantity(value, &format!("{what} value")))
             .transpose()?
             .unwrap_or(0)
             != 0
@@ -17689,17 +17513,17 @@ fn validate_settlement_broadcast_value(
     validate_settlement_call_target(register, rollup, "registerChannel")?;
     let register_args = settlement_artifact_args(register, "registerChannel")?;
     if register_args.len() != 7
-        || settlement_artifact_quantity(
+        || json_u64_quantity(
             &serde_json::Value::String(register_args[0].to_string()),
             "registerChannel channel id",
         )? != reg["channel_id"]
             .as_u64()
             .ok_or_else(|| "staged channel_id is invalid".to_string())?
-        || settlement_artifact_quantity(
+        || json_u64_quantity(
             &serde_json::Value::String(register_args[1].to_string()),
             "registerChannel bp slot",
         )? != BP_SLOT as u64
-        || settlement_artifact_quantity(
+        || json_u64_quantity(
             &serde_json::Value::String(register_args[2].to_string()),
             "registerChannel delegate count",
         )? != 0
@@ -17768,25 +17592,25 @@ fn validate_settlement_broadcast_value(
         .ok_or_else(|| "staged participant_root is invalid".to_string())?;
     if manager_args.len() != 12
         || normalize_abi_text(manager_args[0]) != normalize_abi_text(&expected_channel)
-        || settlement_artifact_quantity(
+        || json_u64_quantity(
             &serde_json::Value::String(manager_args[1].to_string()),
             "manager bp slot",
         )? != BP_SLOT as u64
         || normalize_abi_text(manager_args[2]) != normalize_abi_text(&pk_gs[BP_SLOT as usize])
-        || settlement_artifact_quantity(
+        || json_u64_quantity(
             &serde_json::Value::String(manager_args[3].to_string()),
             "manager delegate count",
         )? != delegate_count as u64
         || normalize_abi_text(manager_args[4]) != normalize_abi_text(expected_root)
-        || settlement_artifact_quantity(
+        || json_u64_quantity(
             &serde_json::Value::String(manager_args[5].to_string()),
             "manager challenge period",
         )? != 86_400
-        || settlement_artifact_quantity(
+        || json_u64_quantity(
             &serde_json::Value::String(manager_args[6].to_string()),
             "manager special-close penalty",
         )? != 0
-        || settlement_artifact_quantity(
+        || json_u64_quantity(
             &serde_json::Value::String(manager_args[7].to_string()),
             "manager initial BP bond",
         )? != 0
@@ -17865,7 +17689,7 @@ fn validate_settlement_broadcast_value(
     let registration_calldata_hash =
         Bytes32::from_bytes_be(&keccak_hash::keccak(registration_input_bytes).0)
             .map_err(|error| format!("construct registration calldata hash: {error:?}"))?;
-    let registration_nonce = settlement_artifact_quantity(
+    let registration_nonce = json_u64_quantity(
         registration_transaction
             .get("nonce")
             .ok_or_else(|| "registerSettlementManager has no nonce".to_string())?,
@@ -18395,7 +18219,7 @@ fn require_mle_v2_pair_pin(
 
     for (contract, address) in [("adapter", adapter), ("core", core.as_str())] {
         let allowed = cast_call_maybe_at(rpc, address, "allowedChainId()(uint256)", block_number);
-        let allowed = settlement_artifact_quantity(
+        let allowed = json_u64_quantity(
             &serde_json::Value::String(allowed),
             &format!("{} {contract} allowedChainId", pin.label),
         )
@@ -18458,7 +18282,7 @@ fn require_mle_v2_pair_pin(
     for (limb, expected) in pin.circuit_digest.iter().enumerate() {
         let signature = format!("circuitDigest{limb}()(uint64)");
         let observed = cast_call_maybe_at(rpc, &core, &signature, block_number);
-        let observed = settlement_artifact_quantity(
+        let observed = json_u64_quantity(
             &serde_json::Value::String(observed),
             &format!("{} circuit digest limb {limb}", pin.label),
         )
@@ -21173,57 +20997,12 @@ fn read_partial_withdrawal_onchain_state(
 
 fn read_bool_view_at(rpc: &str, rollup: &str, sig: &str, arg: &str, block_number: u64) -> bool {
     const TRUE_WORD: &str = "0x0000000000000000000000000000000000000000000000000000000000000001";
-    let block = format!("0x{block_number:x}");
-    cast(&[
-        "call",
-        rollup,
-        sig,
-        arg,
-        "--block",
-        &block,
-        "--rpc-url",
-        rpc,
-    ])
-    .trim()
-        == TRUE_WORD
+    cast_call_at(rpc, rollup, sig, &[arg], block_number) == TRUE_WORD
 }
 
-fn read_u64_view_at(rpc: &str, contract: &str, sig: &str, arg: &str, block_number: u64) -> u64 {
-    let block = format!("0x{block_number:x}");
-    let raw = cast(&[
-        "call",
-        contract,
-        sig,
-        arg,
-        "--block",
-        &block,
-        "--rpc-url",
-        rpc,
-    ]);
-    abi_word_u64(raw.trim().trim_start_matches("0x"), sig)
-}
-
-fn read_u64_view2_at(
-    rpc: &str,
-    contract: &str,
-    sig: &str,
-    arg0: &str,
-    arg1: &str,
-    block_number: u64,
-) -> u64 {
-    let block = format!("0x{block_number:x}");
-    let raw = cast(&[
-        "call",
-        contract,
-        sig,
-        arg0,
-        arg1,
-        "--block",
-        &block,
-        "--rpc-url",
-        rpc,
-    ]);
-    abi_word_u64(raw.trim().trim_start_matches("0x"), sig)
+fn read_u64_view_at(rpc: &str, contract: &str, sig: &str, args: &[&str], block_number: u64) -> u64 {
+    let raw = cast_call_at(rpc, contract, sig, args, block_number);
+    abi_word_u64(raw.trim_start_matches("0x"), sig)
 }
 
 fn parse_u64_quantity(raw: &str, what: &str) -> u64 {
@@ -21521,26 +21300,10 @@ fn reconcile_confirmed_l1_call(
         }
     }
 
-    let durable_head = read_durable_l1_checkpoint(rpc, rpc_chain_id(rpc));
-    if durable_head.block_number < intent.start_block {
-        return None;
-    }
-    for block_number in intent.start_block..=durable_head.block_number {
-        let block_arg = block_number.to_string();
-        let raw = cast(&["block", &block_arg, "--full", "--json", "--rpc-url", rpc]);
-        let block: serde_json::Value = serde_json::from_str(raw.trim())
-            .unwrap_or_else(|e| die(format!("parse full block {block_number}: {e}")));
-        match exact_intent_tx_hash_in_block(&block, intent, expected_to) {
-            Ok(Some(hash)) => {
-                return Some(read_l1_receipt(rpc, &hash, call_kind));
-            }
-            Ok(None) => {}
-            Err(error) => die(format!(
-                "transaction at persisted sender nonce is not the exact intended call: {error}"
-            )),
-        }
-    }
-    None
+    scan_durable_blocks_for_intent(rpc, intent.start_block, "transaction", |block| {
+        exact_intent_tx_hash_in_block(block, intent, expected_to)
+    })
+    .map(|hash| read_l1_receipt(rpc, &hash, call_kind))
 }
 
 fn exact_intent_tx_hash_in_block(
@@ -21548,43 +21311,84 @@ fn exact_intent_tx_hash_in_block(
     intent: &intmax3_zkp::partial_withdrawal_payout::BroadcastIntent,
     expected_to: &str,
 ) -> Result<Option<String>, String> {
+    let Some((transaction, to, input)) =
+        sender_nonce_transaction(block, &intent.caller.to_string(), intent.caller_nonce)?
+    else {
+        return Ok(None);
+    };
+    let calldata = hex::decode(input.trim_start_matches("0x"))
+        .map_err(|e| format!("decode transaction input: {e}"))?;
+    let calldata_hash = Bytes32::from_bytes_be(&keccak_hash::keccak(&calldata).0)
+        .map_err(|e| format!("convert calldata hash: {e:?}"))?;
+    if !to.eq_ignore_ascii_case(expected_to) || calldata_hash != intent.calldata_hash {
+        return Err(format!(
+            "nonce {} was replaced (to={to}, calldataHash={calldata_hash})",
+            intent.caller_nonce
+        ));
+    }
+    exact_transaction_hash(transaction).map(Some)
+}
+
+/// The transaction `caller` sent at `nonce` in a full block, with its target and calldata.
+fn sender_nonce_transaction<'a>(
+    block: &'a serde_json::Value,
+    caller: &str,
+    nonce: u64,
+) -> Result<Option<(&'a serde_json::Value, &'a str, &'a str)>, String> {
     let transactions = block["transactions"]
         .as_array()
         .ok_or_else(|| "full block has no transactions array".to_string())?;
-    let caller = intent.caller.to_string().to_lowercase();
-    for tx in transactions {
-        let Some(from) = tx["from"].as_str() else {
+    for transaction in transactions {
+        let Some(from) = transaction["from"].as_str() else {
             continue;
         };
-        if from.to_lowercase() != caller {
+        if !from.eq_ignore_ascii_case(caller)
+            || json_u64_quantity(&transaction["nonce"], "transaction nonce")? != nonce
+        {
             continue;
         }
-        let nonce = json_u64_quantity(&tx["nonce"], "transaction nonce")?;
-        if nonce != intent.caller_nonce {
-            continue;
-        }
-        let to = tx["to"].as_str().unwrap_or_default();
-        let input = tx["input"]
+        let target = transaction["to"].as_str().unwrap_or_default();
+        let calldata = transaction["input"]
             .as_str()
-            .or_else(|| tx["data"].as_str())
-            .ok_or_else(|| "transaction at intended nonce has no input".to_string())?;
-        let calldata = hex::decode(input.trim_start_matches("0x"))
-            .map_err(|e| format!("decode transaction input: {e}"))?;
-        let calldata_hash = Bytes32::from_bytes_be(&keccak_hash::keccak(&calldata).0)
-            .map_err(|e| format!("convert calldata hash: {e:?}"))?;
-        if !to.eq_ignore_ascii_case(expected_to) || calldata_hash != intent.calldata_hash {
-            return Err(format!(
-                "nonce {} was replaced (to={to}, calldataHash={calldata_hash})",
-                intent.caller_nonce
-            ));
-        }
-        let hash = tx["hash"]
-            .as_str()
-            .filter(|hash| !hash.is_empty())
-            .ok_or_else(|| "exact transaction has no hash".to_string())?;
-        return Ok(Some(hash.to_string()));
+            .or_else(|| transaction["data"].as_str())
+            .ok_or_else(|| "transaction at intended nonce has no calldata".to_string())?;
+        return Ok(Some((transaction, target, calldata)));
     }
     Ok(None)
+}
+
+fn exact_transaction_hash(transaction: &serde_json::Value) -> Result<String, String> {
+    transaction["hash"]
+        .as_str()
+        .filter(|hash| !hash.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| "exact transaction has no hash".to_string())
+}
+
+/// Scans the canonical blocks from `start_block` to the durable head for the transaction `find`
+/// recognises, and returns its hash. A transaction that took the nonce but is not the exact
+/// intended call ends the process.
+fn scan_durable_blocks_for_intent(
+    rpc: &str,
+    start_block: u64,
+    what: &str,
+    find: impl Fn(&serde_json::Value) -> Result<Option<String>, String>,
+) -> Option<String> {
+    let durable = read_durable_l1_checkpoint(rpc, rpc_chain_id(rpc));
+    for block_number in start_block..=durable.block_number {
+        let block_arg = block_number.to_string();
+        let raw = cast(&["block", &block_arg, "--full", "--json", "--rpc-url", rpc]);
+        let block: serde_json::Value = serde_json::from_str(raw.trim())
+            .unwrap_or_else(|error| die(format!("parse full block {block_number}: {error}")));
+        match find(&block) {
+            Ok(Some(hash)) => return Some(hash),
+            Ok(None) => {}
+            Err(error) => die(format!(
+                "{what} at persisted sender nonce is not the exact intended call: {error}"
+            )),
+        }
+    }
+    None
 }
 
 fn json_u64_quantity(value: &serde_json::Value, what: &str) -> Result<u64, String> {
@@ -21593,11 +21397,12 @@ fn json_u64_quantity(value: &serde_json::Value, what: &str) -> Result<u64, Strin
     }
     let raw = value
         .as_str()
-        .ok_or_else(|| format!("{what} is neither a JSON integer nor quantity string"))?;
-    if let Some(hex) = raw.strip_prefix("0x") {
-        u64::from_str_radix(hex, 16).map_err(|e| format!("parse {what}: {e}"))
+        .ok_or_else(|| format!("{what} is neither a JSON integer nor a quantity string"))?;
+    if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16).map_err(|e| format!("parse {what} {raw:?}: {e}"))
     } else {
-        raw.parse().map_err(|e| format!("parse {what}: {e}"))
+        raw.parse::<u64>()
+            .map_err(|e| format!("parse {what} {raw:?}: {e}"))
     }
 }
 
@@ -21725,49 +21530,21 @@ fn parse_l1_receipt(
         .parse::<Bytes32>()
         .unwrap_or_else(|e| die(format!("block hash: {e}")));
     let block_number = hex_u64(&r["blockNumber"], "blockNumber");
-    let receipt_block_tag = format!("0x{block_number:x}");
-    let canonical_receipt_block = rpc_block_json(rpc, &receipt_block_tag)
-        .and_then(|raw| parse_l1_checkpoint_block(&raw, observed_chain_id, durable_before.source))
-        .unwrap_or_else(|error| die(format!("read canonical receipt block: {error}")));
-    if let Err(error) = validate_receipt_block_evidence(
+    let durable_after = finalized_receipt_checkpoint(
+        rpc,
+        observed_chain_id,
+        tx_hash,
+        &r,
         block_number,
         block_hash,
-        &canonical_receipt_block,
         &durable_before,
-    ) {
-        if block_number > durable_before.block_number {
-            die(format!(
-                "transaction {tx_hash} is canonical but not finalized yet: {error}; its durable intent/hash journal is retained, retry after the finalized head advances"
-            ));
-        }
+        "payout",
+    )
+    .unwrap_or_else(|| {
         die(format!(
-            "transaction {tx_hash} is not canonical/final: {error}"
-        ));
-    }
-
-    // The receipt and durable head are read twice around all auxiliary transaction reads. This
-    // closes the same-height replacement window where a provider changes its answer mid-check.
-    let second_raw = cast(&["receipt", tx_hash, "--json", "--async", "--rpc-url", rpc]);
-    let second: serde_json::Value = serde_json::from_str(second_raw.trim())
-        .unwrap_or_else(|error| die(format!("parse second cast receipt: {error}")));
-    validate_receipt_readback_identity(&r, &second).unwrap_or_else(|field| {
-        die(format!(
-            "transaction {tx_hash} receipt field {field} changed during read-back (reorg detected)"
+            "transaction {tx_hash} is canonical but not finalized yet; its durable intent/hash journal is retained, retry after the finalized head advances"
         ))
     });
-    revalidate_l1_checkpoint(rpc, &durable_before);
-    let durable_after = read_durable_l1_checkpoint(rpc, observed_chain_id);
-    if durable_after.source != durable_before.source
-        || durable_after.block_number < durable_before.block_number
-        || (durable_after.block_number == durable_before.block_number
-            && (durable_after.block_hash != durable_before.block_hash
-                || durable_after.parent_hash != durable_before.parent_hash))
-    {
-        die("durable L1 head regressed or changed during receipt read-back");
-    }
-    durable_after
-        .covers_receipt(block_number, block_hash)
-        .unwrap_or_else(|error| die(format!("receipt lost durable coverage: {error}")));
 
     L1TransactionReceipt {
         tx_hash: tx_hash
@@ -21778,10 +21555,7 @@ fn parse_l1_receipt(
         chain_id,
         from,
         to,
-        success: r["status"]
-            .as_str()
-            .map(|s| s == "0x1" || s == "1")
-            .unwrap_or_else(|| r["status"].as_u64() == Some(1)),
+        success: receipt_succeeded(&r),
         call_kind,
         calldata_hash,
         transaction_nonce: hex_u64(&t["nonce"], "nonce"),
@@ -21809,6 +21583,73 @@ fn validate_tx_receipt_identity(
         );
     }
     Ok(())
+}
+
+fn l1_finality_timeout_secs() -> u64 {
+    std::env::var("INTMAX_L1_FINALITY_TIMEOUT_SECS")
+        .ok()
+        .and_then(|raw| raw.parse::<u64>().ok())
+        .unwrap_or(3_600)
+        .clamp(1, 86_400)
+}
+
+fn receipt_succeeded(receipt: &serde_json::Value) -> bool {
+    receipt["status"]
+        .as_str()
+        .map(|status| status == "0x1" || status == "1")
+        .or_else(|| receipt["status"].as_u64().map(|status| status == 1))
+        .unwrap_or(false)
+}
+
+/// The durable head that covers a mined receipt, or `None` while the receipt's block is still
+/// above `durable_before` (the head the caller read before its own auxiliary reads). The receipt's
+/// block must be the canonical block at its height; the receipt and the durable head are then
+/// read a second time, so a provider that changes its answer mid-check is refused. `what` names
+/// the transaction in messages.
+#[allow(clippy::too_many_arguments)]
+fn finalized_receipt_checkpoint(
+    rpc: &str,
+    chain_id: u64,
+    tx_hash: &str,
+    receipt: &serde_json::Value,
+    block_number: u64,
+    block_hash: Bytes32,
+    durable_before: &intmax3_zkp::l1_finality::L1FinalizedCheckpoint,
+    what: &str,
+) -> Option<intmax3_zkp::l1_finality::L1FinalizedCheckpoint> {
+    if block_number > durable_before.block_number {
+        return None;
+    }
+    let tag = format!("0x{block_number:x}");
+    let canonical = rpc_block_json(rpc, &tag)
+        .and_then(|raw| parse_l1_checkpoint_block(&raw, chain_id, durable_before.source))
+        .unwrap_or_else(|error| die(format!("read canonical {what} receipt block: {error}")));
+    validate_receipt_block_evidence(block_number, block_hash, &canonical, durable_before)
+        .unwrap_or_else(|error| {
+            die(format!(
+                "{what} transaction {tx_hash} is not canonical/final: {error}"
+            ))
+        });
+    let second = try_blob_receipt(rpc, tx_hash)
+        .unwrap_or_else(|| die(format!("{what} receipt disappeared during final read-back")));
+    validate_receipt_readback_identity(receipt, &second).unwrap_or_else(|field| {
+        die(format!(
+            "{what} transaction {tx_hash} receipt field {field} changed during read-back (reorg detected)"
+        ))
+    });
+    revalidate_l1_checkpoint(rpc, durable_before);
+    let durable_after = read_durable_l1_checkpoint(rpc, chain_id);
+    validate_durable_checkpoint_advancement(durable_before, &durable_after).unwrap_or_else(
+        |error| {
+            die(format!(
+                "durable L1 head during {what} receipt read-back: {error}"
+            ))
+        },
+    );
+    durable_after
+        .covers_receipt(block_number, block_hash)
+        .unwrap_or_else(|error| die(format!("{what} receipt lost finality: {error}")));
+    Some(durable_after)
 }
 
 fn validate_receipt_readback_identity(

@@ -720,56 +720,7 @@ fn verified_source_debit_kit_receipt(
     source_head: &ChannelState,
     source_record: &ChannelRecord,
 ) -> Result<SignerExitKitReceipt, String> {
-    let envelope = parse_public_close_backing_envelope(envelope_bytes)
-        .map_err(|error| format!("parse the presented source exit-kit envelope: {error}"))?;
-    let (chain_id, rollup, vd_sha256) = signer_exit_kit_context(cli)?;
-    let expected = PublicCloseExpectations {
-        channel_id: source_record.channel_id,
-        chain_id,
-        rollup,
-        balance_verifier_data_sha256: Some(vd_sha256),
-    };
-    let verification = verify_public_backing_proposed(&envelope, &expected, source_head.digest)
-        .map_err(|error| format!("cryptographically verify the source exit kit: {error}"))?;
-    if !verification.self_verified {
-        return Err("public backing verifier returned a non-verified receipt".into());
-    }
-    if envelope.backing.channel_record != *source_record {
-        return Err("the presented source exit kit is not for the presented source record".into());
-    }
-    let kit = envelope
-        .backing
-        .signed_head_exit_kit
-        .as_ref()
-        .ok_or_else(|| "verified source backing unexpectedly omitted its exit kit".to_string())?;
-    let receipt = SignerExitKitReceipt {
-        schema_version: SIGNER_EXIT_KIT_RECEIPT_SCHEMA_VERSION,
-        archive_sha256: sha256_bytes(envelope_bytes),
-        balance_verifier_data_sha256: vd_sha256,
-        chain_id,
-        rollup,
-        source_signed_head_digest: source_head.digest,
-        channel_id: kit.backing_public_inputs.channel_id,
-        settled_tx_chain: kit.backing_public_inputs.settled_tx_chain,
-        token_funds_digest: kit.backing_public_inputs.token_funds_digest,
-        backing_root: kit
-            .backing_public_inputs
-            .finalized_extended_state_commitment,
-        backing_anchor_block_number: kit.backing_public_inputs.anchor_block_number.as_u64(),
-        backing_processed_send_block_number: kit
-            .backing_public_inputs
-            .processed_send_block_number
-            .as_u64(),
-        backing_root_anchor: ExitKitAnchor::Unanchored,
-    };
-    validate_exit_kit_receipt_for_head(&receipt, source_head)?;
-    let backing_root_anchor = signer_exit_kit_anchor(chain_id, rollup, receipt.backing_root)?;
-    let receipt = SignerExitKitReceipt {
-        backing_root_anchor,
-        ..receipt
-    };
-    require_anchored_exit_kit_receipt(&receipt, source_head)?;
-    Ok(receipt)
+    verified_proposed_exit_kit_receipt(cli, envelope_bytes, source_head, source_record, "source")
 }
 
 /// The block number the presented kit names for the debit, without verifying the kit: only a
