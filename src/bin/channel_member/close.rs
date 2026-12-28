@@ -1571,3 +1571,139 @@ pub(crate) fn submit_close_intent_step(
         "forge submitCloseIntent step failed (set CLOSE_SV to the settlement verifier address; ensure the close VK is initialized)",
     );
 }
+
+/// Refuse a cancel whose revived head is not above the Manager's cancel floor.
+pub(crate) fn refuse_cancel_below_floor(rpc: &str, manager: &str, revived_state: &ChannelState) {
+    // hunt-3 H4-09 (c), before the heavy proof: the Manager admits a cancel only for a revived
+    // version strictly above every version a cancel already revived (`CancelCloseReplay`). Any
+    // earlier cancel raises that floor, also one sent by another party with this very head, and a
+    // proof for a head at or below it can never be admitted.
+    let cancel_floor = parse_u64_quantity(
+        &cast_call(rpc, manager, "highestCancelledRevivedStateVersion()", &[]),
+        "highestCancelledRevivedStateVersion",
+    );
+    if revived_state.balance_state.state_version <= cancel_floor {
+        eprintln!(
+            "close-timing-refusal: {}",
+            serde_json::json!({
+                "code": "CancelCloseReplay",
+                "retryAt": null,
+                "observedAt": null,
+                "waitSecs": null,
+            })
+        );
+        die(format!(
+            "cancelClose not sent: head state_version {} is not above the Manager's cancel floor \
+             {cancel_floor} (CancelCloseReplay); a cancel with this head can never be admitted. \
+             Nothing was proved or signed.",
+            revived_state.balance_state.state_version
+        ));
+    }
+}
+
+/// Whether a cancel proof for exactly this (pending close, revived head) pair is already saved.
+pub(crate) fn cancel_proof_already_saved(
+    pending_digest: Bytes32,
+    revived_state: &ChannelState,
+) -> bool {
+    // A proof this command already saved for exactly this (pending close, revived head) pair is
+    // reused: a run that stopped at `CancelTooEarly` must not prove again when it comes back.
+    let saved_for_this_cancel = fs::read_to_string(CANCEL_CLOSE_FILE)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .is_some_and(|saved| {
+            saved["close_intent_digest"].as_str() == Some(pending_digest.to_string().as_str())
+                && saved["revived_channel_state_digest"].as_str()
+                    == Some(revived_state.digest.to_string().as_str())
+                && saved["revived_state_version"].as_u64()
+                    == Some(revived_state.balance_state.state_version)
+        })
+        && Path::new(CANCEL_CLOSE_MLE_FILE).is_file();
+    saved_for_this_cancel
+}
+
+/// Prove the cancel against the pending close and save its descriptor and MLE proof.
+pub(crate) fn prove_and_save_cancel(
+    record: &ChannelRecord,
+    revived_state: &ChannelState,
+    close_intent: &CloseIntent,
+    pending_digest: Bytes32,
+) {
+    let prover = CancelCloseProver::new();
+    let falcon_artifact = cache_falcon_aggregate(prover.falcon_context(), record, revived_state)
+        .unwrap_or_else(|e| die(format!("Falcon aggregate cache: {e}")));
+    let witness = prover
+        .build_full_witness_from_aggregate(record, revived_state, &falcon_artifact, close_intent)
+        .unwrap_or_else(|e| die(format!("build cancel-close witness: {}", e.0)));
+    let cancel_proof = prover
+        .prove(&witness)
+        .unwrap_or_else(|e| die(format!("cancel-close proof: {}", e.0)));
+    let mle_json = prover
+        .prove_mle(&cancel_proof)
+        .unwrap_or_else(|e| die(format!("cancel-close MLE: {}", e.0)));
+
+    let pi_limbs = cancel_proof.public_inputs[..CANCEL_CLOSE_PUBLIC_INPUTS_LEN].to_u64_vec();
+    let pis = CancelClosePublicInputs::from_u64_slice(&pi_limbs)
+        .unwrap_or_else(|e| die(format!("decode cancel-close PIs: {e:?}")));
+    if pis.close_intent_digest != pending_digest {
+        die(format!(
+            "cancel-close: the close pending on L1 ({}) is not the close this proof binds \
+                 ({}); the Manager would revert CloseIntentDigestMismatch",
+            pending_digest.to_hex(),
+            pis.close_intent_digest.to_hex()
+        ));
+    }
+    let member_pk_gs: Vec<String> = witness
+        .member_auth
+        .iter()
+        .map(|a| a.pk_g.to_string())
+        .collect();
+    let descriptor = CancelCloseDescriptor {
+        channel_id: pis.channel_id.channel_id(),
+        close_intent_digest: pis.close_intent_digest.to_string(),
+        member_set_commitment: pis.member_set_commitment.to_string(),
+        revived_state_version: pis.revived_state_version,
+        revived_channel_state_digest: pis.revived_channel_state_digest.to_string(),
+        member_pk_gs,
+    };
+
+    fs::write(CANCEL_CLOSE_MLE_FILE, &mle_json)
+        .unwrap_or_else(|e| die(format!("write {CANCEL_CLOSE_MLE_FILE}: {e}")));
+    write_json(CANCEL_CLOSE_FILE, &descriptor);
+    println!(
+        "[cancel-close] wrote {CANCEL_CLOSE_FILE} + {CANCEL_CLOSE_MLE_FILE} (close_intent_digest {})",
+        pis.close_intent_digest.to_hex()
+    );
+}
+
+/// Stage the saved cancel artifacts where the RunClose forge step reads them.
+pub(crate) fn stage_cancel_close_artifacts(contracts_dir: &Path) {
+    let data_dir = contracts_dir.join("test/data");
+    fs::copy(
+        CANCEL_CLOSE_FILE,
+        data_dir.join("sepolia_cancel_close.json"),
+    )
+    .unwrap_or_else(|e| die(format!("stage cancel_close.json: {e}")));
+    fs::copy(
+        CANCEL_CLOSE_MLE_FILE,
+        data_dir.join("sepolia_cancel_close_mle.json"),
+    )
+    .unwrap_or_else(|e| die(format!("stage cancel_close_mle.json: {e}")));
+}
+
+/// Report the thaw a cancel opened.
+pub(crate) fn report_cancel_thaw(rpc: &str, manager: &str) {
+    // Immunefi #105667: the cancel opened a thaw. It exists so the block the freeze withheld can
+    // post; no close can be requested before it ends.
+    let (after, _) = read_close_timing(rpc, manager);
+    if after.close_thaw_until != 0 {
+        println!(
+            "[cancel-close] channel thawed until L1 time {} ({} s from L1 time {}): the block \
+             producer must post the withheld block before then, and requestClose reverts \
+             ChannelThawing until then.",
+            after.close_thaw_until,
+            after.close_thaw_until.saturating_sub(after.block_timestamp),
+            after.block_timestamp
+        );
+    }
+}
