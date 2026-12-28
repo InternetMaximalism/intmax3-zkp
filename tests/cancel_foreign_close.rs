@@ -485,12 +485,42 @@ fn files_under(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// Every production source file of the `channel_member` binary: the entry file, then the role
+/// modules under `src/bin/channel_member/` (test modules excluded), in a stable order.
+fn channel_member_sources(root: &std::path::Path) -> Vec<(String, String)> {
+    let mut paths = vec![root.join("src/bin/channel_member.rs")];
+    let mut modules: Vec<_> = std::fs::read_dir(root.join("src/bin/channel_member"))
+        .expect("read channel_member module directory")
+        .map(|entry| entry.expect("module directory entry").path())
+        .filter(|path| {
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("");
+            name.ends_with(".rs") && !name.ends_with("_tests.rs")
+        })
+        .collect();
+    modules.sort();
+    paths.extend(modules);
+    paths
+        .into_iter()
+        .map(|path| {
+            let text = std::fs::read_to_string(&path).expect("read channel_member source");
+            (path.display().to_string(), text)
+        })
+        .collect()
+}
+
 /// Source facts the claim rests on: one writer of the file `cancel-close` needs, `cancel-close`
 /// takes no other source for the pending intent, and the delegate stack never sends a cancel.
 #[test]
 fn hunt2_t1_2_source_facts() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let cm = std::fs::read_to_string(root.join("src/bin/channel_member.rs")).unwrap();
+    let cm: String = channel_member_sources(&root)
+        .into_iter()
+        .map(|(_, text)| text)
+        .collect::<Vec<_>>()
+        .join("\n");
     assert_eq!(
         cm.matches("write_json(CLOSE_INTENT_FULL_FILE").count(),
         1,

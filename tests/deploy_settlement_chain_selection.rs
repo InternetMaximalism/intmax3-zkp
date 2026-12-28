@@ -39,6 +39,32 @@ use std::{
 const ANVIL_DEV_KEY: &str = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
 const TREASURY: &str = "0x00000000000000000000000000000000000f7ea5";
 
+/// Every production source file of the `channel_member` binary: the entry file, then the role
+/// modules under `src/bin/channel_member/` (test modules excluded), in a stable order.
+fn channel_member_sources(root: &std::path::Path) -> Vec<(String, String)> {
+    let mut paths = vec![root.join("src/bin/channel_member.rs")];
+    let mut modules: Vec<_> = std::fs::read_dir(root.join("src/bin/channel_member"))
+        .expect("read channel_member module directory")
+        .map(|entry| entry.expect("module directory entry").path())
+        .filter(|path| {
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("");
+            name.ends_with(".rs") && !name.ends_with("_tests.rs")
+        })
+        .collect();
+    modules.sort();
+    paths.extend(modules);
+    paths
+        .into_iter()
+        .map(|path| {
+            let text = std::fs::read_to_string(&path).expect("read channel_member source");
+            (path.display().to_string(), text)
+        })
+        .collect()
+}
+
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
@@ -404,11 +430,15 @@ fn the_real_chain_path_can_only_attach_to_the_existing_backing_rollup() {
         ),
         "DeployCloseCli.s.sol must refuse to deploy a fresh rollup on any public chain"
     );
-    let cli = std::fs::read_to_string(repo_root().join("src/bin/channel_member.rs"))
-        .expect("read channel_member.rs");
+    let cli: String = channel_member_sources(&repo_root())
+        .into_iter()
+        .map(|(_, text)| text)
+        .collect::<Vec<_>>()
+        .join("\n");
     let real = cli
         .split("fn deploy_settlement_real(")
         .nth(1)
+        .and_then(|body| body.split("\npub(crate) fn ").next())
         .and_then(|body| body.split("\nfn ").next())
         .expect("deploy_settlement_real body");
     assert!(
