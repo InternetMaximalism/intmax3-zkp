@@ -3111,30 +3111,8 @@ fn cmd_cosign_burn_send(args: &[String]) {
 
     // CONSERVATION (per token — TM-6): the burn debits EXACTLY the LOCAL slot resolved for the
     // descriptor's BASE token_index, and no other position.
+    let burn_token_slot = require_source_fund_debited_exactly(&a_state, &a_head, &descriptor);
     let amt256 = intmax3_zkp::wallet_core::u64_to_u256(descriptor.amount);
-    let burn_token_slot = resolve_local_token_slot(
-        &a_state.snapshot.state.balance_state,
-        descriptor.inter_channel_tx.token_index,
-    )
-    .unwrap_or_else(|e| die(format!("burn token resolution: {e}")));
-    for t in 0..a_head.channel_fund.amounts.len() {
-        let (before, after) = (
-            a_state.snapshot.state.channel_fund.amounts[t],
-            a_head.channel_fund.amounts[t],
-        );
-        let ok = if t == burn_token_slot {
-            after + amt256 == before
-        } else {
-            after == before
-        };
-        if !ok {
-            die(format!(
-                "conservation check FAILED: channel_fund position {t} did not move by exactly \
-                 the expected burn delta (token slot {burn_token_slot}, amount {})",
-                descriptor.amount
-            ));
-        }
-    }
 
     let pre_burn_settled_tx_chain = a_state.snapshot.state.balance_state.settled_tx_chain;
     adopt_head_with_exit_kit_receipts(&mut a_state, a_head.clone());

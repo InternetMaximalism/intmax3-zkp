@@ -657,12 +657,13 @@ pub(crate) fn require_outgoing_descriptor(descriptor: &InterChannelTransferDescr
     }
 }
 
-/// The source fund moved by exactly the descriptor amount, at exactly one token slot.
+/// The source fund moved by exactly the descriptor amount, at exactly one token slot. Returns
+/// that local token slot.
 pub(crate) fn require_source_fund_debited_exactly(
     a_state: &CliState,
     a_head: &ChannelState,
     descriptor: &InterChannelTransferDescriptor,
-) {
+) -> usize {
     // CONSERVATION (A side, full u64 precision, per token — TM-6): A's fund decreased by
     // EXACTLY descriptor.amount at the LOCAL slot A's registry resolves for the descriptor's
     // BASE token_index, and at NO other position (belt-and-braces over the witness's
@@ -691,6 +692,7 @@ pub(crate) fn require_source_fund_debited_exactly(
             ));
         }
     }
+    a_token_slot
 }
 
 /// Check the source evidence the destination will require and return the archived source kit.
