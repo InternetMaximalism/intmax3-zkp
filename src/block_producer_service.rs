@@ -818,222 +818,6 @@ impl BlockProducerService {
         )
     }
 
-    pub fn post_close_funding(
-        &mut self,
-        _request_id: String,
-        _signed_state: ChannelState,
-        _plan: CloseFundingPlan,
-    ) -> Result<BlockProducerReceipt, BlockProducerServiceError> {
-        Err(BlockProducerServiceError::InvalidRequest(
-            IMMEDIATE_CLOSE_FUNDING_RETIRED_REASON.to_string(),
-        ))
-    }
-
-    /// Durably stage one terminal close-funding mutation without advancing the authoritative
-    /// journal tail or producer. The returned receipt identifies the candidate which downstream
-    /// validity code must prove before calling [`Self::commit_prepared_close_funding`].
-    pub fn prepare_close_funding(
-        &mut self,
-        request_id: String,
-        signed_state: ChannelState,
-        plan: CloseFundingPlan,
-    ) -> Result<BlockProducerReceipt, BlockProducerServiceError> {
-        self.ensure_healthy()?;
-        validate_request_id(&request_id)?;
-        let fingerprint = request_fingerprint(
-            "postCloseFunding",
-            &CloseFundingFingerprint {
-                signed_state: &signed_state,
-                plan: &plan,
-            },
-        )?;
-        if let Some(receipt) = self.idempotent_receipt(&request_id, fingerprint)? {
-            return Ok(receipt);
-        }
-
-        if let Some(prepared) = &self.disk.prepared {
-            if prepared.request_id != request_id {
-                return Err(BlockProducerServiceError::Conflict(format!(
-                    "prepared request {:?} freezes the authoritative producer",
-                    prepared.request_id
-                )));
-            }
-            if prepared.request_fingerprint != fingerprint {
-                return Err(BlockProducerServiceError::Conflict(format!(
-                    "request id {request_id:?} is already prepared with different content"
-                )));
-            }
-            return Ok(BlockProducerReceipt::from_entry(prepared));
-        }
-
-        for entry in &self.disk.entries {
-            let accepted_digest = match &entry.action {
-                ProductionJournalAction::PostCloseFunding {
-                    signed_state: accepted,
-                    ..
-                }
-                | ProductionJournalAction::PostInterChannel {
-                    signed_state: accepted,
-                    ..
-                } => Some(accepted.digest),
-                ProductionJournalAction::SyncOffchainHeads { signed_states, .. } => signed_states
-                    .iter()
-                    .find(|state| state.digest == signed_state.digest)
-                    .map(|state| state.digest),
-                _ => None,
-            };
-            if accepted_digest == Some(signed_state.digest) {
-                return Err(BlockProducerServiceError::Conflict(format!(
-                    "channel state {} was already admitted by request {}",
-                    signed_state.digest, entry.request_id
-                )));
-            }
-        }
-
-        let timestamp = self.next_timestamp()?;
-        let action = ProductionJournalAction::PostCloseFunding {
-            signed_state,
-            plan,
-            timestamp,
-        };
-        let (candidate, entry) = self.build_candidate_entry(request_id, fingerprint, action)?;
-        let receipt = BlockProducerReceipt::from_entry(&entry);
-        let mut next_disk = self.disk.clone();
-        next_disk.prepared = Some(entry);
-        if let Err(error) = persist_journal(&self.journal_path, &next_disk) {
-            self.poisoned = true;
-            return Err(error);
-        }
-        self.disk = next_disk;
-        self.prepared_producer = Some(candidate);
-        Ok(receipt)
-    }
-
-    /// Promote the exact prepared close-funding entry to the authoritative journal. Persistence
-    /// happens before the in-memory producer advances; any persistence error poisons the process
-    /// because the durable rename/fsync boundary may be uncertain.
-    pub fn commit_prepared_close_funding(
-        &mut self,
-        request_id: String,
-        signed_state: &ChannelState,
-        plan: &CloseFundingPlan,
-        expected_anchor: &BlockProducerAnchor,
-    ) -> Result<BlockProducerReceipt, BlockProducerServiceError> {
-        self.ensure_healthy()?;
-        validate_request_id(&request_id)?;
-        let fingerprint = request_fingerprint(
-            "postCloseFunding",
-            &CloseFundingFingerprint { signed_state, plan },
-        )?;
-        if let Some(receipt) = self.idempotent_receipt(&request_id, fingerprint)? {
-            let committed = self
-                .disk
-                .entries
-                .iter()
-                .find(|entry| entry.request_id == request_id)
-                .expect("idempotent receipt came from an entry");
-            if BlockProducerAnchor::from_entry(committed) != *expected_anchor {
-                return Err(BlockProducerServiceError::Conflict(
-                    "committed close-funding receipt does not match the expected prepared anchor"
-                        .to_string(),
-                ));
-            }
-            return Ok(receipt);
-        }
-
-        let prepared = self.disk.prepared.as_ref().ok_or_else(|| {
-            BlockProducerServiceError::InvalidRequest(
-                "no close-funding candidate is prepared".to_string(),
-            )
-        })?;
-        if prepared.request_id != request_id || prepared.request_fingerprint != fingerprint {
-            return Err(BlockProducerServiceError::Conflict(format!(
-                "commit does not match prepared request {:?}",
-                prepared.request_id
-            )));
-        }
-        if BlockProducerAnchor::from_entry(prepared) != *expected_anchor {
-            return Err(BlockProducerServiceError::Conflict(
-                "prepared close-funding anchor does not match the proof-bound anchor".to_string(),
-            ));
-        }
-        self.promote_prepared(expected_anchor)
-    }
-
-    /// Commit using only the exact proof-bound prepared anchor. This intentionally has no command
-    /// variant: only the local validity acknowledgement path may cross this boundary.
-    pub fn commit_prepared_close_funding_at_anchor(
-        &mut self,
-        expected_anchor: &BlockProducerAnchor,
-    ) -> Result<BlockProducerReceipt, BlockProducerServiceError> {
-        self.ensure_healthy()?;
-        if let Some(committed) = self.committed_entry_at_anchor(expected_anchor) {
-            if !matches!(
-                &committed.action,
-                ProductionJournalAction::PostCloseFunding { .. }
-            ) {
-                return Err(BlockProducerServiceError::Conflict(
-                    "committed anchor is not a terminal close-funding entry".to_string(),
-                ));
-            }
-            return Ok(BlockProducerReceipt::from_entry(committed));
-        }
-        if self.disk.prepared.is_none() {
-            return Err(BlockProducerServiceError::InvalidRequest(
-                "no close-funding candidate is prepared at the requested anchor".to_string(),
-            ));
-        }
-        self.promote_prepared(expected_anchor)
-    }
-
-    fn promote_prepared(
-        &mut self,
-        expected_anchor: &BlockProducerAnchor,
-    ) -> Result<BlockProducerReceipt, BlockProducerServiceError> {
-        let prepared = self.disk.prepared.as_ref().ok_or_else(|| {
-            BlockProducerServiceError::InvalidRequest(
-                "no close-funding candidate is prepared".to_string(),
-            )
-        })?;
-        if BlockProducerAnchor::from_entry(prepared) != *expected_anchor {
-            return Err(BlockProducerServiceError::Conflict(
-                "prepared close-funding anchor does not match the proof-bound anchor".to_string(),
-            ));
-        }
-        if !matches!(
-            &prepared.action,
-            ProductionJournalAction::PostCloseFunding { .. }
-        ) {
-            return Err(BlockProducerServiceError::Journal(
-                "prepared entry is not close funding".to_string(),
-            ));
-        }
-        if self.prepared_producer.is_none() {
-            return Err(BlockProducerServiceError::Journal(
-                "verified prepared producer candidate is absent".to_string(),
-            ));
-        }
-        let receipt = BlockProducerReceipt::from_entry(prepared);
-        let mut next_disk = self.disk.clone();
-        let entry = next_disk.prepared.take().expect("prepared checked above");
-        next_disk.entries.push(entry);
-        next_disk.generation = receipt.generation;
-        next_disk.tail_hash = receipt.entry_hash;
-        if let Err(error) = persist_journal(&self.journal_path, &next_disk) {
-            self.poisoned = true;
-            return Err(error);
-        }
-        // Persistence is now authoritative. Moving the already-verified candidate avoids a second
-        // potentially large producer clone on the proof acknowledgement path.
-        let candidate = self
-            .prepared_producer
-            .take()
-            .expect("prepared producer presence was checked before persistence");
-        self.disk = next_disk;
-        self.producer = candidate;
-        Ok(receipt)
-    }
-
     /// Permanent compatibility tombstone for the retired direct member-set-update request.
     pub fn post_member_set_update(
         &mut self,
@@ -1229,32 +1013,6 @@ impl BlockProducerService {
             .prepared
             .as_ref()
             .map(BlockProducerReceipt::from_entry))
-    }
-
-    /// Authenticate the prepared receipt against the exact close-funding request body.
-    pub fn prepared_receipt_for_close_funding(
-        &self,
-        request_id: &str,
-        signed_state: &ChannelState,
-        plan: &CloseFundingPlan,
-    ) -> Result<Option<BlockProducerReceipt>, BlockProducerServiceError> {
-        self.ensure_healthy()?;
-        let fingerprint = request_fingerprint(
-            "postCloseFunding",
-            &CloseFundingFingerprint { signed_state, plan },
-        )?;
-        let Some(prepared) = self.disk.prepared.as_ref() else {
-            return Ok(None);
-        };
-        if prepared.request_id != request_id {
-            return Ok(None);
-        }
-        if prepared.request_fingerprint != fingerprint {
-            return Err(BlockProducerServiceError::Conflict(format!(
-                "request id {request_id:?} is prepared with different content"
-            )));
-        }
-        Ok(Some(BlockProducerReceipt::from_entry(prepared)))
     }
 
     /// Anchor for the durable candidate. This is intentionally separate from
@@ -1763,58 +1521,6 @@ impl BlockProducerService {
         Ok(())
     }
 
-    /// Authenticate a terminal close-funding receipt against its complete signed state and plan.
-    pub fn receipt_for_close_funding(
-        &self,
-        request_id: &str,
-        signed_state: &ChannelState,
-        plan: &CloseFundingPlan,
-    ) -> Result<Option<BlockProducerReceipt>, BlockProducerServiceError> {
-        self.ensure_healthy()?;
-        let fingerprint = request_fingerprint(
-            "postCloseFunding",
-            &CloseFundingFingerprint { signed_state, plan },
-        )?;
-        self.idempotent_receipt(request_id, fingerprint)
-    }
-
-    /// Retrieve an already-committed close-funding receipt only when both the canonical request
-    /// body and the proof-bound prepared anchor match. This is the crash/replay lookup used after
-    /// an acknowledgement may already have committed the candidate.
-    pub fn committed_receipt_for_close_funding_at_anchor(
-        &self,
-        request_id: &str,
-        signed_state: &ChannelState,
-        plan: &CloseFundingPlan,
-        prepared_anchor: &BlockProducerAnchor,
-    ) -> Result<Option<BlockProducerReceipt>, BlockProducerServiceError> {
-        self.ensure_healthy()?;
-        let fingerprint = request_fingerprint(
-            "postCloseFunding",
-            &CloseFundingFingerprint { signed_state, plan },
-        )?;
-        let Some(entry) = self
-            .disk
-            .entries
-            .iter()
-            .find(|entry| entry.request_id == request_id)
-        else {
-            return Ok(None);
-        };
-        if entry.request_fingerprint != fingerprint {
-            return Err(BlockProducerServiceError::Conflict(format!(
-                "request id {request_id:?} was committed with different content"
-            )));
-        }
-        if BlockProducerAnchor::from_entry(entry) != *prepared_anchor {
-            return Err(BlockProducerServiceError::Conflict(
-                "committed close-funding entry does not match the proof-bound prepared anchor"
-                    .to_string(),
-            ));
-        }
-        Ok(Some(BlockProducerReceipt::from_entry(entry)))
-    }
-
     /// Look up any already-committed canonical journal receipt by its complete anchor. This is
     /// intentionally action-agnostic because the ordinary validity acknowledgement path uses the
     /// same crash-replay primitive. Terminal-only callers must separately check their action kind.
@@ -2070,7 +1776,13 @@ fn apply_action(
             plan,
             timestamp,
         } => {
-            producer.produce_close_funding_block(signed_state, plan, *timestamp)?;
+            // The cooperative terminal-child route was retired on 2026-09-03 and nothing can
+            // journal this action any more. The variant keeps its position because the live
+            // balance snapshot stores journal rows positionally.
+            let _ = (signed_state, plan, timestamp);
+            return Err(BlockProducerServiceError::InvalidRequest(
+                IMMEDIATE_CLOSE_FUNDING_RETIRED_REASON.to_string(),
+            ));
         }
         ProductionJournalAction::StagedInterChannelExitKit {
             proposed_state,
@@ -2235,12 +1947,10 @@ fn verify_and_replay(
         }
         if !matches!(
             &prepared.action,
-            ProductionJournalAction::PostCloseFunding { .. }
-                | ProductionJournalAction::StagedInterChannelExitKit { .. }
+            ProductionJournalAction::StagedInterChannelExitKit { .. }
         ) {
             return Err(BlockProducerServiceError::Journal(
-                "prepared entry is neither a terminal close funding nor a staged exit-kit block"
-                    .to_string(),
+                "prepared entry is not a staged exit-kit block".to_string(),
             ));
         }
         let expected_fingerprint = fingerprint_for_action(&prepared.action)?;

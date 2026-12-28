@@ -1326,15 +1326,15 @@ impl ValidityProverService {
         validate_stored_l1_checkpoint(l1, stored_authority, &acknowledgement.finalized_checkpoint)?;
         validate_checkpoint_progression(stored_authority, &acknowledgement.finalized_checkpoint)?;
 
-        // The close entry remains non-authoritative until this exact L1 result is canonical and
-        // finalized. Commit by the proof-bound journal anchor only after every L1 check above.
-        // If a crash happened after producer persistence but before the validity snapshot rename,
-        // the committed-anchor lookup makes this retry converge without reapplying the close.
+        // Only a committed producer entry can be acknowledged. A candidate proved over a staged
+        // (prepared) entry is exit-kit material and never becomes authoritative through L1.
         if producer
             .committed_receipt_at_anchor(&candidate.receipt.producer_anchor)?
             .is_none()
         {
-            producer.commit_prepared_close_funding_at_anchor(&candidate.receipt.producer_anchor)?;
+            return Err(ValidityProverServiceError::ProducerReconciliation(
+                "acknowledged candidate anchor is not a committed producer journal entry".into(),
+            ));
         }
         self.acknowledge_candidate_unchecked_for_test(
             request_id,

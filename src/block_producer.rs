@@ -17,7 +17,6 @@ use crate::{
             ChannelCosignBundle,
         },
     },
-    close_funding::{CloseFundingPlan, verify_close_funding_proposal},
     common::{
         channel::{ChannelRecord, ChannelState, InterChannelTx},
         channel_id::ChannelId,
@@ -193,9 +192,6 @@ pub struct ProductionBlockProducer {
     /// Last admitted base-account send nonce per source channel. Channel transition counters are
     /// independent, so descriptor admission tracks this explicit IMI3 field separately.
     accepted_base_nonces: HashMap<ChannelId, u32>,
-    /// Channels whose complete base collateral has been spent to their N-of-N-authorized
-    /// settlement manager. These are terminal: no later head or outgoing transaction is legal.
-    terminal_close_funding: HashSet<ChannelId>,
 }
 
 /// Secret-free channel head exposed by the service status command.
@@ -303,7 +299,6 @@ impl ProductionBlockProducer {
             channel_heads: HashMap::new(),
             accepted_inter_channel_txs: HashSet::new(),
             accepted_base_nonces: HashMap::new(),
-            terminal_close_funding: HashSet::new(),
         }
     }
 
@@ -672,14 +667,6 @@ impl ProductionBlockProducer {
         timestamp: u64,
         mode: CosignMode,
     ) -> Result<InterChannelTx, ProductionBlockProducerError> {
-        if self
-            .terminal_close_funding
-            .contains(&descriptor.source_channel_id)
-        {
-            return Err(ProductionBlockProducerError::WalletAuthorization(
-                "source channel is terminal after close funding".into(),
-            ));
-        }
         verify_inter_channel_descriptor_matches_debit(debit_payload, descriptor).map_err(|e| {
             ProductionBlockProducerError::WalletAuthorization(format!(
                 "descriptor/debit canonical binding failed: {e}"
@@ -792,82 +779,6 @@ impl ProductionBlockProducer {
         Ok(attached_tx)
     }
 
-    /// Admit the canonical N-of-N terminal child whose existing UserTransfer transaction pays
-    /// the complete fund vector to the Manager. No circuit or proof shape is added: this builds
-    /// the same one-active-channel TxV2 witness as an ordinary send.
-    pub fn produce_close_funding_block(
-        &mut self,
-        signed_state: &ChannelState,
-        plan: &CloseFundingPlan,
-        timestamp: u64,
-    ) -> Result<(), ProductionBlockProducerError> {
-        let channel = plan.source_channel_id;
-        if self.terminal_close_funding.contains(&channel) {
-            return Err(ProductionBlockProducerError::WalletAuthorization(
-                "channel already committed terminal close funding".into(),
-            ));
-        }
-        let previous = self.channel_heads.get(&channel).ok_or_else(|| {
-            ProductionBlockProducerError::WalletAuthorization(format!(
-                "channel {} has no registered replay-fence head",
-                channel.as_u64()
-            ))
-        })?;
-        verify_close_funding_proposal(previous, signed_state, plan).map_err(|e| {
-            ProductionBlockProducerError::WalletAuthorization(format!(
-                "close-funding proposal is not canonical: {e}"
-            ))
-        })?;
-        let expected_nonce = match self.accepted_base_nonces.get(&channel) {
-            Some(previous_nonce) => previous_nonce.checked_add(1).ok_or_else(|| {
-                ProductionBlockProducerError::WalletAuthorization(
-                    "base-account send nonce overflow".into(),
-                )
-            })?,
-            None => 0,
-        };
-        if plan.base_nonce != expected_nonce {
-            return Err(ProductionBlockProducerError::WalletAuthorization(format!(
-                "close-funding base nonce is stale or skipped: got {}, expected {expected_nonce}",
-                plan.base_nonce
-            )));
-        }
-        let num_users = get_num_users(1, &self.witness.supported_user_counts).ok_or_else(|| {
-            ProductionBlockProducerError::WalletAuthorization(
-                "producer supports no circuit arity capable of one active channel".into(),
-            )
-        })? as usize;
-        let mut tx_v2_indices = vec![0u64; num_users];
-        let mut tx_v2s = vec![TxV2::default(); num_users];
-        let mut tx_v2_merkle_proofs = vec![plan.tx_v2_merkle_proof.clone(); num_users];
-        tx_v2_indices[0] = channel.as_u64();
-        tx_v2s[0] = plan.tx_v2;
-        tx_v2_merkle_proofs[0] = plan.tx_v2_merkle_proof.clone();
-
-        let mut candidate = self.clone();
-        candidate.produce_cosigned_block(
-            signed_state,
-            &[1],
-            timestamp,
-            plan.tx_tree_root,
-            BlockTxV2Witness {
-                tx_v2_indices,
-                tx_v2s,
-                tx_v2_merkle_proofs,
-                new_member_leaves: None,
-                channel_action_indices: None,
-                channel_actions: None,
-                channel_action_merkle_proofs: None,
-            },
-        )?;
-        candidate
-            .accepted_base_nonces
-            .insert(channel, plan.base_nonce);
-        candidate.terminal_close_funding.insert(channel);
-        *self = candidate;
-        Ok(())
-    }
-
     /// Advance the producer's replay fence across N-of-N authorized channel transitions that do
     /// not create a base-layer block (in-channel sends, refreshes, token registration, and the
     /// two receive/import accounting steps). Without this explicit journaled bridge, the next
@@ -887,11 +798,6 @@ impl ProductionBlockProducer {
             )
         })?;
         let channel = first.channel_id;
-        if self.terminal_close_funding.contains(&channel) {
-            return Err(ProductionBlockProducerError::WalletAuthorization(
-                "channel is terminal after close funding".into(),
-            ));
-        }
         let record = self.channel_records.get(&channel).ok_or_else(|| {
             ProductionBlockProducerError::WalletAuthorization(format!(
                 "channel {} is not registered in this producer",
@@ -1037,11 +943,6 @@ impl ProductionBlockProducer {
         }
 
         let channel = signed_state.channel_id;
-        if self.terminal_close_funding.contains(&channel) {
-            return Err(ProductionBlockProducerError::WalletAuthorization(
-                "channel is terminal after close funding".into(),
-            ));
-        }
         let record = self.channel_records.get(&channel).ok_or_else(|| {
             ProductionBlockProducerError::WalletAuthorization(format!(
                 "channel {} is not registered in this producer",
