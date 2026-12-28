@@ -976,26 +976,7 @@ fn cmd_close(args: &[String]) {
     // verifies the wrapped MLE proof and the manager enforces challenge ordering (epoch, version).
     let skip_request = std::env::var("CLOSE_SKIP_REQUEST").is_ok();
     if std::env::var("CLOSE_REQUEST_ONLY").is_ok() {
-        if !skip_request {
-            // Immunefi #105667: inside the thaw that follows a cancel `requestClose` reverts
-            // `ChannelThawing`. Say so, with the time, instead of sending a transaction that
-            // reverts.
-            refuse_close_request_inside_thaw(&rpc, &manager);
-        }
-        eprintln!(
-            "[close] guarded requestClose on manager {manager} (A26 request-only phase, no proving)…"
-        );
-        send_guarded_member_close_request(&rpc, &manager, l1_signer.get());
-        if let Ok(secs) = std::env::var("CLOSE_ADVANCE_TIME") {
-            eprintln!(
-                "[close] advancing chain time by {secs}s (evm_increaseTime) to pass the grace window…"
-            );
-            cast(&["rpc", "evm_increaseTime", &secs, "--rpc-url", &rpc]);
-            cast(&["rpc", "evm_mine", "--rpc-url", &rpc]);
-        }
-        println!(
-            "[close] requestClose submitted; channel ClosePending. Run submit-intent (CLOSE_SKIP_REQUEST=1) after the grace window."
-        );
+        run_close_request_only(&rpc, &manager, &l1_signer, skip_request);
         return;
     }
 
@@ -1051,34 +1032,13 @@ fn cmd_close(args: &[String]) {
     eprintln!(
         "[close] building close witness (member_count={member_count}) + proving close circuit + MLE (HEAVY)…"
     );
-    let prover = CloseProver::new(&balance_vd);
-    let (witness, close_proof) = match posted_head_block_number {
-        // Signature mode: the head carries its complete N-of-N.
-        None => {
-            let falcon_artifact = cache_falcon_aggregate(prover.falcon_context(), &record, &state)
-                .unwrap_or_else(|e| die(format!("Falcon aggregate cache: {e}")));
-            let witness = prover
-                .build_full_witness_from_aggregate(&record, &state, &falcon_artifact, balance_proof)
-                .unwrap_or_else(|e| die(format!("build close witness: {}", e.0)));
-            let close_proof = prover
-                .prove(&witness)
-                .unwrap_or_else(|e| die(format!("close proof: {}", e.0)));
-            (witness, close_proof)
-        }
-        // Posted-head mode: no member signature; L1's finalized record authenticates the head.
-        Some(posted_block_number) => {
-            let witness = prover
-                .build_full_witness_for_posted_head(&record, &state, balance_proof)
-                .unwrap_or_else(|e| die(format!("build posted-head close witness: {}", e.0)));
-            let close_proof = prover
-                .prove_posted_head(&witness, posted_block_number)
-                .unwrap_or_else(|e| die(format!("posted-head close proof: {}", e.0)));
-            (witness, close_proof)
-        }
-    };
-    let mle_json = prover
-        .prove_mle(&close_proof)
-        .unwrap_or_else(|e| die(format!("close MLE: {}", e.0)));
+    let (witness, close_proof, mle_json) = prove_close(
+        &balance_vd,
+        &record,
+        &state,
+        balance_proof,
+        posted_head_block_number,
+    );
 
     // Descriptor from the PROVED close public inputs (the 103 raw close limbs the manager
     // re-binds).
@@ -1090,66 +1050,13 @@ fn cmd_close(args: &[String]) {
     if pis.snapshot_medium_block_number != posted_head_block_number.unwrap_or(0) {
         die("close proof exposes a head-authentication mode other than the selected one");
     }
-    let member_pk_gs: Vec<String> = witness
-        .member_auth
-        .iter()
-        .map(|a| a.pk_g.to_string())
-        .collect();
-    let descriptor = CloseIntentDescriptor {
-        channel_id: pis.channel_id.channel_id(),
-        close_nonce: pis.close_nonce,
-        final_epoch: pis.final_epoch,
-        final_small_block_number: pis.final_small_block_number,
-        close_freeze_nonce: pis.close_freeze_nonce,
-        final_channel_state_digest: pis.final_channel_state_digest.to_string(),
-        final_balance_state_h1: pis.final_balance_state_h1.to_string(),
-        channel_fund_amount: pis.channel_fund_amount.to_string(),
-        channel_fund_intmax_state_root: pis.channel_fund_intmax_state_root.to_string(),
-        burn_tx_hash: pis.burn_tx_hash.to_string(),
-        close_withdrawal_digest: pis.close_withdrawal_digest.to_string(),
-        snapshot_medium_block_number: pis.snapshot_medium_block_number,
-        final_state_version: pis.final_state_version,
-        final_settled_tx_chain: pis.final_settled_tx_chain.to_string(),
-        final_settled_tx_accumulator_root: pis.final_settled_tx_accumulator_root.to_string(),
-        close_intent_digest: pis.close_intent_digest.to_string(),
-        member_set_commitment: pis.member_set_commitment.to_string(),
-        member_count: pis.member_count,
-        delegate_count: pis.delegate_count,
-        member_pk_gs,
-        // Multi-token (§N-6): the SAME signed state the close witness proved — the verifier's
-        // tokenFundsDigest recompute over these must equal the proof's PI limbs 95..103.
-        channel_fund_amounts: state
-            .channel_fund
-            .amounts
-            .iter()
-            .map(|a| a.to_string())
-            .collect(),
-        token_registry: state.balance_state.token_registry.to_vec(),
-        token_count: state.balance_state.token_count,
-    };
+    let descriptor = close_intent_descriptor(&pis, &witness, &state);
 
     fs::write(CLOSE_INTENT_MLE_FILE, &mle_json)
         .unwrap_or_else(|e| die(format!("write {CLOSE_INTENT_MLE_FILE}: {e}")));
     write_json(CLOSE_INTENT_FILE, &descriptor);
 
-    // A30 prerequisite: persist the EXACT pending `CloseIntent` (lossless serde) so a later
-    // `cancel-close` reconstructs the same close_intent_digest the manager just froze on-chain.
-    // Reconstructed identically to `cmd_claim` from the state that was closed; all legacy
-    // metadata fields are derived canonically by `CloseIntent::new`.
-    let close_tx = CloseWithdrawal {
-        channel_id: state.channel_id,
-        final_channel_state_digest: state.digest,
-        final_balance_state_h1: state.balance_state.h1(),
-        intmax_state_root: state.channel_fund.intmax_state_root,
-        burn_tx_hash: Bytes32::default(),
-        burn_amount: state.channel_fund.amounts[0],
-        zkp: Vec::new(),
-    };
-    let mut close_intent = CloseIntent::new(&state, &close_tx)
-        .unwrap_or_else(|e| die(format!("reconstruct close intent for persistence: {e:?}")));
-    // The posted block of a posted-head close (0 in signature mode); not part of the digest.
-    close_intent.snapshot_medium_block_number = pis.snapshot_medium_block_number;
-    write_json(CLOSE_INTENT_FULL_FILE, &close_intent);
+    persist_pending_close_intent(&state, &pis);
     println!(
         "[close] wrote {CLOSE_INTENT_FILE} + {CLOSE_INTENT_MLE_FILE} + {CLOSE_INTENT_FULL_FILE} (close_intent_digest {})",
         pis.close_intent_digest.to_hex()
@@ -1179,45 +1086,15 @@ fn cmd_close(args: &[String]) {
         send_guarded_member_close_request(&rpc, &manager, l1_signer.get());
     }
 
-    // GRACE: the manager rejects the FIRST close intent until `GRACE_BEFORE_PROCESS_SECS` (600s)
-    // after requestClose (so members can settle any pending tx first). In production this is real
-    // wall-clock waiting; on a dev chain set `CLOSE_ADVANCE_TIME=<secs>` to fast-forward via
-    // anvil's evm_increaseTime so `submitCloseIntent` is not rejected with
-    // `GracePeriodNotElapsed`. (A challenge replaces an existing intent, so no new grace applies.)
-    if !skip_request && std::env::var("CLOSE_ADVANCE_TIME").is_ok() {
-        let secs = std::env::var("CLOSE_ADVANCE_TIME").unwrap();
-        eprintln!(
-            "[close] advancing chain time by {secs}s (evm_increaseTime) to pass the close grace window…"
-        );
-        cast(&["rpc", "evm_increaseTime", &secs, "--rpc-url", &rpc]);
-        cast(&["rpc", "evm_mine", "--rpc-url", &rpc]);
-    }
+    advance_dev_chain_past_close_grace(&rpc, skip_request);
 
-    // The RunClose forge step reads the close artifacts from `contracts/test/data/sepolia_close_*`
-    // and submits the large-struct calldata. Stage the just-generated artifacts there and run it.
-    let data_dir = contracts_dir.join("test/data");
-    fs::copy(
-        CLOSE_INTENT_FILE,
-        data_dir.join("sepolia_close_intent.json"),
-    )
-    .unwrap_or_else(|e| die(format!("stage close_intent.json: {e}")));
-    fs::copy(
-        CLOSE_INTENT_MLE_FILE,
-        data_dir.join("sepolia_close_intent_mle.json"),
-    )
-    .unwrap_or_else(|e| die(format!("stage close_intent_mle.json: {e}")));
-    eprintln!("[close] submitCloseIntent via forge RunClose step…");
-    broadcast_run_close_step(
+    submit_close_intent_step(
         &contracts_dir,
         &rpc,
         l1_signer.get(),
-        ("closeIntentStep()", "submitCloseIntent"),
-        &[
-            ("ROLLUP", backing.rollup.as_str()),
-            ("MANAGER", manager.as_str()),
-            ("SV", sv.as_str()),
-        ],
-        "forge submitCloseIntent step failed (set CLOSE_SV to the settlement verifier address; ensure the close VK is initialized)",
+        &backing.rollup,
+        &manager,
+        &sv,
     );
     // The posted-head line is read by `api/lib/posted-head-close.js`; keep its shape.
     if let Some(posted_block_number) = posted_head_block_number {
