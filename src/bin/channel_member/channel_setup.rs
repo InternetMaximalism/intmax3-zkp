@@ -454,3 +454,169 @@ pub(crate) fn invalidate_witness(cm: &mut ControlledMember, token_slot: u8, new_
         cm.balance_amount = new_balance;
     }
 }
+
+/// The joining delegate described by a browser contribution; its slot is assigned by create/join.
+pub(crate) fn contribution_member(contrib: &BrowserContribution) -> MemberInfo {
+    let new_delegate = MemberInfo {
+        slot: 0, // assigned by create/join
+        pk_g: Bytes32::from_hex(&contrib.pk_g)
+            .unwrap_or_else(|e| die(format!("parse browser pk_g: {e:?}"))),
+        pk_b: Bytes32::from_hex(&contrib.pk_b)
+            .unwrap_or_else(|e| die(format!("parse browser pk_b: {e:?}"))),
+        regev_pk: contrib.regev_pk.clone(),
+    };
+    new_delegate
+}
+
+/// IDEMPOTENT RE-JOIN (pk_g dedup): republish the unchanged snapshot for a pk_g that is already
+/// a member. Returns whether it was.
+pub(crate) fn republish_existing_delegate(
+    prev: &CliState,
+    new_delegate: &MemberInfo,
+    out_path: &str,
+) -> bool {
+    if let Some(existing) = prev
+        .snapshot
+        .members
+        .iter()
+        .find(|m| m.pk_g == new_delegate.pk_g)
+    {
+        let slot = existing.slot;
+        let dc = prev.snapshot.record.delegate_count;
+        let v = prev.snapshot.state.balance_state.state_version;
+        // Re-publish the UNCHANGED snapshot so the caller's out_path is current; cli_state is
+        // left exactly as-is (no state bump, no ledger change).
+        write_json(out_path, &prev.snapshot);
+        let mc = prev.snapshot.record.member_count;
+        println!(
+            "delegate at slot {slot} (idempotent re-join: pk_g already present; member_count={mc}, delegate_count={dc}, state_version={v}). Browser: wallet_import_channel(<{out_path}>)."
+        );
+        return true;
+    }
+    false
+}
+
+/// A NEW delegate may not join while a settlement deployment is in flight.
+pub(crate) fn refuse_join_during_deployment(prev: &CliState) {
+    // Delegates join after settlement deployment (appended at the delegate boundary; the
+    // deployed participant snapshot stays a prefix of every later state — see
+    // `require_active_settlement_binding`). The only window that refuses a NEW pk_g is a
+    // deployment in flight: a PREPARED binding pins the exact snapshot being deployed, and a
+    // join then would make the resumed deployment register a different participant set.
+    // This concerns delegates only; the sig-cluster (cosigners) never changes after deployment.
+    if let Some(binding) = &prev.settlement_binding {
+        if binding.status == SettlementBindingStatus::Prepared {
+            die(format!(
+                "delegate join is paused while settlement {:?} is being deployed (PREPARED for \
+                     participant root {} / {} slots at state {}). Retry after deploy-settlement \
+                     completes; re-running init with an EXISTING pk_g remains idempotent.",
+                binding.manager,
+                binding.participant_root,
+                binding.participant_count,
+                binding.snapshot_state_digest,
+            ));
+        }
+    }
+}
+
+/// Sign the opening state with every controlled member: genesis under the deposit-backing gate,
+/// a delegate join under the ordinary successor gate. The result is N-of-N verified.
+pub(crate) fn sign_opening_state(
+    cli: &mut CliState,
+    record: &ChannelRecord,
+    controlled: &[ControlledMember],
+    genesis: bool,
+) -> ChannelState {
+    let mut signed_state = cli.snapshot.state.clone();
+    if genesis {
+        let (balance_vd, attestation, _) = load_backing();
+        for member in controlled {
+            let signature = ledgered_state_signature_with(
+                cli,
+                record,
+                member,
+                &signed_state,
+                StateSigningPurpose::Genesis,
+                None,
+                None,
+                |keys| {
+                    sign_state_if_backed(
+                        keys,
+                        member.slot as u8,
+                        record,
+                        &signed_state,
+                        &attestation,
+                        &balance_vd,
+                    )
+                    .map_err(|e| format!("REFUSING TO SIGN genesis — {e}"))
+                },
+            )
+            .unwrap_or_else(|error| die(error));
+            add_signature(&mut signed_state, signature);
+        }
+    } else {
+        for member in controlled {
+            let signature = ledgered_state_signature(
+                cli,
+                record,
+                member,
+                &signed_state,
+                StateSigningPurpose::DelegateJoin,
+                None,
+            )
+            .unwrap_or_else(|error| die(error));
+            add_signature(&mut signed_state, signature);
+        }
+    }
+    verify_all_signatures(record, &cli.snapshot.members, &signed_state)
+        .unwrap_or_else(|e| die(format!("state not fully/validly member-signed: {e}")));
+    signed_state
+}
+
+/// The CLI state of a freshly created channel, or of an existing one after a delegate join.
+///
+/// SECURITY: every replay ledger must SURVIVE a delegate join — dropping one here would let a
+/// join re-open an already-consumed transfer or L1 deposit for a second credit.
+pub(crate) fn opening_cli_state(
+    previous: Option<&CliState>,
+    controlled: Vec<ControlledMember>,
+    snapshot: ChannelSnapshot,
+) -> CliState {
+    CliState {
+        state_schema_version: STATE_SCHEMA_VERSION,
+        controlled,
+        snapshot,
+        accepted_send_receipts: previous
+            .map(|s| s.accepted_send_receipts.clone())
+            .unwrap_or_default(),
+        credit_safety_bounds: previous
+            .map(|p| p.credit_safety_bounds.clone())
+            .unwrap_or_default(),
+        deposit_capacity_reservations: previous
+            .map(|p| p.deposit_capacity_reservations.clone())
+            .unwrap_or_default(),
+        applied_tx_identities: previous
+            .map(|p| p.applied_tx_identities.clone())
+            .unwrap_or_default(),
+        spent_tx_identities: previous
+            .map(|p| p.spent_tx_identities.clone())
+            .unwrap_or_default(),
+        imported_deposits: previous
+            .map(|p| p.imported_deposits.clone())
+            .unwrap_or_default(),
+        state_signing_ledger: previous
+            .map(|p| p.state_signing_ledger.clone())
+            .unwrap_or_default(),
+        // A join after deployment must keep the ACTIVE binding: it names the deployed manager, and
+        // dropping it would lose the channel's exit path and re-allow a second deployment.
+        settlement_binding: previous.and_then(|s| s.settlement_binding.clone()),
+        // A delegate join changes the authenticated channel record. Even though its balance row
+        // opens at zero, do not carry an archive verified against the older record: the new head
+        // must be exported, verified and installed before any subsequent signature is released.
+        signer_exit_kit_receipt: None,
+        prepared_exit_kit_receipt: None,
+        prepared_exit_kit_receipt_verified: false,
+        admitted_credit_sources: HashSet::new(),
+        signer_exit_kit_receipt_verified: false,
+    }
+}

@@ -2202,14 +2202,7 @@ fn cmd_init(args: &[String]) {
         .map(String::as_str)
         .unwrap_or("channel_snapshot.json");
     let contrib: BrowserContribution = read_json(contrib_path);
-    let new_delegate = MemberInfo {
-        slot: 0, // assigned by create/join
-        pk_g: Bytes32::from_hex(&contrib.pk_g)
-            .unwrap_or_else(|e| die(format!("parse browser pk_g: {e:?}"))),
-        pk_b: Bytes32::from_hex(&contrib.pk_b)
-            .unwrap_or_else(|e| die(format!("parse browser pk_b: {e:?}"))),
-        regev_pk: contrib.regev_pk.clone(),
-    };
+    let new_delegate = contribution_member(&contrib);
     // SECURITY (A-1): `contrib.genesis_ct` is READ OFF THE WIRE AND DISCARDED — deliberately. It
     // is a self-declared opening balance with no backing, and neither the create nor the join path
     // installs it any more (see `create_channel` / `join_delegate`). The field is still REQUIRED by
@@ -2226,65 +2219,12 @@ fn cmd_init(args: &[String]) {
     // grow delegate_count: doing so caused slot collisions on re-join. Only a genuinely NEW
     // pk_g advances to the next free slot.
     if let Some(prev) = previous.as_ref() {
-        if let Some(existing) = prev
-            .snapshot
-            .members
-            .iter()
-            .find(|m| m.pk_g == new_delegate.pk_g)
-        {
-            let slot = existing.slot;
-            let dc = prev.snapshot.record.delegate_count;
-            let v = prev.snapshot.state.balance_state.state_version;
-            // Re-publish the UNCHANGED snapshot so the caller's out_path is current; cli_state is
-            // left exactly as-is (no state bump, no ledger change).
-            write_json(out_path, &prev.snapshot);
-            let mc = prev.snapshot.record.member_count;
-            println!(
-                "delegate at slot {slot} (idempotent re-join: pk_g already present; member_count={mc}, delegate_count={dc}, state_version={v}). Browser: wallet_import_channel(<{out_path}>)."
-            );
+        if republish_existing_delegate(prev, &new_delegate, out_path) {
             return;
         }
-        // Delegates join after settlement deployment (appended at the delegate boundary; the
-        // deployed participant snapshot stays a prefix of every later state — see
-        // `require_active_settlement_binding`). The only window that refuses a NEW pk_g is a
-        // deployment in flight: a PREPARED binding pins the exact snapshot being deployed, and a
-        // join then would make the resumed deployment register a different participant set.
-        // This concerns delegates only; the sig-cluster (cosigners) never changes after deployment.
-        if let Some(binding) = &prev.settlement_binding {
-            if binding.status == SettlementBindingStatus::Prepared {
-                die(format!(
-                    "delegate join is paused while settlement {:?} is being deployed (PREPARED for \
-                     participant root {} / {} slots at state {}). Retry after deploy-settlement \
-                     completes; re-running init with an EXISTING pk_g remains idempotent.",
-                    binding.manager,
-                    binding.participant_root,
-                    binding.participant_count,
-                    binding.snapshot_state_digest,
-                ));
-            }
-        }
+        refuse_join_during_deployment(prev);
     }
 
-    // SECURITY: every replay ledger must SURVIVE a delegate join — dropping one here would let a
-    // join re-open an already-consumed transfer or L1 deposit for a second credit.
-    let (prior_applied, prior_spent, prior_imported, prior_signing_ledger) = previous
-        .as_ref()
-        .map(|prev| {
-            (
-                prev.applied_tx_identities.clone(),
-                prev.spent_tx_identities.clone(),
-                prev.imported_deposits.clone(),
-                prev.state_signing_ledger.clone(),
-            )
-        })
-        .unwrap_or_else(|| {
-            (
-                HashSet::new(),
-                HashSet::new(),
-                HashSet::new(),
-                BTreeMap::new(),
-            )
-        });
     let (record, unsigned_state, members, controlled, slot) = if let Some(prev) = previous.as_ref()
     {
         // SECURITY (A-1, doc/tasks/b2-delegate-close-threat-model.md §9): `new_ct` is DELIBERATELY
@@ -2323,38 +2263,7 @@ fn cmd_init(args: &[String]) {
         // accumulator instead of silently resetting already-settled history.
         settled_tx_accumulator,
     };
-    let mut cli = CliState {
-        state_schema_version: STATE_SCHEMA_VERSION,
-        controlled,
-        snapshot,
-        accepted_send_receipts: previous
-            .as_ref()
-            .map(|s| s.accepted_send_receipts.clone())
-            .unwrap_or_default(),
-        credit_safety_bounds: previous
-            .as_ref()
-            .map(|p| p.credit_safety_bounds.clone())
-            .unwrap_or_default(),
-        deposit_capacity_reservations: previous
-            .as_ref()
-            .map(|p| p.deposit_capacity_reservations.clone())
-            .unwrap_or_default(),
-        applied_tx_identities: prior_applied,
-        spent_tx_identities: prior_spent,
-        imported_deposits: prior_imported,
-        state_signing_ledger: prior_signing_ledger,
-        // A join after deployment must keep the ACTIVE binding: it names the deployed manager, and
-        // dropping it would lose the channel's exit path and re-allow a second deployment.
-        settlement_binding: previous.as_ref().and_then(|s| s.settlement_binding.clone()),
-        // A delegate join changes the authenticated channel record. Even though its balance row
-        // opens at zero, do not carry an archive verified against the older record: the new head
-        // must be exported, verified and installed before any subsequent signature is released.
-        signer_exit_kit_receipt: None,
-        prepared_exit_kit_receipt: None,
-        prepared_exit_kit_receipt_verified: false,
-        admitted_credit_sources: HashSet::new(),
-        signer_exit_kit_receipt_verified: false,
-    };
+    let mut cli = opening_cli_state(previous.as_ref(), controlled, snapshot);
 
     let opening = cli.snapshot.state.clone();
     if let Some(prev) = &previous {
@@ -2374,49 +2283,7 @@ fn cmd_init(args: &[String]) {
     let record = cli.snapshot.record.clone();
     let controlled = cli.controlled.clone();
     require_daemon_signer(&record, &controlled).unwrap_or_else(|e| die(e));
-    let mut signed_state = cli.snapshot.state.clone();
-    if previous.is_none() {
-        let (balance_vd, attestation, _) = load_backing();
-        for member in &controlled {
-            let signature = ledgered_state_signature_with(
-                &mut cli,
-                &record,
-                member,
-                &signed_state,
-                StateSigningPurpose::Genesis,
-                None,
-                None,
-                |keys| {
-                    sign_state_if_backed(
-                        keys,
-                        member.slot as u8,
-                        &record,
-                        &signed_state,
-                        &attestation,
-                        &balance_vd,
-                    )
-                    .map_err(|e| format!("REFUSING TO SIGN genesis — {e}"))
-                },
-            )
-            .unwrap_or_else(|error| die(error));
-            add_signature(&mut signed_state, signature);
-        }
-    } else {
-        for member in &controlled {
-            let signature = ledgered_state_signature(
-                &mut cli,
-                &record,
-                member,
-                &signed_state,
-                StateSigningPurpose::DelegateJoin,
-                None,
-            )
-            .unwrap_or_else(|error| die(error));
-            add_signature(&mut signed_state, signature);
-        }
-    }
-    verify_all_signatures(&record, &cli.snapshot.members, &signed_state)
-        .unwrap_or_else(|e| die(format!("state not fully/validly member-signed: {e}")));
+    let signed_state = sign_opening_state(&mut cli, &record, &controlled, previous.is_none());
     cli.snapshot.state = signed_state;
     let dc = cli.snapshot.record.delegate_count;
     let mc = cli.snapshot.record.member_count;
