@@ -862,112 +862,7 @@ fn cmd_setup_backing(args: &[String]) {
         // `withdraw` makes the real one and records its own.
         (dep, String::new(), 0u64, 0u64)
     } else {
-        // REAL on-chain ETH deposit (detail2 §F-1 backing ORIGIN — no fabrication): the local
-        // chain really escrows the value, and we read the deposit back from the
-        // receipt.
-        eprintln!(
-            "setup-backing: real ETH deposit on {rpc} → IntmaxRollup {rollup} (amount {amount})…"
-        );
-        let recipient_hex = recipient.to_hex();
-        // The rollup's LIVE cumulative deposit chain BEFORE this deposit
-        // (`_pendingDepositHashChain`, which `deposit()` folds and the last `Deposited` log
-        // publishes as `newDepositHashChain`; the public `depositHashChain` is only the
-        // processed checkpoint). Several channels may back themselves on ONE shared rollup
-        // — the local relay does, because the shared block producer journals a single L1
-        // deposit sequence — so this is not necessarily zero.
-        let prior_logs = cast(&[
-            "logs",
-            "--rpc-url",
-            &rpc,
-            "--from-block",
-            "0",
-            "--to-block",
-            "latest",
-            "--address",
-            &rollup,
-            "Deposited(uint64,address,bytes32,uint32,uint256,bytes32,bytes32)",
-            "--json",
-        ]);
-        let prev_chain = if prior_logs.contains("\"data\":\"0x") {
-            let last = prior_logs
-                .rsplit("\"data\":\"0x")
-                .next()
-                .and_then(|s| s.split('"').next())
-                .unwrap_or_else(|| die("Deposited log data not found in prior logs"));
-            Bytes32::from_hex(&format!("0x{}", abi_word(last, 5)))
-                .unwrap_or_else(|e| die(format!("parse prior on-chain depositHashChain: {e:?}")))
-        } else {
-            Bytes32::default()
-        };
-        let send_out = cast_signed(
-            &rpc,
-            l1_signer.get(),
-            &[
-                "send",
-                &rollup,
-                "deposit(bytes32,uint32,uint256,bytes32)",
-                &recipient_hex,
-                "0",
-                &amount.to_string(),
-                "0x0000000000000000000000000000000000000000000000000000000000000000",
-                "--value",
-                // The rollup takes exactly the amount plus its non-refundable deposit fee.
-                &(u128::from(amount) + rollup_deposit_fee_wei(&rpc, &rollup)).to_string(),
-                "--json",
-            ],
-        );
-        let txhash = parse_cast_tx_hash(&send_out, "setup-backing deposit");
-
-        // Read the deposit back from the LIVE receipt: depositor + the on-chain
-        // depositHashChain.
-        let receipt = cast(&["receipt", &txhash, "--rpc-url", &rpc, "--json"]);
-        let data = receipt
-            .split("\"data\":\"0x")
-            .nth(1)
-            .and_then(|s| s.split('"').next())
-            .unwrap_or_else(|| die("Deposited log data not found in receipt"));
-        let depositor = Address::from_hex(&format!("0x{}", &abi_word(data, 0)[24..]))
-            .unwrap_or_else(|e| die(format!("parse depositor: {e:?}")));
-        let onchain_chain = Bytes32::from_hex(&format!("0x{}", abi_word(data, 5)))
-            .unwrap_or_else(|e| die(format!("parse on-chain depositHashChain: {e:?}")));
-
-        // KEYSTONE (fail-closed): the Rust deposit MUST reproduce the on-chain
-        // depositHashChain, else the witness would not mirror the real deposit.
-        // Refuse to back the channel on any mismatch.
-        // The deposit's IDENTITY, not a placeholder. `Deposit::nullifier()` hashes
-        // `deposit_index` and `block_number` along with the payment fields, and that nullifier
-        // is the leaf pushed onto `settled_tx_chain`. The block producer journals
-        // this same deposit as `deposit_index = deposit_counts`, `block_number =
-        // block_number + 1` (`BlockWitnessGenerator::add_deposit`), so proving the
-        // genesis with `0`/`0` — as this did — mints a DIFFERENT nullifier for the
-        // same on-chain deposit. The settle chains then disagree for ever and the
-        // resident `LiveBalanceService` can never bind this channel. Both values
-        // are required for a real deposit and come from the producer that journaled
-        // it; there is no default, because guessing one silently forks the chain again.
-        let deposit_index = required_env_u64(DEPOSIT_INDEX_ENV);
-        let deposit_block_number = required_env_u64(DEPOSIT_BLOCK_NUMBER_ENV);
-        let rust_deposit = Deposit {
-            deposit_index: U63::new(deposit_index)
-                .unwrap_or_else(|e| die(format!("{DEPOSIT_INDEX_ENV}: {e:?}"))),
-            block_number: U63::new(deposit_block_number)
-                .unwrap_or_else(|e| die(format!("{DEPOSIT_BLOCK_NUMBER_ENV}: {e:?}"))),
-            depositor,
-            recipient,
-            token_index: 0,
-            amount: U256::from(amount),
-            aux_data: Bytes32::default(),
-        };
-        if rust_deposit.hash_with_prev_hash(prev_chain) != onchain_chain {
-            die(
-                "on-chain depositHashChain != Rust deposit hash — refusing to back the channel with an unreconciled deposit",
-            );
-        }
-        eprintln!(
-            "setup-backing: on-chain deposit reconciled (depositHashChain {}, deposit_index \
-             {deposit_index}, intmax block {deposit_block_number}).",
-            onchain_chain.to_hex()
-        );
-        (depositor, txhash, deposit_index, deposit_block_number)
+        make_reconciled_backing_deposit(&rpc, &rollup, &l1_signer, recipient, amount)
     };
 
     let proof = if empty_genesis {
@@ -977,36 +872,15 @@ fn cmd_setup_backing(args: &[String]) {
         );
         bwg.balance_proof.clone()
     } else {
-        // Feed the REAL on-chain deposit fields into the witness generator → real-deposit-backed
-        // proof.
-        bwgen
-            .borrow_mut()
-            .add_deposit(
-                depositor,
-                recipient,
-                0,
-                U256::from(amount),
-                Bytes32::default(),
-            )
-            .unwrap_or_else(|e| die(format!("queue deposit: {e:?}")));
-        bwgen
-            .borrow_mut()
-            .add_block(0, &[], 0, Bytes32::default())
-            .unwrap_or_else(|e| die(format!("apply deposit block: {e:?}")));
-
-        let dw = bwg
-            .receive_deposit_witness(&ReceiveDepositData {
-                receiver: recipient,
-                deposit_salt,
-            })
-            .unwrap_or_else(|e| die(format!("receive deposit witness: {e:?}")));
-        eprintln!("setup-backing: proving the deposit…");
-        let proof = bp
-            .prove_receive_deposit(&dw)
-            .unwrap_or_else(|e| die(format!("prove deposit: {e:?}")));
-        bwg.commit_receive_deposit(&proof, &dw)
-            .unwrap_or_else(|e| die(format!("commit deposit: {e:?}")));
-        proof
+        prove_backing_deposit(
+            &bp,
+            &bwgen,
+            &mut bwg,
+            depositor,
+            recipient,
+            deposit_salt,
+            amount,
+        )
     };
     let pis = bwg
         .get_public_inputs()
@@ -1018,27 +892,7 @@ fn cmd_setup_backing(args: &[String]) {
         .unwrap_or_else(|e| die(format!("serialize balance_vd: {e}")));
     fs::write(BALANCE_VD_FILE, vd_bytes)
         .unwrap_or_else(|e| die(format!("write {BALANCE_VD_FILE}: {e}")));
-    // A-3 P1: source the REAL L1-close anchor = the rollup's current finalized state root. See the
-    // ChannelFund.intmax_state_root note above for why this is fund-safe regardless of value.
-    let finalized_root_hex = cast(&[
-        "call",
-        &rollup,
-        "latestFinalizedStateRoot()",
-        "--rpc-url",
-        &rpc,
-    ])
-    .trim()
-    .to_string();
-    let intmax_state_root = Bytes32::from_hex(&finalized_root_hex)
-        .unwrap_or_else(|e| die(format!("parse latestFinalizedStateRoot(): {e:?}")));
-    if intmax_state_root == Bytes32::default() {
-        eprintln!(
-            "setup-backing WARNING: IntmaxRollup has no finalized state root yet (genesis/zero). The \
-             channel's L1-close anchor will be zero. This is FUND-SAFE (the withdrawal proof's \
-             finalized-root check gates the actual exit), but the close anchor is a placeholder until \
-             a validity block is finalized (liveness caveat; see a3-close-lifecycle-spec.md Threat 7)."
-        );
-    }
+    let intmax_state_root = rollup_close_anchor(&rpc, &rollup);
     // SECURITY (§10.6 L2): record the backing deposit's existence EXPLICITLY. `Deferred` is a
     // positive statement ("no backing deposit is on-chain yet"), not the absence of a hash — the
     // import guard prints that conclusion instead of silently skipping itself.
