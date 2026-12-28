@@ -1371,7 +1371,6 @@ pub mod test_fixture {
             channel::{
                 ChannelFund, ChannelId, ChannelState, CloseIntent, CloseWithdrawal, MemberSignature,
             },
-            salt::Salt,
         },
         ethereum_types::{bytes32::Bytes32, u32limb_trait::U32LimbTrait, u256::U256},
         falcon_sig::{
@@ -1589,43 +1588,6 @@ pub mod test_fixture {
             }],
         }
         .with_computed_digest()
-    }
-
-    /// A closable two-token state with the
-    /// channel fund's `intmax_state_root` supplied by the caller. The close circuit copies this
-    /// value into the `channel_fund_intmax_state_root` public input; `ChannelSettlementManager`
-    /// then requires it to be a state root the Rollup has finalized. The fixture generator passes
-    /// the co-generated lifecycle's `final_state_root` so the checked-in close proof is admissible
-    /// against the real Rollup, while in-tree circuit tests keep the synthetic default above.
-    pub fn build_close_full_witness_two_token_with_state_root(
-        channel_id: u32,
-        sks: &[FalconKeys],
-        registry1: u32,
-        amount1: U256,
-        intmax_state_root: Bytes32,
-    ) -> ChannelCloseFullWitness<F, C, D> {
-        let fx = fixture();
-        let id = ChannelId::new(channel_id as u64).unwrap();
-        let mut token_registry = BalanceState::single_token_registry(0);
-        token_registry[1] = registry1;
-        let mut amounts =
-            ChannelFund::single_token_amounts(U256::from(CLOSE_FIXTURE_NATIVE_FUND_AMOUNT));
-        amounts[1] = amount1;
-        let mut rng = rand::thread_rng();
-        let final_balance_proof = fx
-            .balance_processor
-            .prove_initial(id, Salt::rand(&mut rng))
-            .expect("initial balance proof");
-        build_close_full_witness_over_balance_proof(
-            channel_id,
-            sks,
-            intmax_state_root,
-            Bytes32::default(),
-            token_registry,
-            2,
-            amounts,
-            final_balance_proof,
-        )
     }
 
     /// Signer-independent exit co-generation: build a full close witness over a CALLER-SUPPLIED

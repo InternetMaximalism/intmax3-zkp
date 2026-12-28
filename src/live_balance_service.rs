@@ -52,7 +52,7 @@ use crate::{
             SingleWithdrawalData,
         },
     },
-    close_funding::{CloseFundingPlan, close_funding_chain_entry, verify_close_funding_proposal},
+    close_funding::CloseFundingPlan,
     common::{
         balance_state::{settled_send_entry_for_transfers, settled_tx_chain_push},
         channel::{ChannelRecord, ChannelState, token_funds_digest},
@@ -238,8 +238,6 @@ pub struct LiveBalanceStatus {
     pub signed_head_digest: Option<Bytes32>,
     pub applied_transition_count: usize,
     pub awaiting_channel_binding: bool,
-    pub terminal_close_funding: bool,
-    pub close_funding_plan_digest: Option<Bytes32>,
 }
 
 /// Public response from the production initializer. The two salts and every private tree remain
@@ -1541,12 +1539,6 @@ impl LiveBalanceService {
             signed_head_digest: self.disk.signed_head.as_ref().map(|state| state.digest),
             applied_transition_count: self.disk.applied.len(),
             awaiting_channel_binding: self.disk.awaiting_channel_binding,
-            terminal_close_funding: self.disk.terminal_close_funding.is_some(),
-            close_funding_plan_digest: self
-                .disk
-                .terminal_close_funding
-                .as_ref()
-                .map(|material| material.plan.plan_digest),
         })
     }
 
@@ -1574,7 +1566,6 @@ impl LiveBalanceService {
     /// the derived public recipient is returned; its salt stays inside this service.
     pub fn prepare_deposit_recipient(&mut self) -> Result<Bytes32, LiveBalanceServiceError> {
         self.ensure_healthy()?;
-        self.ensure_not_terminal()?;
         if self.disk.awaiting_channel_binding {
             return Err(LiveBalanceServiceError::InvalidRequest(
                 "finish binding the current deposit before allocating another recipient".into(),
@@ -1708,7 +1699,6 @@ impl LiveBalanceService {
         proposal: &PreparedExitKitProposal,
     ) -> Result<LiveChannelBackingArtifact, LiveBalanceServiceError> {
         self.ensure_healthy()?;
-        self.ensure_not_terminal()?;
         let mut candidate = match proposal {
             PreparedExitKitProposal::TokenRegister { successor } => {
                 if self.disk.awaiting_channel_binding {
@@ -1881,16 +1871,6 @@ impl LiveBalanceService {
         producer_request_id: &str,
     ) -> Result<LiveInterChannelSendArtifact, LiveBalanceServiceError> {
         self.ensure_healthy()?;
-        if self
-            .disk
-            .terminal_close_funding
-            .as_ref()
-            .is_some_and(|material| material.request_id == producer_request_id)
-        {
-            return Err(LiveBalanceServiceError::InvalidRequest(
-                "terminal close funding is not an inter-channel receive artifact".into(),
-            ));
-        }
         let entry = self
             .disk
             .applied
@@ -2027,7 +2007,6 @@ impl LiveBalanceService {
             verify_deposit_receipt(producer, producer_receipt, request)?;
             return Ok(receipt);
         }
-        self.ensure_not_terminal()?;
         if self.disk.awaiting_channel_binding {
             return Err(LiveBalanceServiceError::InvalidRequest(
                 "bind the pending deposit proof to an N-of-N channel snapshot before another transition"
@@ -2183,7 +2162,6 @@ impl LiveBalanceService {
         signed_snapshot: &ChannelSnapshot,
     ) -> Result<(), LiveBalanceServiceError> {
         self.ensure_healthy()?;
-        self.ensure_not_terminal()?;
         verify_snapshot(signed_snapshot, None).map_err(|e| {
             LiveBalanceServiceError::InvalidRequest(format!(
                 "deposit-backed channel snapshot is not fully valid/N-of-N signed: {e}"
@@ -2507,7 +2485,6 @@ impl LiveBalanceService {
             )?;
             return Ok(receipt);
         }
-        self.ensure_not_terminal()?;
         if self.disk.awaiting_channel_binding {
             return Err(LiveBalanceServiceError::InvalidRequest(
                 "bind the pending deposit proof before settling a send".into(),
@@ -2599,7 +2576,6 @@ impl LiveBalanceService {
             )?;
             return Ok(receipt);
         }
-        self.ensure_not_terminal()?;
         if self.disk.awaiting_channel_binding {
             return Err(LiveBalanceServiceError::InvalidRequest(
                 "bind the pending deposit proof before receiving an inter-channel transfer".into(),
@@ -3465,17 +3441,6 @@ impl LiveBalanceService {
             Ok(())
         }
     }
-
-    fn ensure_not_terminal(&self) -> Result<(), LiveBalanceServiceError> {
-        if let Some(material) = &self.disk.terminal_close_funding {
-            Err(LiveBalanceServiceError::InvalidRequest(format!(
-                "channel is terminal after close-funding request {:?}; only proof export and close are permitted",
-                material.request_id
-            )))
-        } else {
-            Ok(())
-        }
-    }
 }
 
 #[derive(Serialize)]
@@ -4086,71 +4051,12 @@ fn verify_snapshot_semantics(
             newest_producer_generation.max(entry.producer_receipt.generation);
         previous_balance_generation = entry.result.balance_generation;
     }
-    if let Some(terminal) = &disk.terminal_close_funding {
-        if disk.awaiting_channel_binding {
-            return Err(LiveBalanceServiceError::Snapshot(
-                "terminal close funding cannot coexist with an unbound deposit".into(),
-            ));
-        }
-        let record = disk.channel_record.as_ref().ok_or_else(|| {
-            LiveBalanceServiceError::Snapshot(
-                "terminal close funding has no pinned channel record".into(),
-            )
-        })?;
-        let head = disk.signed_head.as_ref().ok_or_else(|| {
-            LiveBalanceServiceError::Snapshot(
-                "terminal close funding has no pinned signed head".into(),
-            )
-        })?;
-        verify_all_signatures(record, &[], &terminal.previous_head).map_err(|e| {
-            LiveBalanceServiceError::Snapshot(format!(
-                "terminal close-funding predecessor N-of-N signature: {e}"
-            ))
-        })?;
-        verify_close_funding_proposal(&terminal.previous_head, head, &terminal.plan)
-            .map_err(|e| LiveBalanceServiceError::Snapshot(e.to_string()))?;
-        if terminal.plan.source_channel_id != disk.channel_id
-            || terminal
-                .plan
-                .base_nonce
-                .checked_add(1)
-                .filter(|next| *next == disk.base_nonce)
-                .is_none()
-        {
-            return Err(LiveBalanceServiceError::Snapshot(
-                "terminal close-funding channel/base nonce does not match the spent live cursor"
-                    .into(),
-            ));
-        }
-        let last = disk.applied.last().ok_or_else(|| {
-            LiveBalanceServiceError::Snapshot(
-                "terminal close funding has no applied producer transition".into(),
-            )
-        })?;
-        let send = last.send_material.as_ref().ok_or_else(|| {
-            LiveBalanceServiceError::Snapshot(
-                "terminal close funding has no journaled Spend/Send material".into(),
-            )
-        })?;
-        if last.request_id != terminal.request_id
-            || send.settled_leaf != close_funding_chain_entry(&terminal.plan)
-            || send.signed_head.digest != head.digest
-        {
-            return Err(LiveBalanceServiceError::Snapshot(
-                "terminal marker, final applied request, and signed funding head diverge".into(),
-            ));
-        }
-        if disk
-            .full_private_state
-            .asset_tree
-            .leaves()
-            .into_values()
-            .any(|amount| amount != U256::zero())
-        {
-            return Err(LiveBalanceServiceError::Snapshot(
-                "terminal close funding left a nonzero asset in the live private tree".into(),
-            ));
-        }
+    if disk.terminal_close_funding.is_some() {
+        // Nothing can write this state any more: the cooperative close-funding route is
+        // retired. The field stays because the snapshot is stored positionally.
+        return Err(LiveBalanceServiceError::Snapshot(
+            "snapshot carries retired terminal close-funding state".into(),
+        ));
     }
     if let Some(last) = disk.applied.last() {
         // A prepared exit-kit candidate for a debit previews the balance proof one send AHEAD of

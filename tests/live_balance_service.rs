@@ -1433,7 +1433,6 @@ fn run_live_balance_e2e(tail_roundtrip: bool) {
     // L1; the daemon refuses `LivePrepareCloseFunding`). The signer-independent exit kit of the
     // settled head, installed atomically with every settle above, is the exit material instead.
     let settled_status = live.status().expect("settled live status");
-    assert!(!settled_status.terminal_close_funding);
     let settled_digest = settled_status
         .signed_head_digest
         .expect("settled signed head");

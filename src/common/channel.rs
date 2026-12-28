@@ -56,7 +56,6 @@ const CLOSE_TX_DOMAIN: u32 = 0x494d434c; // "IMCL"
 /// IMCS is deliberately a function only of the channel, the member-signed final IMCH digest, and
 /// the next freeze nonce.
 pub const CLOSE_STATE_ID_DOMAIN: u32 = 0x494d4353; // "IMCS"
-const SPECIAL_CLOSE_DOMAIN: u32 = 0x494d5343; // "IMSC"
 const CANCEL_CLOSE_DOMAIN: u32 = 0x494d434e; // "IMCN"
 const POST_CLOSE_CLAIM_DOMAIN: u32 = 0x494d4350; // "IMCP"
 /// "IMD2" — channel- and nonce-bound partial-withdrawal burn descriptor v2.
@@ -65,7 +64,6 @@ pub const BURN_DESCRIPTOR_DOMAIN: u32 = 0x494d4432;
 // the in-circuit derivation in `circuits::channel::post_close_claim_circuit` and the L1 mirror.
 const POST_CLOSE_NULLIFIER_DOMAIN: u32 = 0x494d434b; // "IMCK"
 const WITHDRAWAL_CLAIM_DOMAIN: u32 = 0x494d4357; // "IMCW"
-const CHANNEL_BALANCE_LEAF_DOMAIN: u32 = 0x494d5546; // "IMUF"
 const CHANNEL_RECORD_DOMAIN: u32 = 0x494d4352; // "IMCR"
 // "IMCM" — domain separator for the close-circuit member-set commitment. The full channel-close
 // circuit exposes `member_set_commitment = keccak([IMCM, sphincs_pk_hash_0..2])` as a public input;
@@ -1631,42 +1629,6 @@ impl WithdrawalClaim {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct SpecialClose {
-    pub channel_id: ChannelId,
-    pub offending_bp_member_slot: u8,
-    pub offending_bp_pk_g: Bytes32,
-    pub fully_signed_small_block_root: Bytes32,
-    pub small_block_number: u64,
-    pub signed_medium_block_number: u64,
-    pub latest_finalized_medium_block_number: u64,
-    pub non_inclusion_proof: Vec<u8>,
-    pub aggregated_signature_proof: Vec<u8>,
-}
-
-impl SpecialClose {
-    pub fn signing_digest(&self) -> Bytes32 {
-        hash_words(
-            &[
-                vec![SPECIAL_CLOSE_DOMAIN],
-                self.channel_id.to_u32_vec(),
-                vec![self.offending_bp_member_slot as u32],
-                self.offending_bp_pk_g.to_u32_vec(),
-                self.fully_signed_small_block_root.to_u32_vec(),
-                split_u64(self.small_block_number),
-                split_u64(self.signed_medium_block_number),
-                split_u64(self.latest_finalized_medium_block_number),
-                vec![self.non_inclusion_proof.len() as u32],
-                bytes_to_u32_words(&self.non_inclusion_proof),
-                vec![self.aggregated_signature_proof.len() as u32],
-                bytes_to_u32_words(&self.aggregated_signature_proof),
-            ]
-            .concat(),
-        )
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct CancelClose {
     pub close_intent_digest: Bytes32,
     pub revived_small_block_root: Bytes32,
@@ -1842,45 +1804,6 @@ pub fn token_register_next_state(
     .with_computed_digest())
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum ChannelTransition {
-    InChannelTransfer(ChannelTx),
-    InterChannelSend(InterChannelTx),
-    InterChannelFundImport(InterChannelTx),
-    ReceiverBundleApply(InterChannelTx),
-    /// detail2 §B-3 refresh: a member replaces their own slot with a fresh re-encryption,
-    /// resetting their `pending_adds` counter. The payload is the BalanceRefresh proof envelope.
-    BalanceRefresh(ChannelProofEnvelope),
-    ChannelClose(CloseWithdrawal),
-    SpecialClose(SpecialClose),
-    /// detail2 §N-1: append-only cosigned token registration (see [`TokenRegister`]).
-    TokenRegister(TokenRegister),
-}
-
-impl ChannelTransition {
-    pub const fn kind(&self) -> ChannelTransitionKind {
-        match self {
-            Self::InChannelTransfer(_) => ChannelTransitionKind::InChannelTransfer,
-            Self::InterChannelSend(_) => ChannelTransitionKind::InterChannelSend,
-            Self::InterChannelFundImport(_) => ChannelTransitionKind::InterChannelFundImport,
-            Self::ReceiverBundleApply(_) => ChannelTransitionKind::ReceiverBundleApply,
-            Self::BalanceRefresh(_) => ChannelTransitionKind::BalanceRefresh,
-            Self::ChannelClose(_) => ChannelTransitionKind::ChannelClose,
-            Self::SpecialClose(_) => ChannelTransitionKind::SpecialClose,
-            Self::TokenRegister(_) => ChannelTransitionKind::TokenRegister,
-        }
-    }
-
-    pub const fn required_state_backend(&self) -> Option<ProofBackend> {
-        self.kind().required_state_backend()
-    }
-
-    pub const fn required_transport_backend(&self) -> Option<ProofBackend> {
-        self.kind().required_transport_backend()
-    }
-}
-
 /// A structurally well-formed, cryptographically MEANINGLESS cosign blob of exactly the Falcon
 /// cosign length, for fixtures that exercise record/slot STRUCTURE and carry no real signature.
 ///
@@ -1967,22 +1890,6 @@ pub fn validate_member_signature_slots(
         }
     }
     Ok(())
-}
-
-pub fn channel_balance_leaf_digest(
-    channel_id: ChannelId,
-    pk_g: Bytes32,
-    balance_ciphertext: &RegevCiphertext,
-) -> Bytes32 {
-    hash_words(
-        &[
-            vec![CHANNEL_BALANCE_LEAF_DOMAIN],
-            channel_id.to_u32_vec(),
-            pk_g.to_u32_vec(),
-            balance_ciphertext.digest().to_u32_vec(),
-        ]
-        .concat(),
-    )
 }
 
 pub(crate) fn split_u64(value: u64) -> Vec<u32> {

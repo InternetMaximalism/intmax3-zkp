@@ -4211,21 +4211,6 @@ pub fn verify_aggregate_manifest(
 
 use crate::constants::MAX_SIG_CLUSTER;
 
-/// The REGISTERED co-signer root (8-slot `MemberTree`, the tree the validity circuit freezes in
-/// `ChannelLeaf.member_pubkeys_root`): slots `0..member_count` from the authenticated member list.
-/// Distinct from the wallet-tree `record.member_pubkeys_root` (1024 slots, cosigners + delegates).
-pub fn registered_cosigner_root(
-    record: &ChannelRecord,
-    members: &[MemberInfo],
-) -> WResult<Bytes32> {
-    let leaves = registered_cosigner_leaves(record, members)?;
-    let mut tree = MemberTree::init();
-    for l in leaves.iter().take(record.member_count as usize) {
-        tree.push(l.clone());
-    }
-    Ok(Bytes32::from(tree.get_root()))
-}
-
 /// The registered co-signer MemberLeaf array, PADDED to `MAX_COSIGNERS` with empty leaves — the
 /// exact shape `update_channel_tree` witnesses (`member_leaves` / `new_member_leaves`). Each
 /// occupied slot is cross-checked against the record's `member_pk_gs`.
