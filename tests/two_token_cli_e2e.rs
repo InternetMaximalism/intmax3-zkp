@@ -1,45 +1,33 @@
-//! Multitoken Phase 5b: TWO-TOKEN (ETH + ERC-20) channel-lifecycle E2E, CLI-driven, on a live
-//! anvil with REAL proofs (§N, doc/tasks/multitoken-todo.md Phase 5).
+//! TWO-TOKEN (ETH + ERC-20) legacy `withdraw` lanes end to end on a live anvil with REAL proofs,
+//! driven through the `channel_member` release binary (multitoken Phase 5b).
 //!
-//! Extends the single-token `close_lifecycle_cli_e2e` with the ERC-20 lane:
+//! THE FLOW:
+//!   Deploy.s.sol (rollup) → setup-backing (deposit deferred to `withdraw`) → init
+//!   → deploy-settlement (Manager + materializer, settlement binding activated)
+//!   → SimpleERC20 deploy + rollup.registerToken(1) + mint
+//!   → withdraw: real ETH deposit + REAL balanceOf-delta ERC-20 deposit → three blob posts
+//!     → proof-DA attestation → finalize (real validity MLE) → withdrawNative + withdrawERC20
+//!     (each its own real withdrawal MLE chain) → pullChannelFunds
 //!
-//!   export-reg-record → DeployCloseCli → SimpleERC20 deploy + rollup.registerToken(1)
-//!   → setup-backing → init (ETH genesis) → register-token 1 (mid-life TokenRegister, cosigned)
-//!   → ETH send → CLOSE with the two-token header (registry [ETH, 1], token_count 2): the REAL
-//!     close proof is built and submitted, and the Manager ACCEPTS it — the channel reaches
-//!     ClosePending (see the B-2 note below) →
-//!   → withdraw (real ETH deposit + REAL balanceOf-delta ERC-20 deposit → finalize →
-//!      withdrawNative + withdrawERC20, each its own real withdrawal MLE chain →
-//!      pullChannelFunds + pullChannelTokenFunds — REAL ETH and REAL tokens land in the manager)
-//!   → per-token conservation: with no finalized close, NOTHING can be claimed out of either
-//!     lane (`totalCreditedOut[t] == 0`), and both asset pools sit intact in the manager.
+//! ORDER. The rollup admits a settlement manager only while no ERC-20 is registered
+//! (`InvalidChannelExitManager()` afterwards), so `deploy-settlement` runs BEFORE the token is
+//! registered; `withdraw` in turn refuses to start without an active settlement binding.
 //!
-//! SCOPE NOTE (deviations tracked in doc/tasks/multitoken-todo.md Phase 5b) — every fence below
-//! is a pre-existing, in-repo-documented follow-up; none is weakened or bypassed here:
-//!   - ON-CHAIN CLOSE (B-2, RESOLVED — doc/tasks/b2-delegate-close-threat-model.md option (d)):
-//!     `init` always creates the channel with a browser DELEGATE, so the close PI carries
-//!     `delegate_count = 1`, while Option B's cosigners-only L1 registration deploys the Manager
-//!     with `activeDelegateCount = 0`. This USED TO be refused at limb 94 by a strict equality, and
-//!     this E2E pinned that refusal as an EXPECTED negative. That equality was not a security
-//!     control: limb 94 decommits a field of the cosigner-signed H1 (N-of-N Falcon authority),
-//!     whereas the Manager's `activeDelegateCount` is a deployer assertion cross-checked against
-//!     nothing — so it compared a stronger value against a weaker reference and produced only false
-//!     negatives. It is now a ONE-SIDED RANGE bind (`delegateCount >= activeDelegateCount` and
-//!     `memberCount + delegateCount <= 1024`), which this live delegate-bearing state satisfies, so
-//!     the close is ACCEPTED here and the assertions below pin the POSITIVE outcome. The member
-//!     half of the boundary (limb 93 + the IMCM registry cross-check) is UNCHANGED strict equality
-//!     — `ChannelSettlementManager.t.sol::test_verifyClose_tamperedMemberCountLimb_stillStrict`
-//!     pins that it was not collaterally loosened.
-//!   - A close with NONZERO amounts[1] additionally needs `cosign-l1-deposit-import` first, whose
-//!     `settled_tx_chain` push requires a regenerated base-layer attestation the CLI cannot produce
-//!     yet (P1 re-attestation follow-up) — the close circuit's `BalanceBindingMismatch` fail-close
-//!     refuses, verified during Phase 5b.
-//!   - In-channel token-1 SENDS / the TM-14 mixed-token batch / the C2C ERC-20 leg / the TM-16
-//!     post-close claim are not driven here — the CLI's deterministic balance-witness store is
-//!     genesis-token-scoped (a token-1 E-1 witness only exists after a refresh of that position,
-//!     which has no CLI payload builder yet). Covered by the native proving suites (`wallet_core`
-//!     delegate_send_tests: mixed_token_batch_*, inter-channel token tests;
-//!     `post_close_claim_circuit` TM-16 suite) and the Foundry proof-bound-token tests.
+//! WHAT IS ASSERTED, and why the run ends in a refusal. Both withdrawals are credited to the
+//! Manager in the ROLLUP's ledger (`pendingWithdrawals`, `pendingTokenWithdrawals`), the ERC-20
+//! stays escrowed in the rollup, and the Manager's final pull is REFUSED with `CloseNotActive()`:
+//! `ChannelSettlementManager._pullChannelFunds` releases funds only for a FINALIZED close and
+//! only up to the finalized amount. No close is driven here, so `withdraw` exits at its last step
+//! with that revert, the Manager holds nothing, and nothing can be claimed out of either lane.
+//! The full close → settle → materialize → pull → claim path is `close_lifecycle_cli_e2e`.
+//!
+//! Also asserted (deposit-import-threat-model.md §10.4 Finding B): both deposits `withdraw` made
+//! are recorded as backing deposits and refused by `cosign-l1-deposit-import`.
+//!
+//! NOT DRIVEN HERE: the cosigned mid-life `register-token`, in-channel sends and `close` release
+//! signatures only against an exit kit proved by the resident block producer, and the legacy
+//! `withdraw` builds its own history from genesis, so the two cannot share one channel. The
+//! producer-backed flows are `close_lifecycle_cli_e2e` and `itx_faucet_cli_e2e`.
 //!
 //! HEAVY: several real MLE/WHIR proofs + anvil; release-only AND `#[ignore]` — run explicitly:
 //!   cargo test --release --test two_token_cli_e2e -- --ignored --nocapture
@@ -58,16 +46,15 @@ use std::{
 mod anvil_harness;
 use anvil_harness::AnvilNode;
 
-// anvil dev account[0] — a PUBLIC throwaway key; the broadcasting EOA, member-slot-0 payout
-// recipient (bound by DeployCloseCli), depositor, and claim caller.
+// anvil dev account[0] — a PUBLIC throwaway key; the broadcasting EOA and depositor.
 const ANVIL0_KEY: &str = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
 const ANVIL0_ADDR: &str = "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266";
 const PORT: u16 = 8557;
 const CHANNEL: u32 = 7;
 /// The L1-registered base token index of the test ERC-20.
 const ERC20_INDEX: u32 = 1;
-/// ERC-20 amount deposited into the rollup (balanceOf-delta path) and withdrawn to the manager
-/// via the real `withdrawERC20` chain (== `receivedChannelFunds[1]` after the pull).
+/// ERC-20 amount deposited into the rollup (balanceOf-delta path) and credited to the manager
+/// in the rollup's ledger by the real `withdrawERC20` chain.
 const ERC20_AMOUNT: u64 = 40;
 
 fn repo_root() -> PathBuf {
@@ -102,6 +89,7 @@ impl WorkspaceGuard {
             "sepolia_lifecycle_validity_mle.json",
             "sepolia_withdrawal_mle.json",
             "sepolia_withdrawal_payout.json",
+            "pw_reg.json",
         ];
         let mut backups = Vec::new();
         for f in staged_tracked {
@@ -159,8 +147,23 @@ impl Drop for WorkspaceGuard {
             "payload.json",
             "cosigned_state.json",
             "blob.bin",
+            "settlement.json",
         ] {
             let _ = std::fs::remove_file(repo_root().join(f));
+        }
+        let _ = std::fs::remove_dir_all(repo_root().join(".signed-heads"));
+        // `withdraw` journals its L1 operation under proof-da-output/; a journal from another
+        // chain instance must not be resumed on a fresh anvil.
+        if let Ok(entries) = std::fs::read_dir(repo_root().join("proof-da-output")) {
+            for entry in entries.flatten() {
+                if entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("withdrawal-operation-")
+                {
+                    let _ = std::fs::remove_dir_all(entry.path());
+                }
+            }
         }
     }
 }
@@ -317,13 +320,7 @@ fn two_token_cli_e2e() {
     let _unsticker_guard = UnstickerGuard(stop_unsticker.clone());
     let _ = &unsticker;
 
-    // ── deploy: reg record → close stack (all VKs) → SimpleERC20 → registerToken ───────────
-    cli(&["export-reg-record"], &[], "export-reg-record");
-    std::fs::copy(
-        repo_root().join("cli_reg_record.json"),
-        data_dir().join("cli_reg_record.json"),
-    )
-    .expect("stage cli_reg_record.json");
+    // ── deploy: rollup, then (after `init`) the settlement stack, then the ERC-20 ──────────
     // The materializer's two late-lane adapters are constructor inputs. This default-feature flow
     // submits no late claim, so both slots take a stand-in adapter pinned from the checked-in
     // CloseAssetBacking configuration (as `close_lifecycle_cli_e2e` does).
@@ -354,25 +351,54 @@ fn two_token_cli_e2e() {
     let deploy = run(
         Command::new("forge")
             .current_dir(repo_root().join("contracts"))
-            .env("LATE_INCOMING_VERIFIER", &late_stand_in)
-            .env("LATE_DEPOSIT_VERIFIER", &late_stand_in)
             .args([
                 "script",
-                "script/DeployCloseCli.s.sol",
-                "--sig",
-                "run",
+                "script/Deploy.s.sol",
                 "--rpc-url",
                 &rpc,
                 "--private-key",
                 ANVIL0_KEY,
                 "--broadcast",
-                "--slow", // one tx per receipt: a burst can overfill an automine block and stall
+                "--slow",
+                "--code-size-limit",
+                "50000",
             ]),
-        "forge DeployCloseCli",
+        "forge Deploy.s.sol",
     );
-    let rollup = find_addr(&deploy, "IntmaxRollup:");
-    let manager = find_addr(&deploy, "CLOSE_MANAGER_ADDRESS:");
-    let sv = find_addr(&deploy, "SettlementVerifier:");
+    let rollup = find_addr(&deploy, "IntmaxRollup");
+
+    // ── channel: backing (on-chain deposit deferred to `withdraw`) + genesis ────────────────
+    cli(
+        &["setup-backing", &rpc, &rollup],
+        &[("SETUP_BACKING_NO_ONCHAIN_DEPOSIT", "1")],
+        "setup-backing",
+    );
+    cli(
+        &["gen-contribution", "0", "1", "contribution.json"],
+        &[],
+        "gen-contribution",
+    );
+    cli(
+        &["init", "contribution.json", "channel_snapshot.json"],
+        &[],
+        "init",
+    );
+
+    // Settlement stack. Must precede the ERC-20's registration on the rollup (see ORDER above).
+    cli(
+        &["deploy-settlement", &rpc],
+        &[
+            ("LATE_INCOMING_VERIFIER", &late_stand_in),
+            ("LATE_DEPOSIT_VERIFIER", &late_stand_in),
+        ],
+        "deploy-settlement",
+    );
+    let settlement: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(repo_root().join("settlement.json"))
+            .expect("read settlement.json"),
+    )
+    .expect("parse settlement.json");
+    let manager = settlement["manager"].as_str().expect("manager").to_string();
 
     // SimpleERC20: deploy, register on the rollup's SET-ONCE registry (TM-10b), mint the
     // depositor's supply.
@@ -420,129 +446,104 @@ fn two_token_cli_e2e() {
         ],
     );
 
-    // ── channel: backing + genesis, then MID-LIFE TokenRegister (cosigned, TM-1) ───────────
-    cli(
-        &["setup-backing", &rpc, &rollup],
-        &[("SETUP_BACKING_NO_ONCHAIN_DEPOSIT", "1")],
-        "setup-backing",
-    );
-    // SECURITY (A-1): delegate opening balance 0 — see the same note in `close_lifecycle_cli_e2e`.
-    // `setup-backing`'s `fund` excludes the delegate contribution (`DELEGATE_GENESIS == 0`), so
-    // "50" here made `Σ genesis balances > fund`; `create_channel` now installs the canonical zero
-    // regardless. This test's only value movement is an ETH send BETWEEN CLI COSIGNERS (slot 0 →
-    // slot 1) and an ERC-20 leg on the cosigner slots, so the delegate never needed a balance.
-    cli(
-        &["gen-contribution", "0", "1", "contribution.json"],
-        &[],
-        "gen-contribution",
-    );
-    cli(
-        &["init", "contribution.json", "channel_snapshot.json"],
-        &[],
-        "init",
-    );
-
-    let reg_out = cli(
-        &[
-            "register-token",
-            &ERC20_INDEX.to_string(),
-            "token_register.json",
-        ],
-        &[],
-        "register-token",
-    );
-    assert!(
-        reg_out.contains("register-token") || reg_out.contains("token_count"),
-        "register-token produced no confirmation:\n{reg_out}"
-    );
-
-    // NO `cosign-l1-deposit-import` here (see the SCOPE NOTE): the import pushes
-    // `settled_tx_chain`, and the CLI close would then correctly fail the close circuit's
-    // fail-closed balance binding (a post-import close needs a regenerated base-layer
-    // attestation — the pending P1 re-attestation follow-up). The import transition itself is
-    // proof-covered natively (delegate_send_tests, token-55 import + cosigner gate).
-
-    // ── an in-channel ETH send (genesis token) so the close state is not genesis-trivial ───
-    cli(
-        &["send", "0", "1", "5", "payload.json", "0"],
-        &[],
-        "send t0",
-    );
-    cli(
-        &["cosign", "payload.json", "cosigned_state.json"],
-        &[],
-        "cosign t0 send",
-    );
-
-    // ── close with the TWO-token header (registry [ETH, 1], token_count 2) ─────────────────
-    // B-2 (RESOLVED, see the SCOPE NOTE): the CLI builds the REAL two-token close proof for the
-    // LIVE delegate-bearing state (`delegate_count == 1`) and the Manager — deployed by the
-    // cosigners-only Option B registration with `activeDelegateCount == 0` — now ACCEPTS it,
-    // because limb 94 is bound by the one-sided range `1 >= 0` and `3 + 1 <= 1024` instead of the
-    // old strict equality against a deployer-asserted count.
-    //
-    // WHY THIS FLIPPED FROM A PINNED NEGATIVE TO A POSITIVE (it is NOT a weakened assertion): the
-    // former refusal was a false negative, not a caught attack. Nothing that the equality
-    // protected was lost — the delegate count is still PROOF-BOUND (the close circuit forces limb
-    // 94 to equal the `delegate_count` inside the H1 that every cosigner's Falcon signature
-    // covers, so no prover without the N-of-N keys can move it by one), the member count is still
-    // STRICT-bound to the L1 registration (limb 93 + the IMCM registry cross-check), and payouts
-    // remain per-slot authenticated and hard-capped. The negative direction is preserved and
-    // covered on-chain: a close that would EXCLUDE an L1-registered delegate, or that exceeds the
-    // 1024-participant capacity, still reverts with `CloseDelegateCountOutOfRange`
-    // (`ChannelSettlementManager.t.sol::test_verifyClose_delegateCountBelowFloor_reverts` /
-    // `..._delegateCountAboveCeiling_reverts`, and the same matrix on the partial-withdrawal lane
-    // in `PartialWithdrawal.t.sol`).
-    let close_out = cli(
-        &["close", &manager, &rpc],
-        &[("CLOSE_SV", &sv), ("CLOSE_ADVANCE_TIME", "700")],
-        "close (two-token, delegate-bearing)",
-    );
-    assert!(
-        close_out.contains("submitCloseIntent OK") || close_out.contains("close intent submitted"),
-        "the delegate-bearing close must now be ACCEPTED on-chain (B-2 range bind), got:\n{close_out}"
-    );
-    // requestClose (freeze) AND the close intent both landed; the channel is ClosePending until
-    // the challenge window elapses and `settle` finalizes it (NOT driven here — see below).
-    assert_eq!(
-        cast_uint(&rpc, &manager, "channelStatus()(uint8)", &[]),
-        1,
-        "channel should be ClosePending (requestClose + close intent landed, not yet finalized)"
-    );
-    // Nothing accrued on either lane — no finalized close.
-    let accrued_eth = cast_uint(
-        &rpc,
-        &manager,
-        "finalizedChannelFundAmount(uint32)(uint256)",
-        &["0"],
-    );
-    let accrued_erc20 = cast_uint(
-        &rpc,
-        &manager,
-        "finalizedChannelFundAmount(uint32)(uint256)",
-        &[&ERC20_INDEX.to_string()],
-    );
-    assert_eq!(accrued_eth, 0, "no ETH accrual without a finalized close");
-    assert_eq!(
-        accrued_erc20, 0,
-        "no ERC-20 accrual without a finalized close"
-    );
-
     // ── withdraw: BOTH lanes with real value (ETH deposit + balanceOf-delta ERC-20 deposit,
-    //    finalize, withdrawNative + withdrawERC20, pullChannelFunds + pullChannelTokenFunds) ──
-    let rollup_token_before = cast_uint(&rpc, &token, "balanceOf(address)(uint256)", &[&rollup]);
-    assert_eq!(rollup_token_before, 0);
-    cli(
+    //    finalize, withdrawNative + withdrawERC20), then the Manager's pull is refused ─────────
+    // `INTMAX_WALLET_ANVIL_MINE` lets the CLI mine the blocks its finality reads wait for.
+    assert_eq!(
+        cast_uint(&rpc, &token, "balanceOf(address)(uint256)", &[&rollup]),
+        0
+    );
+    let (withdraw_ok, withdraw_out) = cli_allow_fail(
         &["withdraw", &manager, &rpc],
         &[
             ("ROLLUP", &rollup),
             ("WD_ERC20_TOKEN", &ERC20_INDEX.to_string()),
             ("WD_ERC20_AMOUNT", &ERC20_AMOUNT.to_string()),
             ("WD_ERC20_TOKEN_ADDR", &token),
+            ("INTMAX_WALLET_ANVIL_MINE", "1"),
+            ("INTMAX_L1_FINALITY_TIMEOUT_SECS", "300"),
         ],
-        "withdraw (two lanes)",
+    );
+    let withdraw_tail = &withdraw_out[withdraw_out
+        .char_indices()
+        .rev()
+        .nth(3000)
+        .map_or(0, |(index, _)| index)..];
+    for step in [
+        "[withdraw] withdrawNative",
+        "[withdraw] withdrawERC20",
+        "[withdraw] pullChannelFunds() on manager",
+    ] {
+        assert!(
+            withdraw_out.contains(step),
+            "`withdraw` did not reach `{step}`:\n{withdraw_tail}"
+        );
+    }
+    // `CloseNotActive()` = selector 0xa27cf6d6: the Manager pulls only for a finalized close.
+    assert!(
+        !withdraw_ok && withdraw_out.contains("0xa27cf6d6"),
+        "with no finalized close the Manager's pull must be refused with CloseNotActive():\n\
+         {withdraw_tail}"
+    );
+    assert!(
+        !withdraw_out.contains("[withdraw] pullChannelTokenFunds"),
+        "`withdraw` must stop at the refused native pull"
     );
 
+    // Both lanes are credited to the Manager in the ROLLUP's ledger and stay there.
+    let pending_eth = cast_uint(
+        &rpc,
+        &rollup,
+        "pendingWithdrawals(address)(uint256)",
+        &[&manager],
+    );
+    let pending_erc20 = cast_uint(
+        &rpc,
+        &rollup,
+        "pendingTokenWithdrawals(uint32,address)(uint256)",
+        &[&ERC20_INDEX.to_string(), &manager],
+    );
+    assert!(
+        pending_eth > 0,
+        "withdrawNative credited the Manager nothing"
+    );
+    assert_eq!(
+        pending_erc20, ERC20_AMOUNT as u128,
+        "withdrawERC20 must credit the Manager the full ERC-20 lane"
+    );
+    assert_eq!(
+        cast_uint(&rpc, &token, "balanceOf(address)(uint256)", &[&rollup]),
+        ERC20_AMOUNT as u128,
+        "the deposited ERC-20 must still be escrowed in the rollup"
+    );
+    // The same refusal, read directly from the contract for each lane.
+    for (sig, extra) in [
+        ("pullChannelFunds()", None),
+        (
+            "pullChannelTokenFunds(uint32)",
+            Some(ERC20_INDEX.to_string()),
+        ),
+    ] {
+        let mut args: Vec<&str> = vec!["call", manager.as_str(), sig];
+        if let Some(index) = &extra {
+            args.push(index);
+        }
+        args.extend_from_slice(&["--from", ANVIL0_ADDR, "--rpc-url", rpc.as_str()]);
+        let out = Command::new("cast")
+            .args(&args)
+            .output()
+            .expect("cast spawn");
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !out.status.success()
+                && (combined.contains("0xa27cf6d6") || combined.contains("CloseNotActive")),
+            "{sig} must revert with CloseNotActive(), got:\n{combined}"
+        );
+    }
     let received_eth = cast_uint(
         &rpc,
         &manager,
@@ -557,18 +558,10 @@ fn two_token_cli_e2e() {
     );
     let manager_eth: u128 = cast(&rpc, &["balance", &manager]).parse().expect("bal");
     let manager_token = cast_uint(&rpc, &token, "balanceOf(address)(uint256)", &[&manager]);
-    assert!(received_eth > 0, "manager received no ETH from the rollup");
     assert_eq!(
-        manager_eth, received_eth,
-        "manager ETH != receivedChannelFunds[0]"
-    );
-    assert_eq!(
-        received_erc20, ERC20_AMOUNT as u128,
-        "manager must have received the full ERC-20 lane"
-    );
-    assert_eq!(
-        manager_token, ERC20_AMOUNT as u128,
-        "manager ERC-20 balance != receivedChannelFunds[t]"
+        (received_eth, received_erc20, manager_eth, manager_token),
+        (0, 0, 0, 0),
+        "the Manager must hold nothing before a finalized close"
     );
 
     // ── BACKING-DEPOSIT GUARD, BOTH lanes (deposit-import-threat-model.md §10.4 Finding B) ──
@@ -624,17 +617,11 @@ fn two_token_cli_e2e() {
         );
     }
 
-    // ── per-token conservation with NO FINALIZED close (TM-3) ──────────────────────────────
-    // B-2 note: the close INTENT is now on-chain (accepted above), but `finalizeClose` is NOT
-    // driven by this test, so the channel is still ClosePending and no accrual exists. Every
-    // assertion below therefore still holds for the SAME reason it held before (no finalized
-    // close), not because the close was refused.
-    // Without a finalized close there is no accrual, so NOTHING may leave either lane: both
-    // proof/nullifier-scoped payout entry point refuses (`NoWithdrawalCredit`), the per-lane
-    // paid-out accumulators stay zero, and both REAL asset pools sit intact in the manager.
-    // (The positive per-token claim/payout path — per-token caps at payout and cross-token frame —
-    // is covered by MultiTokenSettlement.t.sol and the native claim-proving suites; the on-chain
-    // two-token close accrual is covered by CloseLifecycleE2E.)
+    // ── per-token conservation with NO close (TM-3) ─────────────────────────────────────────
+    // Without a finalized close there is no accrual, so NOTHING may leave either lane: the
+    // proof/nullifier-scoped payout entry point refuses (`NoWithdrawalCredit`) and the per-lane
+    // paid-out accumulators stay zero. (The positive claim path is `close_lifecycle_cli_e2e`,
+    // MultiTokenSettlement.t.sol and the native claim-proving suites.)
     // Assert the SPECIFIC revert — `NoWithdrawalCredit()` selector 0xe10881ae (=
     // `cast sig "NoWithdrawalCredit()"`) — via eth_call revert data, so an unrelated failure
     // (wrong address, out-of-gas, a different guard) cannot satisfy the conservation check.
@@ -686,27 +673,12 @@ fn two_token_cli_e2e() {
         credited_erc20, 0,
         "nothing may be credited out of the ERC-20 lane"
     );
-    assert!(
-        credited_eth <= received_eth && credited_erc20 <= received_erc20,
-        "PER-TOKEN CAP VIOLATED"
-    );
-    // Both pools intact, per asset (no cross-token movement anywhere in the flow).
-    let manager_eth_after: u128 = cast(&rpc, &["balance", &manager]).parse().expect("bal");
-    let manager_token_after = cast_uint(&rpc, &token, "balanceOf(address)(uint256)", &[&manager]);
-    assert_eq!(
-        manager_eth_after, received_eth,
-        "manager ETH pool must be intact"
-    );
-    assert_eq!(
-        manager_token_after, ERC20_AMOUNT as u128,
-        "manager ERC-20 pool must be intact"
-    );
 
     eprintln!(
-        "[two-token-e2e] OK: mid-life TokenRegister cosigned; delegate-bearing close ACCEPTED \
-         on-chain (B-2 one-sided range bind on limb 94); ETH lane received {received_eth} and \
-         ERC-20(token {ERC20_INDEX} @ {token}) lane received {received_erc20} REAL tokens via \
-         withdrawNative/withdrawERC20 + pulls; conservation held on both lanes (channel \
-         {CHANNEL}, rollup {rollup}, manager {manager})."
+        "[two-token-e2e] OK: ETH lane credited {pending_eth} and ERC-20 (token {ERC20_INDEX} @ \
+         {token}) lane credited {pending_erc20} to the Manager in the rollup ledger via \
+         withdrawNative/withdrawERC20; with no finalized close the pull is refused \
+         (CloseNotActive) and nothing is claimable (channel {CHANNEL}, rollup {rollup}, manager \
+         {manager})."
     );
 }
