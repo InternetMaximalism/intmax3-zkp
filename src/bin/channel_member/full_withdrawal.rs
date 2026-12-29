@@ -584,6 +584,10 @@ pub(crate) fn run_close_materialized_call(
         .parent()
         .unwrap_or_else(|| die("withdrawal journal has no operation directory"))
         .join(format!("{}.calldata", step.trim_end_matches("()")));
+    // Forge runs in the contracts directory and resolves a relative path against it, outside the
+    // `../proof-da-output/` write permission; hand it the absolute path of the operation file.
+    let output_path = std::path::absolute(&output_path)
+        .unwrap_or_else(|error| die(format!("resolve {}: {error}", output_path.display())));
     // Poison any stale helper output before running Forge.  Only a successful script that replaces
     // this sentinel with valid hex can cross the durable-intent boundary below.
     write_private_bytes_at(&output_path, b"INVALID");
@@ -1034,6 +1038,7 @@ pub(crate) fn send_signed_call(
     calldata: &str,
     value: u128,
     nonce: u64,
+    gas_limit_floor: Option<u64>,
     what: &str,
 ) -> String {
     use intmax3_zkp::l1_raw_transaction::{
@@ -1049,6 +1054,7 @@ pub(crate) fn send_signed_call(
             value,
             data: &data,
             nonce: Some(nonce),
+            gas_limit_floor,
         },
         &|command| signer.append_to_command(command),
     )
@@ -1266,6 +1272,7 @@ pub(crate) fn publish_full_withdrawal_call(
     rpc: &str,
     signer: &L1Signer,
     intent: &FullWithdrawalCallIntent,
+    step: &str,
 ) -> String {
     // A withdrawal or attestation step carries its proof in calldata, over Linux's 131,071-byte
     // argument limit: `cast send <target> <calldata>` cannot start there. Sign here and send the
@@ -1280,6 +1287,12 @@ pub(crate) fn publish_full_withdrawal_call(
         &intent.calldata,
         u128::from(intent.value),
         intent.caller_nonce,
+        // `finalize` verifies the validity proof inside a try/catch and returns false when that
+        // inner call fails, out of gas included, so the RPC's estimate is the gas of a REJECTED
+        // finalize (measured on anvil: 4.78M used, `FinalizeRejected(MleVerificationFailed)`).
+        // Sign it at the per-transaction cap; unused gas is not charged.
+        (step == "finalize-validity")
+            .then(|| l1_tx_gas_limit_cap().unwrap_or(EIP7825_TX_GAS_LIMIT_CAP)),
         "full-withdrawal call",
     );
     if hex_body(&hash, 64, "full-withdrawal transaction hash").len() != 64 {
@@ -1381,7 +1394,7 @@ pub(crate) fn execute_full_withdrawal_call(
         .or_else(|| scan_finalized_full_withdrawal_intent(rpc, &intent))
         .unwrap_or_else(|| {
             require_nonce_free_for_exact_rebroadcast(rpc, &caller, intent.caller_nonce);
-            let hash = publish_full_withdrawal_call(rpc, signer, &intent);
+            let hash = publish_full_withdrawal_call(rpc, signer, &intent, step);
             intent.transaction_hashes.push(hash.clone());
             journal.calls.insert(step.to_string(), intent.clone());
             write_private_json_at(journal_path, journal);

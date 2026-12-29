@@ -321,6 +321,7 @@ pub(crate) fn run_partial_withdrawal_payout(rpc: &str, l1_signer: &LazyL1Signer,
                     &calldata,
                     0,
                     intent.caller_nonce,
+                    None,
                     "payout",
                 );
                 let tx_hash_b32 = tx_hash

@@ -1890,7 +1890,7 @@ fn cmd_l1_call(args: &[String]) {
     let from = signer.address();
     let nonce = read_account_nonce(rpc, &from, "latest");
     let tx_hash = send_signed_call(
-        rpc, &signer, chain_id, &from, to, calldata, 0, nonce, "l1-call",
+        rpc, &signer, chain_id, &from, to, calldata, 0, nonce, None, "l1-call",
     );
     wait_for_l1_receipt(rpc, &tx_hash, "l1-call");
     println!(

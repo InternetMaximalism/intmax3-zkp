@@ -1027,6 +1027,7 @@ pub(crate) fn attest_close_head_backing(
         &calldata,
         0,
         nonce,
+        None,
         "attestSignedHeadBacking",
     );
     wait_for_l1_receipt(rpc, &tx_hash, "attestSignedHeadBacking");

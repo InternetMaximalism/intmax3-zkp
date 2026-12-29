@@ -984,6 +984,7 @@ impl ClosePublisherBackend for CastCloseBackend {
                 value: 0,
                 data: &data,
                 nonce: None,
+                gas_limit_floor: None,
             },
             &|command| {
                 command.args(["--account", account]);
