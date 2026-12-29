@@ -1,4 +1,5 @@
-//! Decision benchmark for 2/4/8/16-slot Falcon aggregate circuits.
+//! Benchmark for 2/4/8-slot Falcon aggregate circuits (the sig-cluster cap is 8 slots, so the
+//! batch circuit refuses any larger arity).
 //!
 //! Run: `cargo test --release --test falcon_arity_bench -- --nocapture`
 #![cfg(not(debug_assertions))]
@@ -52,5 +53,4 @@ fn falcon_aggregate_arity_matrix() {
     run::<2>();
     run::<4>();
     run::<8>();
-    run::<16>();
 }

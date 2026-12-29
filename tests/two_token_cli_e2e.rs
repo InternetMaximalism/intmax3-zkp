@@ -324,9 +324,38 @@ fn two_token_cli_e2e() {
         data_dir().join("cli_reg_record.json"),
     )
     .expect("stage cli_reg_record.json");
+    // The materializer's two late-lane adapters are constructor inputs. This default-feature flow
+    // submits no late claim, so both slots take a stand-in adapter pinned from the checked-in
+    // CloseAssetBacking configuration (as `close_lifecycle_cli_e2e` does).
+    let late_stand_in = {
+        let out = run(
+            Command::new("forge")
+                .current_dir(repo_root().join("contracts"))
+                .env(
+                    "LATE_DEPOSIT_MLE_CONFIG_PATH",
+                    data_dir().join("close_asset_backing_mle_config.json"),
+                )
+                .args([
+                    "script",
+                    "script/DeployLateDepositVerifier.s.sol",
+                    "--sig",
+                    "run",
+                    "--rpc-url",
+                    &rpc,
+                    "--private-key",
+                    ANVIL0_KEY,
+                    "--broadcast",
+                    "--slow",
+                ]),
+            "forge DeployLateDepositVerifier (stand-in)",
+        );
+        find_addr(&out, "LATE_DEPOSIT_VERIFIER")
+    };
     let deploy = run(
         Command::new("forge")
             .current_dir(repo_root().join("contracts"))
+            .env("LATE_INCOMING_VERIFIER", &late_stand_in)
+            .env("LATE_DEPOSIT_VERIFIER", &late_stand_in)
             .args([
                 "script",
                 "script/DeployCloseCli.s.sol",
