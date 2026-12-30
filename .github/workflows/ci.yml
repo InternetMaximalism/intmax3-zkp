@@ -33,12 +33,13 @@
 #    B. Does the DEPLOYED artifact match the DECLARED one?       -> `contracts` job
 #    C. Did the checks actually RUN, or just report zero?        -> the two guard scripts
 #
-#  WHAT IS DELIBERATELY NOT HERE. The heavy CLI E2Es (`close_lifecycle_cli_e2e`,
-#  `two_token_cli_e2e`, `itx_faucet_cli_e2e`, the anvil-driving inter-channel and
-#  partial-withdrawal suites, and the ~500-test `--lib` unit suite) are NOT run per PR. They are
-#  10 GB RSS and minutes-to-hours each, and they hardcode anvil ports 8549-8559 so two runs cannot
-#  share a machine. They run in .github/workflows/nightly-heavy.yml. Nobody should read a green
-#  check here as "the close lifecycle works".
+#  WHAT IS DELIBERATELY NOT HERE. The anvil-driving inter-channel and partial-withdrawal suites
+#  are NOT run per PR: they take minutes to tens of minutes each and hardcode anvil ports, so two
+#  runs cannot share a machine. They run in .github/workflows/nightly-heavy.yml. The heavy CLI
+#  E2Es (`close_lifecycle_cli_e2e`, `two_token_cli_e2e`, `itx_faucet_cli_e2e`) and the full
+#  `--lib` unit suite run in NO workflow: they need more memory than a 16 GB hosted runner has
+#  (see nightly-heavy.yml) and are run by hand. Nobody should read a green check here, or a green
+#  nightly, as "the close lifecycle works".
 # ══════════════════════════════════════════════════════════════════════════════════════════════════
 
 name: CI
