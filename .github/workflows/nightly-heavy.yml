@@ -118,6 +118,23 @@ jobs:
           key: cargo-deps-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
           restore-keys: cargo-deps-${{ runner.os }}-
 
+      # close_lifecycle_cli_e2e and itx_faucet_cli_e2e drive the resident block producer through
+      # tests/*_stack/*.js, which load the relay library (api/lib) and with it node/'s `ethers`.
+      # Same pinned Node and locked installs as ci.yml's node job.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.18.0"
+          cache: npm
+          cache-dependency-path: node/package-lock.json
+
+      - name: Install node/'s locked dependencies without lifecycle scripts
+        working-directory: node
+        run: npm ci --ignore-scripts
+
+      - name: Install the relay's locked dependencies
+        working-directory: api
+        run: npm ci --ignore-scripts
+
       # ── Preflight ─────────────────────────────────────────────────────────────────────────────
       # Every heavy test in this repo self-skips — printing "[skip] …" and returning GREEN — when
       # Foundry is missing or a checked-in fixture is absent. rust-test-guard.sh fails on that
@@ -126,11 +143,12 @@ jobs:
       - name: Preflight — tools, fixtures, ports
         run: |
           set -euo pipefail
-          # node: close_lifecycle_cli_e2e and itx_faucet_cli_e2e drive the resident block producer
-          # through tests/*_stack/*.js (Node built-ins only, no npm install).
           for t in anvil forge cast node; do
             command -v "$t" >/dev/null || { echo "::error::$t not on PATH — every heavy test would self-skip and pass"; exit 1; }
           done
+          # The CLI E2E stacks must load before a proving run starts, not 40 minutes into it.
+          node -e 'require("./api/lib/live-registration.js"); require("./api/lib/exit-kit.js")' \
+            || { echo "::error::the tests/*_stack scripts cannot load the relay library (npm ci missing?)"; exit 1; }
           # Full proofs whose absence makes close_lifecycle_cli_e2e and two_token_cli_e2e return
           # green without doing anything (see their own skip lists), plus the six proof-free V2
           # configs DeployCloseCli.s.sol actually consumes. Direct member-set update is retired;
