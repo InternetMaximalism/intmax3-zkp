@@ -435,6 +435,32 @@ fn a_transition_never_changes_the_deployment() {
     ));
 }
 
+/// Immunefi #107669, successor-state leg: every transition verifier starts with the linkage
+/// check, which hashes the proposed successor. A successor carrying a non-canonical ciphertext
+/// is refused with an error; before, `RegevCiphertext::digest` aborted the process there.
+#[test]
+fn state_linkage_refuses_a_non_canonical_successor_instead_of_aborting() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    let fixture = in_channel_fixture();
+    let prev = fixture.witness.prev_state.clone();
+    let mut next = fixture.witness.next_state.clone();
+    next.balance_state.enc_balances[0][0].c1[0] = crate::regev::REGEV_Q;
+    match catch_unwind(AssertUnwindSafe(|| verify_state_linkage(&prev, &next))) {
+        Ok(Err(ChannelStateUpdateError::InvalidCiphertextTransition(reason))) => {
+            assert!(reason.contains("not canonical"), "{reason}")
+        }
+        Ok(other) => panic!("expected a canonicality refusal, got {other:?}"),
+        Err(_) => panic!("a non-canonical successor must return an error, not abort"),
+    }
+    let mut witness = fixture.witness.clone();
+    witness.next_state = next;
+    match catch_unwind(AssertUnwindSafe(|| witness.verify(&VERIFIER))) {
+        Ok(Err(ChannelStateUpdateError::InvalidCiphertextTransition(_))) => {}
+        Ok(other) => panic!("expected a canonicality refusal, got {other:?}"),
+        Err(_) => panic!("the transition verifier must return an error, not abort"),
+    }
+}
+
 #[test]
 fn in_channel_transfer_rejects_nonzero_h2_tag() {
     let mut fixture = in_channel_fixture();

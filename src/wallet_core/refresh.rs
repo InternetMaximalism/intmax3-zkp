@@ -45,6 +45,11 @@ pub fn refresh_next_state(
     if slot as usize >= prev.balance_state.enc_balances.len() {
         return bail("refresh slot out of range");
     }
+    // SECURITY (Immunefi #107669): the successor's digest asserts canonicality; refuse a
+    // non-canonical ciphertext with an error before it enters the state.
+    new_ct
+        .validate()
+        .map_err(|e| WalletError(format!("refresh ciphertext is invalid: {e}")))?;
     let mut enc_balances = prev.balance_state.enc_balances.clone();
     enc_balances[slot as usize][ts] = new_ct;
     let mut pending_adds = prev.balance_state.pending_adds.clone();

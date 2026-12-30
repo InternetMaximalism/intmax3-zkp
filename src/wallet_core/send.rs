@@ -199,6 +199,14 @@ pub fn solo_next_state(
             prev.balance_state.token_count
         ));
     }
+    // SECURITY (Immunefi #107669): the successor's digest asserts that every ciphertext is
+    // canonical. A peer ciphertext is refused here, with an error, before it enters the state.
+    after_ct
+        .validate()
+        .map_err(|e| WalletError(format!("after_ct is invalid: {e}")))?;
+    enc_amount
+        .validate()
+        .map_err(|e| WalletError(format!("enc_amount is invalid: {e}")))?;
     let recipient_after = add_ciphertexts(
         &prev.balance_state.enc_balances[recipient_slot as usize][ts],
         enc_amount,
@@ -481,6 +489,18 @@ pub fn verify_slim_send_tx(
         .enc_amount
         .validate()
         .map_err(|e| WalletError(format!("slim channel_tx.enc_amount is invalid: {e}")))?;
+    // SECURITY (Immunefi #107669): `after_ct` is placed into the folded successor, whose digest
+    // asserts canonicality; refuse it here instead of aborting there.
+    slim.after_ct
+        .validate()
+        .map_err(|e| WalletError(format!("slim after_ct is invalid: {e}")))?;
+    // SECURITY (Immunefi #108002): the screen `verify_send_core` applies on the fat lane. The
+    // E-1 proof only constrains the encryption randomness to be ternary, so a valid proof does
+    // not exclude `r = 0`; this lane is the one `cosign-batch` and the slot-view co-signer use.
+    slim.channel_tx
+        .enc_amount
+        .reject_key_independent()
+        .map_err(|e| WalletError(format!("slim channel_tx.enc_amount: {e}")))?;
     // 1. Anchor binding.
     if slim.anchor_digest != prev.digest {
         return bail("slim tx does not extend the current head (stale anchor)");
@@ -629,6 +649,14 @@ pub fn build_batch_next_state(prev: &ChannelState, txs: &[BatchTxApply]) -> WRes
             ));
         }
         debited[s][ts] = true;
+        // SECURITY (Immunefi #107669): see `solo_next_state`; the fold must not rely on the
+        // caller having validated the ciphertexts it places into the successor.
+        t.after_ct
+            .validate()
+            .map_err(|e| WalletError(format!("batch after_ct is invalid: {e}")))?;
+        t.enc_amount
+            .validate()
+            .map_err(|e| WalletError(format!("batch enc_amount is invalid: {e}")))?;
     }
 
     let mut enc_balances = prev.balance_state.enc_balances.clone();

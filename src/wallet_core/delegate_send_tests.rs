@@ -4541,6 +4541,136 @@ fn verify_send_transition_refuses_a_key_independent_enc_amount() {
     );
 }
 
+/// Immunefi #108002, slim lane: `cosign-batch` and the slot-view co-signer verify a send through
+/// `verify_slim_send_tx`, which must apply the same screen as the fat gate.
+#[test]
+fn verify_slim_send_tx_refuses_a_key_independent_enc_amount() {
+    let mut rng = StdRng::seed_from_u64(0x108002);
+    let (record, keys, members, genesis, _w) = setup_delegate_channel(&mut rng, 11, [50, 30, 20]);
+    let snapshot = ChannelSnapshot {
+        record: record.clone(),
+        state: genesis,
+        members,
+        settled_tx_accumulator: default_settled_tx_accumulator(),
+    };
+    let BuiltSend { payload, .. } = build_send_token_decrypted(
+        &keys[0],
+        &snapshot,
+        0,
+        1,
+        0,
+        5,
+        Bytes32::default(),
+        LEVEL,
+        &mut rng,
+    )
+    .expect("build_send");
+    let regev_pks = regev_pks_array(&snapshot.members);
+    let verify = |slim: &SlimSendPayload| {
+        verify_slim_send_tx(
+            &snapshot.state,
+            &record,
+            &snapshot.members,
+            &regev_pks,
+            slim,
+            LEVEL,
+            None,
+            None,
+        )
+    };
+    let mut slim = payload.to_slim();
+    verify(&slim).expect("the honest slim send verifies");
+    // `c1 = e1` with every coefficient in [-2, 2] and `c2 = Δ·m`: what `r = 0` produces.
+    let mut key_independent = RegevCiphertext::padding();
+    key_independent.c1[0] = 1;
+    key_independent.c2[0] = crate::regev::REGEV_Q / 2;
+    slim.channel_tx.enc_amount = key_independent;
+    let err = verify(&slim).expect_err("a key-independent enc_amount must be refused");
+    assert!(
+        err.to_string().contains("key-independent"),
+        "rejection must come from the key-independence screen: {err}"
+    );
+}
+
+/// Immunefi #107669, successor-state leg: a peer ciphertext that is not canonical is refused
+/// with an error wherever it would enter a state the co-signer hashes. Before, the slim gate let
+/// a non-canonical `after_ct` through and the successor builders placed it into a state whose
+/// digest (`RegevCiphertext::digest`) aborted the signer's process.
+#[test]
+fn successor_builders_return_errors_for_a_non_canonical_ciphertext() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    let mut rng = StdRng::seed_from_u64(0x107669_2);
+    let (record, keys, members, genesis, _w) = setup_delegate_channel(&mut rng, 12, [50, 30, 20]);
+    let snapshot = ChannelSnapshot {
+        record: record.clone(),
+        state: genesis,
+        members,
+        settled_tx_accumulator: default_settled_tx_accumulator(),
+    };
+    let BuiltSend { payload, .. } = build_send_token_decrypted(
+        &keys[0],
+        &snapshot,
+        0,
+        1,
+        0,
+        5,
+        Bytes32::default(),
+        LEVEL,
+        &mut rng,
+    )
+    .expect("build_send");
+    let prev = &snapshot.state;
+    let honest = payload.to_slim();
+    let mut non_canonical = honest.after_ct.clone();
+    non_canonical.c1[0] = crate::regev::REGEV_Q;
+    let refused = |what: &str, outcome: std::thread::Result<WResult<()>>| match outcome {
+        Ok(Err(e)) => assert!(
+            e.to_string().contains("non-canonical") || e.to_string().contains("invalid"),
+            "{what}: {e}"
+        ),
+        Ok(Ok(())) => panic!("{what} must be refused"),
+        Err(_) => panic!("{what} must return an error, not abort"),
+    };
+
+    let regev_pks = regev_pks_array(&snapshot.members);
+    let mut slim = honest.clone();
+    slim.after_ct = non_canonical.clone();
+    refused(
+        "the slim gate on a non-canonical after_ct",
+        catch_unwind(AssertUnwindSafe(|| {
+            verify_slim_send_tx(
+                prev,
+                &record,
+                &snapshot.members,
+                &regev_pks,
+                &slim,
+                LEVEL,
+                None,
+                None,
+            )
+        })),
+    );
+    refused(
+        "the batch fold on a non-canonical after_ct",
+        catch_unwind(AssertUnwindSafe(|| {
+            build_batch_next_state(prev, &[BatchTxApply::from(&slim)]).map(|_| ())
+        })),
+    );
+    refused(
+        "the solo successor on a non-canonical after_ct",
+        catch_unwind(AssertUnwindSafe(|| {
+            solo_next_state(prev, 0, 1, 0, &non_canonical, &honest.channel_tx.enc_amount)
+                .map(|_| ())
+        })),
+    );
+    refused(
+        "the refresh successor on a non-canonical ciphertext",
+        catch_unwind(AssertUnwindSafe(|| {
+            refresh_next_state(prev, 0, 0, non_canonical.clone()).map(|_| ())
+        })),
+    );
+}
+
 /// Immunefi #107669 and #107897: a peer-supplied inter-channel debit with a non-canonical
 /// ciphertext, or with a proposed fund amount near 2^256, is refused with an error. Before,
 /// `RegevCiphertext::digest` and the U256 addition of the transition verifier aborted the

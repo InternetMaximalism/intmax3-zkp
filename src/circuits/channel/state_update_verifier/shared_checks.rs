@@ -31,6 +31,15 @@ pub(super) fn verify_state_linkage(
             "deployment must remain unchanged across every transition".to_string(),
         ));
     }
+    // SECURITY (Immunefi #107669): `signing_digest` hashes every ciphertext of the state and
+    // `RegevCiphertext::digest` asserts canonicality, so a peer-supplied successor is validated
+    // BEFORE it is hashed. `verify_balance_state_common` repeats the check with the record.
+    for state in [prev_state, next_state] {
+        state
+            .balance_state
+            .validate()
+            .map_err(|err| ChannelStateUpdateError::InvalidCiphertextTransition(err.to_string()))?;
+    }
     if prev_state.digest != prev_state.signing_digest() {
         return Err(ChannelStateUpdateError::InvalidStateLinkage(
             "prev digest must match signing digest".to_string(),
@@ -554,6 +563,15 @@ pub fn verify_source_sender_ciphertexts(
             why.to_string(),
         ))
     };
+    // SECURITY (Immunefi #107669): `sender_before_ct` is hashed into the pre-debit row below.
+    for (name, ciphertext) in [
+        ("sender_before_ct", sender_before_ct),
+        ("sender_after_ct", sender_after_ct),
+    ] {
+        if let Err(error) = ciphertext.validate() {
+            return reject(&format!("{name} is not canonical: {error}"));
+        }
+    }
     let source_balance = &source_head.balance_state;
     let source_active = source_record.member_count as usize + source_record.delegate_count as usize;
     let Some(sender_slot) = source_record
