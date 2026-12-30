@@ -126,7 +126,7 @@ use intmax3_zkp::{
         },
     },
     common::{
-        balance_state::{BalanceState, tx_leaf_hash},
+        balance_state::{BalanceState, tx_leaf_hash, with_decode_slot_limit},
         channel::{
             ChannelFund, ChannelRecord, ChannelState, CloseIntent, CloseWithdrawal,
             MemberSignature, burn_descriptor, close_member_set_commitment, token_funds_digest,
@@ -2727,7 +2727,9 @@ fn cmd_cosign_batch(args: &[String]) {
         applies = verified.into_iter().map(|(apply, _)| apply).collect();
     } else {
         // LEGACY: a JSON array of fat SendPayloads.
-        let payloads: Vec<SendPayload> = read_json(in_path);
+        let payloads: Vec<SendPayload> = serde_json::from_str(&raw)
+            .and_then(|value| from_value_at_head(&state.snapshot, value))
+            .unwrap_or_else(|e| die(format!("parse {in_path}: {e}")));
         if payloads.is_empty() {
             die("cosign-batch: empty batch");
         }

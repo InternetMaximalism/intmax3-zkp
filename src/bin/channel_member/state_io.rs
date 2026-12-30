@@ -7,6 +7,22 @@ pub(crate) fn read_json<T: for<'de> Deserialize<'de>>(path: &str) -> T {
     serde_json::from_str(&s).unwrap_or_else(|e| die(format!("parse {path}: {e}")))
 }
 
+/// Decode a payload that claims to extend `snapshot`'s head.
+///
+/// SECURITY (decode-time memory): this runs BEFORE any signature or proof in the payload is
+/// checked, on bytes anyone can send, and a decoded state costs ~160 KB per slot it DECLARES
+/// active. Every transition these payloads carry keeps the participant split of the head it
+/// extends (`verify_ordinary_state_metadata` pins both sides to this host's own record), so a
+/// successor declaring more slots than that record could only be rejected later — it is refused
+/// here instead, before its rows are built.
+pub(crate) fn from_value_at_head<T: for<'de> Deserialize<'de>>(
+    snapshot: &ChannelSnapshot,
+    value: serde_json::Value,
+) -> serde_json::Result<T> {
+    let active = snapshot.record.member_count as usize + snapshot.record.delegate_count as usize;
+    with_decode_slot_limit(active, || serde_json::from_value(value))
+}
+
 // --- Slim intents from delegates -----------------------------------------------------------------
 //
 // A delegate holds only its own slot view, so it sends SLIM intents without a proposed successor
@@ -17,10 +33,11 @@ pub(crate) fn read_json<T: for<'de> Deserialize<'de>>(path: &str) -> T {
 pub(crate) fn read_send_payload(path: &str, snapshot: &ChannelSnapshot) -> SendPayload {
     let value: serde_json::Value = read_json(path);
     if value.get("anchorDigest").is_none() {
-        return serde_json::from_value(value).unwrap_or_else(|e| die(format!("parse {path}: {e}")));
+        return from_value_at_head(snapshot, value)
+            .unwrap_or_else(|e| die(format!("parse {path}: {e}")));
     }
-    let slim: intmax3_zkp::wallet_core::SlimSendPayload =
-        serde_json::from_value(value).unwrap_or_else(|e| die(format!("parse slim {path}: {e}")));
+    let slim: intmax3_zkp::wallet_core::SlimSendPayload = from_value_at_head(snapshot, value)
+        .unwrap_or_else(|e| die(format!("parse slim {path}: {e}")));
     if slim.anchor_digest != snapshot.state.digest {
         die("stale send: the slim payload's anchor is not the channel head");
     }
@@ -46,10 +63,11 @@ pub(crate) fn read_send_payload(path: &str, snapshot: &ChannelSnapshot) -> SendP
 pub(crate) fn read_refresh_payload(path: &str, snapshot: &ChannelSnapshot) -> RefreshPayload {
     let value: serde_json::Value = read_json(path);
     if value.get("newCt").is_none() {
-        return serde_json::from_value(value).unwrap_or_else(|e| die(format!("parse {path}: {e}")));
+        return from_value_at_head(snapshot, value)
+            .unwrap_or_else(|e| die(format!("parse {path}: {e}")));
     }
-    let slim: intmax3_zkp::slot_view::SlimRefreshPayload =
-        serde_json::from_value(value).unwrap_or_else(|e| die(format!("parse slim {path}: {e}")));
+    let slim: intmax3_zkp::slot_view::SlimRefreshPayload = from_value_at_head(snapshot, value)
+        .unwrap_or_else(|e| die(format!("parse slim {path}: {e}")));
     intmax3_zkp::slot_view::inflate_refresh(snapshot, &slim)
         .unwrap_or_else(|e| die(format!("slim refresh: {e}")))
 }
@@ -60,10 +78,12 @@ pub(crate) fn read_debit_payload(
 ) -> InterChannelDebitPayload {
     let value: serde_json::Value = read_json(path);
     if value.get("proposedDigest").is_none() {
-        return serde_json::from_value(value).unwrap_or_else(|e| die(format!("parse {path}: {e}")));
+        return from_value_at_head(snapshot, value)
+            .unwrap_or_else(|e| die(format!("parse {path}: {e}")));
     }
     let slim: intmax3_zkp::slot_view::SlimInterChannelDebitPayload =
-        serde_json::from_value(value).unwrap_or_else(|e| die(format!("parse slim {path}: {e}")));
+        from_value_at_head(snapshot, value)
+            .unwrap_or_else(|e| die(format!("parse slim {path}: {e}")));
     intmax3_zkp::slot_view::inflate_inter_channel_debit(snapshot, &slim)
         .unwrap_or_else(|e| die(format!("slim inter-channel debit: {e}")))
         .0
