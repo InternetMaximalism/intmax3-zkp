@@ -1542,7 +1542,6 @@ Operations currently embedded in the co-signer that should be separated for prod
 
 - `POST /api/v1/channel/{ch}/register-token` — appends a co-signed token-registry entry (CLI `register-token`).
 - `GET /api/v1/channel/{ch}/tokens` — the channel's verified token registry.
-- `POST /api/v1/channel/{ch}/full-withdrawal/close-funding/*` (five routes) — close-funding proposal/sign/publish family.
 - Relay only: `GET /api/inter/pending`, `POST /api/exit-kit/install`, `/api/cluster/{propose,signature,missing,halt,status}`.
   The four cluster POST routes need `x-intmax-cluster-timestamp` and `x-intmax-cluster-signature`
   (HMAC-SHA256 under `INTMAX_CLUSTER_SECRET` over `<route>|<timestamp>|<JSON body>`, 5-minute window);

@@ -298,26 +298,6 @@ async function postInterChannel(signedState, debitPayload, descriptor, requestId
   });
 }
 
-function prepareCloseFunding(signedState, plan, requestId) {
-  const body = { signedState, plan };
-  return execute({
-    command: 'prepareCloseFunding',
-    requestId: requestId || stableRequestId('close-funding-stage-v2', body),
-    ...body,
-  });
-}
-
-// Permanent compatibility tombstone. The old command authoritatively committed a terminal block
-// before its validity proof reached finalized L1 state. Keeping a local throw is intentional: an
-// older daemon must not turn a rolling JS deployment into an immediate-commit bypass.
-async function postCloseFunding() {
-  const error = new Error(
-    'postCloseFunding is retired: stage with prepareCloseFunding and commit only through acknowledgeValidity',
-  );
-  error.code = 'immediate_close_funding_retired';
-  throw error;
-}
-
 function syncOffchainHeads(signedStates, requestId) {
   return execute({
     command: 'syncOffchainHeads',
@@ -430,25 +410,6 @@ function liveBaseHead(channelId) {
   return execute({ command: 'liveBaseHead', channelId });
 }
 
-function livePrepareCloseFunding(channelId, chainId, rollup, manager) {
-  return execute({
-    command: 'livePrepareCloseFunding', channelId, chainId, rollup, manager,
-  });
-}
-
-function liveSettleCloseFunding(channelId, producerReceipt, signedState, plan) {
-  return execute({
-    command: 'liveSettleCloseFunding', channelId, producerReceipt, signedState, plan,
-  });
-}
-
-function liveCloseFundingPayoutArtifacts(channelId, producerRequestId, withdrawalProver) {
-  return execute({
-    command: 'liveCloseFundingPayoutArtifacts',
-    channelId, producerRequestId, withdrawalProver,
-  });
-}
-
 // Every outgoing co-sign must be bound to the resident daemon's authoritative cursor. The
 // setup-time channel_backing.json nonce is intentionally not a fallback: it does not advance and
 // can make a channel debit succeed before the base settle rejects the stale nonce.
@@ -532,8 +493,6 @@ module.exports = {
   postDepositBatch,
   refuseBlockOfExitedChannel,
   postInterChannel,
-  prepareCloseFunding,
-  postCloseFunding,
   register,
   stableRequestId,
   canonicalJson,
@@ -559,9 +518,6 @@ module.exports = {
   livePrepareExitKit,
   liveAbandonPreparedExitKit,
   liveBaseHead,
-  livePrepareCloseFunding,
-  liveSettleCloseFunding,
-  liveCloseFundingPayoutArtifacts,
   authoritativeBaseNonceEnv,
   liveReceiveInterChannel,
   liveLateClaimStarts,

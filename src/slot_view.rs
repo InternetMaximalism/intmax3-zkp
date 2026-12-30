@@ -844,6 +844,12 @@ pub fn inflate_inter_channel_debit(
     if prev.channel_fund.amounts[token_slot] < u64_to_u256(slim.amount) {
         return err("channel fund below the debit amount");
     }
+    // SECURITY (Immunefi #107669): the chain entry below hashes the transfer and the rebuilt
+    // successor hashes `after_ct`; both digests assert canonicality.
+    crate::wallet_core::require_canonical_inter_channel_ciphertexts(tx)?;
+    slim.after_ct
+        .validate()
+        .map_err(|e| WalletError(format!("slim debit after_ct is invalid: {e}")))?;
     let chain_leaf = debit_chain_leaf(tx, slim.amount)?;
     let mut accumulator = snapshot.settled_tx_accumulator.clone();
     if accumulator.len() as u64 >= 1u64 << accumulator.height() {

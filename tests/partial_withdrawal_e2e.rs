@@ -326,10 +326,10 @@ fn post_block_with_blob(
         &calldata,
     )
     .unwrap_or_else(|e| panic!("signed blob post is not the intended post: {e}"));
-    let published = cast(rpc, &["publish", &raw, "--async"], "cast publish blob post")
-        .trim()
-        .trim_matches('"')
-        .to_string();
+    // The raw blob transaction goes over stdin: as a `cast publish` argument it exceeds Linux's
+    // per-argument limit (E2BIG) and the post never leaves the test process.
+    let published = intmax3_zkp::l1_raw_transaction::send_raw_transaction(rpc, &raw)
+        .unwrap_or_else(|e| panic!("publish blob post: {e}"));
     assert!(
         published.eq_ignore_ascii_case(&validated.transaction_hash),
         "published hash {published} != signed hash {}",

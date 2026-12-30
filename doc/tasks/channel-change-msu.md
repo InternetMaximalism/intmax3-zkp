@@ -144,12 +144,12 @@ causes a sticky halt and canonical rescan; it must never advance from a merely m
 
 ## Deprecated-code boundary
 
-- Rust historical circuit/fixture code lives under `src/deprecated/member_set_update` and is
-  excluded unless the explicit `deprecated-msu` feature is selected.
-- Historical Solidity fixtures live under `contracts/test/data/deprecated/member_set_update` and
-  are not consumed by the active Foundry suite or deployment scripts.
-- Production CLI, producer, and service expose rejection tombstones only; constructive prototype
-  code is not compiled in default builds.
+- The Rust historical circuit/fixture code (`src/deprecated/member_set_update`, the
+  `deprecated-msu` feature) and the historical Solidity fixtures
+  (`contracts/test/data/deprecated/member_set_update`) were removed from the tree; they remain in
+  git history up to commit `cf5fb3da`.
+- Production CLI, producer, and service expose rejection tombstones only; no constructive
+  prototype code exists in the tree.
 - Solidity production verifier has no MSU VK or verification entry point. The Manager production
   ABI also has no `applyMemberSetUpdate(...)` selector. Regression tests pin the historical
   selector `0x66e3ff78` as a literal, independent of later PCS proof-tuple changes, solely to prove

@@ -349,12 +349,15 @@ mod tests {
                 0x494d_4349,
             ),
             ("IMCS CLOSE_STATE_ID_DOMAIN (channel.rs)", 0x494d_4353),
-            ("IMSC SPECIAL_CLOSE_DOMAIN (channel.rs)", 0x494d_5343),
+            ("IMSC retired special-close domain (reserved)", 0x494d_5343),
             ("IMCN CANCEL_CLOSE_DOMAIN (channel.rs)", 0x494d_434e),
             ("IMCP POST_CLOSE_CLAIM_DOMAIN (channel.rs)", 0x494d_4350),
             ("IMCK POST_CLOSE_NULLIFIER_DOMAIN (channel.rs)", 0x494d_434b),
             ("IMCW WITHDRAWAL_CLAIM_DOMAIN v1 (channel.rs)", 0x494d_4357),
-            ("IMUF CHANNEL_BALANCE_LEAF_DOMAIN (channel.rs)", 0x494d_5546),
+            (
+                "IMUF retired channel balance leaf domain (reserved)",
+                0x494d_5546,
+            ),
             ("IMCR CHANNEL_RECORD_DOMAIN (channel.rs)", 0x494d_4352),
             ("IMCM CLOSE_MEMBER_SET_DOMAIN (channel.rs)", 0x494d_434d),
             (

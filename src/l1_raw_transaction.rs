@@ -149,6 +149,11 @@ pub struct CallTransaction<'a> {
     pub data: &'a [u8],
     /// `None` uses the sender's nonce at the latest block.
     pub nonce: Option<u64>,
+    /// Sign at least this gas limit. `eth_estimateGas` returns the smallest limit under which the
+    /// call does not revert; a callee that catches an out-of-gas inner call and reports failure
+    /// without reverting (`IntmaxRollup.finalize`) is estimated at its REJECTING path, so its
+    /// caller names the limit the accepting path needs.
+    pub gas_limit_floor: Option<u64>,
 }
 
 /// A signed transaction, ready for [`send_raw_transaction`].
@@ -210,6 +215,7 @@ pub fn sign_call(
     )?
     .try_into()
     .map_err(|_| "gas estimate exceeds u64".to_string())?;
+    let gas_limit = gas_limit.max(call.gas_limit_floor.unwrap_or(0));
     let fees = estimate_fees(&rpc_call(
         rpc,
         "eth_feeHistory",

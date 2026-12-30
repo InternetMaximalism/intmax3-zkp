@@ -1430,19 +1430,9 @@ fn run_live_balance_e2e(tail_roundtrip: bool) {
     ));
 
     // The cooperative close-funding route is retired (`CooperativeCloseFundingDeprecated` on
-    // L1; the daemon refuses `LivePrepareCloseFunding`): the resident service will not plan one
-    // from a settled H2!=0 head, and the signer-independent exit kit of that head — installed
-    // atomically with every settle above — is the exit material instead.
-    let rollup = Address::from_u32_slice(&[0x524f_4c4c; 5]).expect("rollup address");
-    let manager = Address::from_u32_slice(&[0x4d41_4e47; 5]).expect("manager address");
-    #[allow(deprecated)]
-    let refused = live.prepare_close_funding(1, rollup, manager);
-    assert!(matches!(
-        refused,
-        Err(LiveBalanceServiceError::InvalidRequest(message)) if message.contains("zero-H2")
-    ));
+    // L1; the daemon refuses `LivePrepareCloseFunding`). The signer-independent exit kit of the
+    // settled head, installed atomically with every settle above, is the exit material instead.
     let settled_status = live.status().expect("settled live status");
-    assert!(!settled_status.terminal_close_funding);
     let settled_digest = settled_status
         .signed_head_digest
         .expect("settled signed head");

@@ -11,15 +11,8 @@ pub mod channel_credit_safety;
 pub mod circuits;
 pub mod claim_delegation;
 pub mod close_funding;
-#[cfg(not(target_arch = "wasm32"))]
-pub mod close_funding_publisher;
 pub mod common;
 pub mod constants;
-#[cfg(feature = "deprecated-msu")]
-#[deprecated(
-    note = "direct in-place member-set updates are retired; see doc/tasks/channel-change-msu.md"
-)]
-pub mod deprecated;
 pub mod ethereum_types;
 /// TEST-ONLY: mechanical faithfulness evidence support (Layer M of the ZKP audit plan).
 /// Compiled out of every non-test build; adds no runtime code path.
@@ -27,7 +20,11 @@ pub mod ethereum_types;
 pub mod faithfulness;
 pub mod falcon_sig;
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod l1_abi_json;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod l1_finality;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod l1_publisher_common;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod l1_raw_transaction;
 #[cfg(not(target_arch = "wasm32"))]

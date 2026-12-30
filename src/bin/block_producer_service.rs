@@ -1151,67 +1151,16 @@ fn execute_command(
                     .map_err(|error| (error.code(), error.to_string())),
             }
         }
-        ServiceCommand::Producer(command) => {
-            // A terminal close-funding block irreversibly zeroes the live private-asset vector.
-            // A NEW request may only become a durable, frozen prepare when the validity cursor is
-            // L1-bound and exactly caught up. Exact prepared/committed replay is allowed first so
-            // crash recovery can continue while its one-block proof is pending. No remote command
-            // can commit the prepare; only a canonical finalized L1 validity acknowledgement can.
-            if let BlockProducerCommand::PrepareCloseFunding {
-                request_id,
-                signed_state,
-                plan,
-            } = &command
-            {
-                // `signed_state`/`plan` travel as `serde_json::Value` (see `BlockProducerCommand`);
-                // materialize them with serde_json's own key coercion before the typed calls.
-                let signed_state: ChannelState = serde_json::from_value(signed_state.clone())
-                    .map_err(|e| {
-                        (
-                            "invalid_json",
-                            format!("invalid close-funding signed state: {e}"),
-                        )
-                    })?;
-                let plan: CloseFundingPlan = serde_json::from_value(plan.clone())
-                    .map_err(|e| ("invalid_json", format!("invalid close-funding plan: {e}")))?;
-                let committed = producer
-                    .receipt_for_close_funding(request_id, &signed_state, &plan)
-                    .map_err(|error| (error.code(), error.to_string()))?;
-                let prepared = producer
-                    .prepared_receipt_for_close_funding(request_id, &signed_state, &plan)
-                    .map_err(|error| (error.code(), error.to_string()))?;
-                if committed.is_none() && prepared.is_none() {
-                    let validity = validity.as_deref_mut().ok_or_else(|| {
-                        (
-                            "validity_not_configured",
-                            "terminal close funding requires the resident validity prover and L1 read-back"
-                                .to_string(),
-                        )
-                    })?;
-                    let l1 = l1.ok_or_else(|| {
-                        (
-                            "validity_invalid_configuration",
-                            "terminal close funding requires operator-owned L1 finality configuration"
-                                .to_string(),
-                        )
-                    })?;
-                    validity
-                        .bind_or_revalidate_l1_authority(l1)
-                        .and_then(|_| require_terminal_close_funding_readiness(validity, producer))
-                        .map_err(|error| (error.code(), error.to_string()))?;
-                }
-            }
-            producer
-                .execute(command)
-                .and_then(|result| {
-                    serde_json::to_value(result).map_err(|error| {
-                        BlockProducerServiceError::Journal(format!(
-                            "serialize producer response: {error}"
-                        ))
-                    })
+        ServiceCommand::Producer(command) => producer
+            .execute(command)
+            .and_then(|result| {
+                serde_json::to_value(result).map_err(|error| {
+                    BlockProducerServiceError::Journal(format!(
+                        "serialize producer response: {error}"
+                    ))
                 })
-                .map_err(|error| (error.code(), error.to_string()))
-        }
+            })
+            .map_err(|error| (error.code(), error.to_string())),
         ServiceCommand::Validity(command) => execute_validity_command(
             command,
             producer,
@@ -1225,40 +1174,6 @@ fn execute_command(
         )
         .map_err(|error| (error.code(), error.to_string())),
     }
-}
-
-/// Terminal funding is safe to admit only from a producer head already finalized on L1. The
-/// following terminal block then forms a single-block candidate, so the posting driver never has
-/// to guess historical boundaries for live deposit/registration accumulators.
-fn require_terminal_close_funding_readiness(
-    validity: &ValidityProverService,
-    producer: &BlockProducerService,
-) -> Result<(), ValidityProverServiceError> {
-    validity.reconcile(producer)?;
-    let status = validity.status()?;
-    if status.candidate.is_some() {
-        return Err(ValidityProverServiceError::Conflict(
-            "a validity candidate is already pending L1 acknowledgement".into(),
-        ));
-    }
-    let producer_anchor = producer.current_anchor()?;
-    if !finalized_at(&status, &producer_anchor) {
-        return Err(ValidityProverServiceError::ProducerReconciliation(format!(
-            "terminal close funding requires a fully finalized producer head; L1-bound anchor is generation {} block {}, producer is generation {} block {}",
-            status.finalized_anchor.generation,
-            status.finalized_anchor.block_number,
-            producer_anchor.generation,
-            producer_anchor.block_number
-        )));
-    }
-    Ok(())
-}
-
-/// The L1-finalized validity cursor IS this producer anchor.
-fn finalized_at(status: &ValidityProverStatus, anchor: &BlockProducerAnchor) -> bool {
-    status.finalized_anchor == *anchor
-        && status.finalized_block_number == anchor.block_number
-        && status.finalized_extended_state_commitment == anchor.extended_state_commitment
 }
 
 /// This validity candidate ends exactly at the producer anchor, so acknowledging it on L1 makes

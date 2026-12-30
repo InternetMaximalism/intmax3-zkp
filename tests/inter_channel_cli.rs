@@ -916,13 +916,13 @@ fn build_burn_send_debits_only_sender_and_targets_l1() {
 fn burn_nonce_guard_reads_base_sent_tx_tree_occupancy() {
     use intmax3_zkp::{
         common::{private_state::FullPrivateState, salt::Salt, tx::Tx},
-        wallet_core::verify_burn_nonce_available,
+        wallet_core::verify_base_nonce_available,
     };
 
     let mut base = FullPrivateState::new(Salt::default());
-    verify_burn_nonce_available(&base, 0).expect("fresh base nonce zero is available");
+    verify_base_nonce_available(&base, 0).expect("fresh base nonce zero is available");
 
-    let err = verify_burn_nonce_available(&base, 1)
+    let err = verify_base_nonce_available(&base, 1)
         .expect_err("channel/base nonce divergence must be rejected");
     assert!(err.0.contains("base send nonce divergence"), "{}", err.0);
 
@@ -930,7 +930,7 @@ fn burn_nonce_guard_reads_base_sent_tx_tree_occupancy() {
     // serialize exactly like the default empty value.
     base.sent_tx_tree.push(Tx::default());
     let err =
-        verify_burn_nonce_available(&base, 0).expect_err("occupied sent-tx slot must be rejected");
+        verify_base_nonce_available(&base, 0).expect_err("occupied sent-tx slot must be rejected");
     assert!(err.0.contains("already occupied"), "{}", err.0);
 }
 

@@ -79,11 +79,10 @@ a later complete scan restores readiness.
   WASM-authenticated snapshot is archived by digest, `wallet_withdrawal_claim` re-imports the
   exact finalized state,
   proves with the in-WASM Regev secret, and exports only public claim/MLE calldata. The delegate
-  validates all 50 public inputs and submits each positive token claim. Production close funding
-  uses the terminal N-of-N signed child, the resident validity producer, and the keyless
-  `close_funding_publisher` to materialize the complete proof-bound native/ERC-20 lane atomically;
-  the delegate then permissionlessly pulls its exact nullifier-scoped payout with the signed
-  recipient key. The co-signer's `/close/claim` route remains an authenticated legacy
+  validates all 50 public inputs and submits each positive token claim. The cooperative
+  terminal-child close-funding route is retired on L1 (`CooperativeCloseFundingDeprecated`): a
+  close is funded from the N-of-N signed head and its exit kit, and the delegate then
+  permissionlessly pulls its exact nullifier-scoped payout with the signed recipient key. The co-signer's `/close/claim` route remains an authenticated legacy
   compatibility proxy, not the production delegate path.
 - A delegate does not accept a signed head until the byte-exact public balance backing for that
   digest has been size-bounded, cryptographically verified against the release-pinned verifier

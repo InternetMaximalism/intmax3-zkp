@@ -6,9 +6,8 @@ use std::{
 };
 
 use intmax3_zkp::{
-    block_producer::{ProductionBlockProducerError, ProductionDepositRequest},
-    block_producer_service::{BlockProducerService, BlockProducerServiceError},
-    close_funding::{CloseFundingError, CloseFundingPlan, build_close_funding_proposal},
+    block_producer::ProductionDepositRequest,
+    block_producer_service::BlockProducerService,
     common::{
         balance_state::{settled_send_entry_for_transfers, settled_tx_chain_push, tx_leaf_hash},
         channel::{
@@ -287,27 +286,6 @@ fn signed_in_channel_successor(keys: &[MemberKeys], previous: &ChannelState) -> 
     state
 }
 
-/// The canonical terminal close-funding child of `previous`, N-of-N signed. `base_nonce` is the
-/// channel base account's next send nonce: the producer's replay fence admits exactly the
-/// successor of the last accepted one.
-fn signed_close_funding(
-    keys: &[MemberKeys],
-    previous: &ChannelState,
-    base_nonce: u32,
-) -> (ChannelState, CloseFundingPlan) {
-    let rollup = Address::from_u32_slice(&[0x524f_4c4c; 5]).expect("rollup");
-    let manager = Address::from_u32_slice(&[0x4d41_4e47; 5]).expect("manager");
-    let proposal = build_close_funding_proposal(previous, 31_337, rollup, manager, base_nonce)
-        .expect("canonical close funding");
-    let mut state = proposal.proposed_state;
-    state.member_signatures = keys
-        .iter()
-        .enumerate()
-        .map(|(slot, keys)| sign_state(keys, slot as u8, &state).expect("sign close funding"))
-        .collect();
-    (state, proposal.plan)
-}
-
 fn acknowledgement(tag: u32, commitment: Bytes32) -> L1ValidityAcknowledgement {
     L1ValidityAcknowledgement {
         chain_id: 31_337,
@@ -533,22 +511,7 @@ fn resident_prover_recovers_candidate_and_proves_two_independent_spans() {
         3
     );
 
-    // Terminal close is a durable producer PREPARE, not an authoritative block. The validity
-    // service must nevertheless prove/export that exact frozen candidate. Only after simulated
-    // L1 finality may the proof-bound anchor be committed and promoted; the final receipt exposes
-    // the exact committed producer receipt for downstream live settlement.
-    //
-    // SECURITY: close funding moves the channel's whole fund vector to the Manager, so it may
-    // start only from a settled head, one whose `h2_tag` is zero. The head of an inter-channel
-    // debit still names that debit's block in `h2_tag`; a close built on it is refused, here by
-    // the builder and (through the rebuild-equality gate) by every co-signer and the producer.
-    let rollup = Address::from_u32_slice(&[0x524f_4c4c; 5]).expect("rollup");
-    let manager = Address::from_u32_slice(&[0x4d41_4e47; 5]).expect("manager");
     assert_ne!(second_state.h2_tag, Bytes32::default());
-    assert!(matches!(
-        build_close_funding_proposal(&second_state, 31_337, rollup, manager, 2),
-        Err(CloseFundingError::Invalid(message)) if message.contains("zero-H2")
-    ));
 
     // The channel settles with an ordinary in-channel send: no block, `h2_tag` back to zero. The
     // producer learns that N-of-N head through the journaled off-chain head sync, exactly as it
@@ -575,88 +538,6 @@ fn resident_prover_recovers_candidate_and_proves_two_independent_spans() {
         validity.prove_candidate("validity-span-no-block".into(), &producer),
         Err(ValidityProverServiceError::InvalidRequest(_))
     ));
-
-    // The two debits above consumed base nonces 0 and 1; the close is the base account's third
-    // send. A stale nonce is refused by the producer's replay fence without staging anything.
-    let (stale_state, stale_plan) = signed_close_funding(&keys, &settled_head, 0);
-    assert!(matches!(
-        producer.prepare_close_funding("close-41-stale-nonce".into(), stale_state, stale_plan),
-        Err(BlockProducerServiceError::Producer(
-            ProductionBlockProducerError::WalletAuthorization(message)
-        )) if message.contains("base nonce")
-    ));
-    assert!(
-        producer
-            .prepared_anchor()
-            .expect("prepared anchor read")
-            .is_none()
-    );
-
-    let (close_state, close_plan) = signed_close_funding(&keys, &settled_head, 2);
-    assert_eq!(close_state.prev_digest, settled_head.digest);
-    let authoritative_before_close = producer.current_anchor().expect("authoritative anchor");
-    let prepared_receipt = producer
-        .prepare_close_funding("close-41".into(), close_state, close_plan)
-        .expect("durable close prepare");
-    let prepared_anchor = producer
-        .prepared_anchor()
-        .expect("prepared anchor read")
-        .expect("prepared close anchor");
-    assert_eq!(
-        producer.current_anchor().unwrap(),
-        authoritative_before_close
-    );
-    assert_eq!(prepared_anchor.entry_hash, prepared_receipt.entry_hash);
-
-    let terminal = validity
-        .prove_candidate("validity-span-3-close".into(), &producer)
-        .expect("prove exact prepared close candidate");
-    assert_eq!(terminal.producer_anchor, prepared_anchor);
-    assert_eq!(terminal.initial_block_number, 3);
-    assert_eq!(terminal.final_block_number, 4);
-    assert_eq!(terminal.metrics.block_count, 1);
-    assert_eq!(
-        terminal.metrics.block_chain_proof_bytes, second.metrics.block_chain_proof_bytes,
-        "the two-phase boundary must not alter the recursive block proof size"
-    );
-    assert_eq!(
-        terminal.metrics.validity_proof_bytes, second.metrics.validity_proof_bytes,
-        "the two-phase boundary must not alter the validity proof size"
-    );
-    let terminal_posting = validity
-        .posting_artifact(&producer)
-        .expect("prepared posting artifact")
-        .expect("prepared candidate posting material");
-    assert_eq!(terminal_posting.receipt, terminal);
-    assert_eq!(terminal_posting.sub_blocks.len(), 1);
-
-    let terminal_ack = acknowledgement(3, terminal.final_extended_state_commitment);
-    assert!(matches!(
-        validity.acknowledge_candidate_unchecked_for_test(
-            "ack-span-3-close".into(),
-            terminal.candidate_id,
-            terminal_ack.clone(),
-            deployment_binding(),
-            &producer,
-        ),
-        Err(ValidityProverServiceError::ProducerReconciliation(_))
-    ));
-    let committed_close = producer
-        .commit_prepared_close_funding_at_anchor(&prepared_anchor)
-        .expect("simulated post-L1 proof-bound commit");
-    assert_eq!(committed_close, prepared_receipt);
-    let terminal_final = validity
-        .acknowledge_candidate_unchecked_for_test(
-            "ack-span-3-close".into(),
-            terminal.candidate_id,
-            terminal_ack,
-            deployment_binding(),
-            &producer,
-        )
-        .expect("promote after exact producer commit");
-    assert_eq!(terminal_final.finalized_block_number, 4);
-    assert_eq!(terminal_final.committed_producer_receipt, committed_close);
-    assert_eq!(validity.status().unwrap().finalized_block_number, 4);
 
     // Production replay must traverse the L1 authority/receipt/head validation path before it may
     // return an acknowledgement already present on disk.  An invalid config is a deterministic

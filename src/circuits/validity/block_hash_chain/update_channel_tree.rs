@@ -163,7 +163,7 @@ pub struct UpdateUserTree {
 /// Direct in-place member-set updates are retired. Every release transition preserves the
 /// registered member root; the action-kind circuit gate below separately rejects the reserved
 /// `MemberSetUpdate` tag. The unused arguments are retained only as a source-compatible
-/// tombstone for historical, feature-gated callers.
+/// tombstone.
 pub fn channel_leaf_member_root(
     _tx_v2: &TxV2,
     _channel_action: Option<&ChannelAction>,
@@ -171,81 +171,6 @@ pub fn channel_leaf_member_root(
     prev_member_pubkeys_root: PoseidonHashOut,
 ) -> PoseidonHashOut {
     prev_member_pubkeys_root
-}
-
-/// detail2 §Q-3: the structural delta a `MemberSetUpdate` block may apply to the registered
-/// member leaves — EXACTLY one slot changes, and that change is one of:
-///   * ROTATE — the slot was occupied and stays occupied, `regev_pk_digest` is PRESERVED (§Q-6:
-///     balances stay decryptable), and the signing identity (pk_g/pk_b) actually changes;
-///   * ADD — the slot was the left-packed boundary's first EMPTY slot and becomes occupied.
-/// Anything else — two slots changed, a removal, a regev swap, an add off the boundary — is
-/// refused. Mirrors `wallet_core::verify_member_set_update`'s structural half (the consent /
-/// N-of-N halves live at the co-sign gate and in the block's signature chain respectively).
-#[cfg(feature = "deprecated-msu")]
-#[deprecated(
-    note = "direct in-place member-set updates are retired; see doc/tasks/channel-change-msu.md"
-)]
-pub fn validate_member_set_delta(old: &[MemberLeaf], new: &[MemberLeaf]) -> Result<(), String> {
-    if old.len() != MAX_SIG_CLUSTER || new.len() != MAX_SIG_CLUSTER {
-        return Err(format!(
-            "member leaf arrays must be exactly MAX_SIG_CLUSTER ({MAX_SIG_CLUSTER}) long, got old {} new {}",
-            old.len(),
-            new.len()
-        ));
-    }
-    let empty = MemberLeaf::empty_leaf();
-    let changed: Vec<usize> = (0..MAX_SIG_CLUSTER).filter(|&i| old[i] != new[i]).collect();
-    let [j] = changed[..] else {
-        return Err(format!(
-            "exactly one slot may change, got {} changed slots",
-            changed.len()
-        ));
-    };
-    // SECURITY (M-1, §Q-3): the changed slot's NEW `pk_g` must be DISTINCT from every other slot's.
-    // Applies to BOTH arms (a rotate and an add are equally able to name a sitting member's key).
-    //
-    // What it stops: without this, a rotate-to-duplicate is an EFFECTIVE REMOVAL that bypasses the
-    // explicit no-removal rule below — slot j is re-pointed at slot k's `pk_g`, so slot j's holder
-    // can no longer sign and the cluster silently shrinks. It also breaks two things that other
-    // code TREATS AS THEOREMS: `signer_count` stops counting DISTINCT signers (`FalconAggCircuit`
-    // deliberately allows a repeated key, `falcon_sig::agg`), and the "one member's `pk_g` in two
-    // slots changes the root — duplicates are unrepresentable" obligation documented on
-    // `member_leaves` above becomes FALSE (the member tree happily represents a duplicate; only
-    // this gate makes it unreachable). Comparing against ALL slots — padding included — is exact,
-    // not over-strict: an occupied changed slot's `pk_g` is nonzero while padding `pk_g` is zero,
-    // and the in-circuit mirror asserts the same over the same 8 slots.
-    if let Some(k) = (0..MAX_SIG_CLUSTER).find(|&i| i != j && new[i].pk_g == new[j].pk_g) {
-        return Err(format!(
-            "slot {j}: the new pk_g already occupies slot {k} — duplicate signing identities are \
-             refused (M-1: a rotate-to-duplicate is a removal in disguise and would make \
-             signer_count stop counting distinct signers)"
-        ));
-    }
-    if old[j] == empty {
-        // ADD: must be at the left-packed boundary (every slot below occupied), new occupied.
-        if new[j] == empty {
-            return Err("add: new leaf is empty".to_string());
-        }
-        if (0..j).any(|i| old[i] == empty) {
-            return Err(format!(
-                "add at slot {j} is not at the left-packed boundary (an earlier slot is empty)"
-            ));
-        }
-        Ok(())
-    } else {
-        // ROTATE: stays occupied, regev preserved, signing identity actually changes.
-        if new[j] == empty {
-            return Err(format!(
-                "slot {j}: removal is not a supported member-set op (§Q-6)"
-            ));
-        }
-        if new[j].regev_pk_digest != old[j].regev_pk_digest {
-            return Err(format!(
-                "slot {j}: rotation must preserve regev_pk_digest (§Q-6 — Regev rotation is out of scope)"
-            ));
-        }
-        Ok(())
-    }
 }
 
 impl UpdateUserTree {
