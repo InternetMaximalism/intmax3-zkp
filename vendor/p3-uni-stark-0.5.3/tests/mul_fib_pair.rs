@@ -234,7 +234,11 @@ fn test_mul_fib_pair() {
         .expect("verification failed");
 }
 
+/// VENDOR EDIT (Immunefi #105020): preprocessed columns under a hiding PCS are refused (the
+/// preprocessed round carries no random codewords and the PCS verifier pins the codeword count
+/// of every round), so this upstream round-trip is now a refusal.
 #[test]
+#[should_panic(expected = "preprocessed columns are not supported under a hiding PCS")]
 fn test_mul_fib_pair_zk() {
     let num_rows = 1024;
     let config = setup_zk_test_config();

@@ -66,6 +66,13 @@ pub(super) fn decode(bytes: &[u8]) -> Result<InterTransferCommitJournal, String>
         .map_err(|error| format!("parse verified inter-transfer journal: {error}"))
 }
 
+/// Same integrity check, for the single-leg journals that share this directory and envelope
+/// (`inter_credit::InterLegCommitJournal`, always written at the current version).
+pub(super) fn decode_as<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> Result<T, String> {
+    serde_json::from_value(checked_value(bytes)?)
+        .map_err(|error| format!("parse verified inter-transfer leg journal: {error}"))
+}
+
 fn skip_space(bytes: &[u8], mut offset: usize) -> usize {
     while bytes.get(offset).is_some_and(u8::is_ascii_whitespace) {
         offset += 1;

@@ -1,11 +1,11 @@
 {
   "channel_id": 3,
-  "close_intent_digest": "0x6098b83ef10fbb8d558fd71c88150ec4a75a835f188d7cd3a669164d922a06d3",
+  "close_intent_digest": "0x363d10fb5a3af75979dc530f73529c275a0c07a73929cb22264c85a11227ae12",
   "final_balance_state_h1": "0x2af130abe3e2830262452e85bdf716c83a2f73bdd3bf1ddf49dd97418149b3a3",
   "member_pk_g": "0x0000000a0000000b0000000c0000000d0000000e0000000f0000001000000011",
   "recipient": "0x0000000100000002000000030000000400000005",
   "user_amount_digest": "0x12ef07456cff86a2b9af94e546e053cff75ec9447d5623dc0f88584d41ed48fc",
-  "withdrawal_nullifier": "0x8d1e54da414298665f61a118379b664dd04a60b8a11657fc17bc959f3a4e9901",
+  "withdrawal_nullifier": "0xd2fe0d11eebb25c2ec8edeece5190d9c5bb481f9a23bb41dfed60e2f466373be",
   "amount": 77,
   "token_slot": 0,
   "token_index": 0

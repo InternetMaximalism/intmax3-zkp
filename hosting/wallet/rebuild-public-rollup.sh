@@ -19,6 +19,7 @@
 # then starts the relay. Every step skips work already done, so a failed run is re-run as is.
 # Usage (on the host, relay env in ~/relay): REBUILD_ARCHIVE=<name> nohup hosting/wallet/rebuild-public-rollup.sh
 # BASE_STAKE_WEI / POST_STAKE_WEI override Deploy.s.sol's posting bond (0.1 ETH + 0.001 ETH per post).
+# DEPOSIT_FEE_WEI overrides the non-refundable per-deposit fee (0.001 ETH on a public chain, 0 on 31337).
 # RELAY_HOME (default ~/relay), RELAY_SERVICE and RELAY_HEALTH_URL let the rehearsal run this script
 # against its local chain.
 set -euo pipefail
@@ -44,6 +45,33 @@ WORK=${INTMAX_WORK_DIR:-$REPO/wallet-live-work}
 CHAIN_ID=$(cast chain-id --rpc-url "$RPC")
 STATE=$RELAY_HOME/rebuild-$REBUILD_ARCHIVE
 mkdir -p "$STATE"
+
+# hunt-3 H5-08: every marker below ($STATE/configs.done, the late verifier addresses, the rollup's
+# broadcast artifact) says "this step is done", not "done BY THIS BUILD". Re-running the script on a
+# state directory another build started would keep that build's configs and verifiers under this
+# build's binaries: a stale close or cancel config gives a Manager nobody can close. So the state
+# directory records the build that started it (the installed revision, then the sha256 of the
+# config generators and the relay binaries) and a different build stops here. A rebuild after a
+# hotfix needs a new REBUILD_ARCHIVE name (and so a new rollup).
+same_build() { # <file in $STATE> <identity text>
+  # An identity that could not be computed (a missing tool or file leaves it empty; no revision
+  # gives "unknown") is equal for any two builds: it identifies nothing, so it stops the run.
+  if [ -z "$2" ] || [ "$2" = unknown ]; then
+    log "cannot identify this build ($1 is empty or unknown); refusing to reuse or start $STATE"
+    exit 1
+  fi
+  if [ -f "$STATE/$1" ]; then
+    if [ "$(cat "$STATE/$1")" != "$2" ]; then
+      log "$STATE was started by another build ($1 differs); its configs and verifiers are not this build's."
+      log "recorded:"; cat "$STATE/$1"; log "this build:"; printf '%s\n' "$2"
+      log "use a new REBUILD_ARCHIVE name for this build"
+      exit 1
+    fi
+  else
+    printf '%s\n' "$2" > "$STATE/$1"
+  fi
+}
+same_build build.revision "$(cat "$REPO/DEPLOYED_REVISION" 2>/dev/null || git -C "$REPO" rev-parse HEAD 2>/dev/null || echo unknown)"
 
 if [ ! -d "$A" ]; then
   log "stopping the relay and archiving the old rollup's state to $A"
@@ -95,6 +123,8 @@ cargo build --release --locked --features authenticated-tail-receive \
   --bin channel_member --bin block_producer_service --bin public_close_prover \
   --bin export_late_incoming_config --bin export_late_deposit_config --bin verify_live_replica \
   > "$STATE/build.log" 2>&1 || { tail -30 "$STATE/build.log"; exit 1; }
+same_build build.sha256 "$( (cd "$STATE/bin" && shasum -a 256 generate_*_fixture) && (cd "$REPO/target/release" && shasum -a 256 \
+  channel_member block_producer_service public_close_prover export_late_incoming_config export_late_deposit_config verify_live_replica) )"
 
 log "exporting the producer's validity configuration"
 CFG=$(node -e 'process.stdout.write(require("./api/lib/validity-deployment").exportedConfig())')
@@ -171,7 +201,7 @@ if ! deployed; then
     forge_broadcast "$STATE/rollup.log" script/Deploy.s.sol || exit 1
 fi
 ROLLUP=$(node -e 'const a=require(process.argv[1]);const t=a.transactions.find(t=>t.contractName==="IntmaxRollup"&&t.transactionType==="CREATE");process.stdout.write(t.contractAddress)' "$ART")
-log "rollup $ROLLUP (base stake $(cast call "$ROLLUP" 'baseStake()(uint256)' --rpc-url "$RPC"), post stake $(cast call "$ROLLUP" 'postStake()(uint256)' --rpc-url "$RPC"))"
+log "rollup $ROLLUP (base stake $(cast call "$ROLLUP" 'baseStake()(uint256)' --rpc-url "$RPC"), post stake $(cast call "$ROLLUP" 'postStake()(uint256)' --rpc-url "$RPC"), deposit fee $(cast call "$ROLLUP" 'depositFee()(uint256)' --rpc-url "$RPC"))"
 
 CHANNELS=${INTMAX_CHANNELS//,/ }
 for ch in $CHANNELS; do
@@ -181,6 +211,13 @@ for ch in $CHANNELS; do
     (cd "$WORK/ch$ch" && INTMAX_CHANNEL=$ch SETUP_BACKING_EMPTY_GENESIS=1 \
       "$REPO/target/release/channel_member" setup-backing "$RPC" "$ROLLUP" > "$STATE/backing-$ch.log" 2>&1) \
       || { tail -20 "$STATE/backing-$ch.log"; exit 1; }
+  elif ! grep -qi "${ROLLUP#0x}" "$WORK/ch$ch/channel_backing.json"; then
+    # The keyfile is reused across rebuilds on purpose: setup-backing records the deployment
+    # (chain id, rollup, channel id) the channel's co-signer keys are derived for, so every rebuilt
+    # rollup gets its own keys. A backing left over from ANOTHER rollup would carry that rollup's
+    # keys into this one: stop instead.
+    log "ch$ch: channel_backing.json belongs to another rollup than $ROLLUP; archive the work dir and rerun"
+    exit 1
   fi
 done
 

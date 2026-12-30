@@ -37,7 +37,8 @@ contract MleFinalizeE2ETest is Test {
             new MockPinnedMleVerifierV2(31337),
             vm.parseJsonBytes32(_loadBlock(), ".genesis_state_root"),
             0.1 ether,
-            0.001 ether
+            0.001 ether,
+            0
         );
         rollup.setKzgVerifier(BlobKZGVerifierExt(address(new TestProofDaVerifier())));
         rollup.setBlockProducer(poster, true);

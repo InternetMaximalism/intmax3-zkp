@@ -86,11 +86,101 @@ An inter-channel credit posts a block for the **source** channel only. The desti
 holds. `require_credit_only_successor_with_head_exit_kit` therefore lets
 `InterChannelFundImport` / `InterChannelBundleApply` sign when the successor is a pure
 single-position credit of an unchanged registry **and** the durable head has a verified receipt.
-Adoption leaves the credited head kit-pending (`signer_exit_kit_receipt = None`); the API installs
-its kit right after `liveReceiveInterChannel` (`installHeadExitKit` → `install-exit-kit`), and
-every H2=0 signature stays refused until then.
+Adoption leaves the credited head kit-pending (`signer_exit_kit_receipt = None`); its kit is
+installed right after the balance service received the transfer (`install-exit-kit`), and every
+H2=0 signature stays refused until then.
+
+A credit is signed on the word of another sig-cluster, so the signing primitive also requires
+that the same process verified the source (`admit_credit_source`):
+
+1. the source channel is registered on L1 with exactly the sig-cluster of the presented record
+   (`IntmaxRollup.channelMemberSetCommitment(source)`, read at signing time);
+2. the source's debit head is backed by its pre-sign exit kit, verified under the destination's
+   own chain / rollup / Balance verifier context and anchored by the destination's signer (next
+   section), and that kit satisfies the debit funding rule;
+3. the source's block is **posted**: `IntmaxRollup.postedHeadDigest(n)` equals the source's debit
+   head digest and `n <= IntmaxRollup.blockNumber()`, both read by the destination's signer at one
+   L1 block at signing time. `n` is the block the debit landed in as the source's kit (its anchor
+   block) or the block producer's receipt names it; it is a hint, the equality is the check.
+
+Rule 3 is the owner decision of 2026-12-18 ("import after the post") and the one exception to "no
+signature waits for a block post". The gate itself does not wait: while the block is not posted
+the credit is refused, nothing is signed or written, and the same credit is presented again later.
+Any failed L1 read is a refusal. "Posted" is not "finalized": the recorded digest is block-producer
+calldata until its batch finalizes, so rules 1 and 2 and the N-of-N check of the source head stay
+mandatory alongside it.
+
+Because of rule 3 the transfer runs in two commands:
+
+- `cosign-inter-transfer` (source directory): signs and commits the source's debit, validates the
+  destination's credit in memory (nothing of the destination is signed or written), and writes a
+  *pending credit* package to `ch<destination>/pending_inter_credits/<tx_hash>.json`: the signed
+  debit head, the source's record, the descriptor, the debit payload and the source's pre-sign
+  exit-kit envelope.
+- `cosign-inter-credit <package> [--source-block=<n>]` (destination directory): treats the package
+  as untrusted input, re-derives the credit from the destination's current head, applies rules
+  1-3 with its own reads, signs both import states and commits them through its own journal. Exit
+  status 3 means "not posted yet, or the rollup could not be read; nothing written"; a credit that
+  is already in the replay ledger is a no-op.
+
+A real source always holds its kit when it signs the debit, so it can always hand it over. A
+source debit that is staged nowhere, that the source's base pool cannot pay, that another
+sig-cluster signed, or whose block is not on L1 is not imported.
+
+Between the two commands the destination is not affected at all: it has no kit-pending head and
+keeps signing its own traffic. The kit-pending refusals after the import are deliberate and stay:
+every successor of a credited head carries the credit in its statement key. What remains is a
+block that was posted and is later removed because its batch never finalizes (a block producer
+fault): the destination then closes on its pre-credit head, which it always keeps (the credit
+posts no block for it, and the pre-credit kit stays archived). See "inter-channel credit and the
+source block" in `doc/audit/docs/audit-status-2026-10-20.md`.
+
+## Anchor: tying a kit to the real chain before signing
+
+The kit's proofs are valid over whatever history the prover chose: the Balance IVC takes each new
+public state as a free witness and its base case is a constant. A kit over a history with a
+deposit, a channel registration or a block that the Rollup does not have verifies like any other.
+L1 compares the kit's backing root with a finalized root only at close, after a burn signed on
+such a kit has been paid. A signer therefore anchors the root itself before it accepts a kit
+(`wallet_core::anchor_exit_kit_root`). A root is accepted when either
+
+1. the Rollup reports it finalized (`isFinalizedStateRoot`), or
+2. it is a state of a producer journal the signer replays itself
+   (`INTMAX_SIGNER_PRODUCER_JOURNAL`: the journal of its own balance service, or a replica taken
+   from the block producer), and
+   - the journal contains the Rollup's latest finalized state (same block, same commitment);
+   - for a root above that state, the journal's state at the Rollup's posted block number has
+     the Rollup's `blockHashChain`;
+   - the pair of cumulative deposit / registration chains at the root is a pair the Rollup
+     recorded (`_pendingChainsCheckpoints`, read from storage; the slot is proved against the
+     constructor's zero-pair checkpoint).
+
+All reads are taken at one L1 block and none waits: a pre-sign debit kit is anchored on the
+journal's staged block, which is not posted yet. The result is stored in the receipt as
+`backingRootAnchor` (`unanchored` / `l1Finalized` / `replayedJournal{..}`), which replaces the
+retired `backingRootFinalized` flag; old receipts read as `unanchored`.
+
+Enforcement:
+
+- every pre-sign kit (`L1DepositImport`, `TokenRegister`, `InterChannelDebit`, `BurnDebit`) is
+  anchored when it is verified and again when a stored receipt is replayed in a new process; an
+  unanchored kit releases no signature;
+- `install-exit-kit` anchors the kit before the head receipt is written;
+- a debit (H2 != 0) additionally needs `processedSendBlockNumber == anchorBlockNumber`: the kit's
+  Balance processed this debit at the block where it lands, so the funding it spends was received
+  below that block in the anchored history (`verify_debit_exit_kit_funding`).
+
+What the anchor does not cover: the part of the journal above the Rollup's posted head is the
+block producer's promise. A producer that posts another order, or a journal source that hides a
+second successor signed by a colluding sig-cluster, is not detected. A signer must not take its
+journal from the party that proposes the transition.
 
 ## State and schema changes
+
+- `SignerExitKitReceipt`: `backingRootFinalized` (bool) is replaced by `backingRootAnchor`
+  (provenance object) and `backingProcessedSendBlockNumber` is added. Both default when absent;
+  the old boolean is still accepted on read and means `unanchored`. A build older than
+  2026-12-18 refuses a receipt written by this one (unknown key), so there is no downgrade.
 
 - `cli_state.json` schema 5: new required ledger key `prepared_exit_kit_receipt`
   (`migrate-state` inserts `null`).

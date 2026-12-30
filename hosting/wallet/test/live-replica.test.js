@@ -68,6 +68,29 @@ test('a signed bundle is stored on the peer and acknowledged', async () => {
   assert.equal(await replica.ensureReplicated(7, 'test'), true);
 });
 
+test('pending inter-channel credits are shipped with the channel and never deleted on the standby', async () => {
+  // hunt-2 T1-5: between the source's debit and the destination's import the package is the
+  // destination's copy of the signed debit; a standby without it could not import the credit.
+  replica.configure({ selfUrl: SELF, peers: [{ url: PEER }], log: { error() {} } });
+  const stem = 'ab'.repeat(32);
+  const pending = path.join(WORK, 'ch7', 'pending_inter_credits');
+  fs.mkdirSync(pending, { recursive: true });
+  fs.writeFileSync(path.join(pending, `${stem}.json`), JSON.stringify({ magic: 'INTMAX_PENDING_INTER_CREDIT' }));
+  fs.writeFileSync(path.join(pending, `${stem}.handoff.json`), JSON.stringify({ sourceChannelId: 8 }));
+  fs.writeFileSync(path.join(pending, `${stem}.json.tmp-1-2`), 'torn write');
+  const r = await replica.replicate(7, 'pending credit', { sync: true });
+  assert.deepEqual(r.acked, [PEER]);
+  const held = path.join(process.env.INTMAX_REPLICA_ROOT, replica.hostKey(SELF), 'ch7', 'pending_inter_credits');
+  assert.deepEqual(fs.readdirSync(held).sort(), [`${stem}.handoff.json`, `${stem}.json`]);
+  assert.equal(fs.statSync(path.join(held, `${stem}.json`)).mode & 0o777, 0o600);
+  // The sender imports the credit and retires its files; the standby keeps its copy (the import
+  // is idempotent, so a stale package there is retired by the replay ledger after a failover).
+  fs.rmSync(pending, { recursive: true });
+  const after = await replica.replicate(7, 'credit imported', { sync: true });
+  assert.deepEqual(after.acked, [PEER]);
+  assert.deepEqual(fs.readdirSync(held).sort(), [`${stem}.handoff.json`, `${stem}.json`]);
+});
+
 test('a bundle with a wrong signature, a tampered file or a stale generation is refused', async () => {
   replica.configure({ selfUrl: PEER, peers: [{ url: SELF }], log: { error() {} } });
   const body = JSON.parse(posted[0].init.body);
@@ -84,6 +107,75 @@ test('a bundle with a wrong signature, a tampered file or a stale generation is 
   const r = await replica.replicate(7, 'rollback', { sync: true });
   assert.deepEqual(r.acked, []);
   assert.match(r.failed[0].error, /behind the held 3/);
+});
+
+// ── hunt-3 H5-05 ───────────────────────────────────────────────────────────────────────────────
+// What a holder of the cluster secret (one host of N) could do: sign any bundle.
+function forge(mutate) {
+  const crypto = require('crypto');
+  const bundle = JSON.parse(posted[0].init.body);
+  bundle.sentAt = Date.now();
+  mutate(bundle);
+  const file = (text) => { const bytes = Buffer.from(text); return { sha256: crypto.createHash('sha256').update(bytes).digest('hex'), base64: bytes.toString('base64') }; };
+  for (const [rel, value] of Object.entries(bundle.files)) if (typeof value === 'string') bundle.files[rel] = file(value);
+  const h = crypto.createHash('sha256');
+  for (const rel of Object.keys(bundle.files).sort()) h.update(rel).update('\0').update(bundle.files[rel].sha256).update('\n');
+  const mac = (text) => crypto.createHmac('sha256', 'test-secret').update(text).digest('hex');
+  const core = `${bundle.channel}|${bundle.sentAt}|${bundle.journalGeneration}|${h.digest('hex')}`;
+  return { bundle, signature: mac(`${core}|${bundle.from}`), signatureWithoutFrom: mac(core) };
+}
+
+test('H5-05: a correctly signed bundle may carry only the journal, the snapshot, known sidecars and pending credits of ITS channel', () => {
+  replica.configure({ selfUrl: PEER, peers: [{ url: SELF }], log: { error() {} } });
+  const dir = path.join(process.env.INTMAX_REPLICA_ROOT, replica.hostKey(SELF));
+  for (const rel of ['ch7/cli_state.json', 'ch7/settlement.json', 'ch8/channel_backing.json', 'producer/x',
+    'producer/live/channel-8/balance.snapshot', 'manifest-ch8.json', 'ch7/pending_inter_credits/evil.json',
+    `ch7/pending_inter_credits/${'ab'.repeat(32)}.json/x`, `ch7/sub/channel_backing.json`]) {
+    const { bundle, signature } = forge((b) => { b.files[rel] = '{"planted":true}'; });
+    assert.throws(() => replica.receive(bundle, signature), /bad replica path/, rel);
+    assert.equal(fs.existsSync(path.join(dir, ...rel.split('/'))), false, rel);
+  }
+  // The same bundle without the extra name is accepted: the refusal above is the path rule.
+  const honest = forge(() => {});
+  assert.equal(replica.receive(honest.bundle, honest.signature).stored, true);
+});
+
+test('H5-05: `from` is inside the MAC', () => {
+  replica.configure({ selfUrl: PEER, peers: [{ url: SELF }, { url: 'http://third:8001' }], log: { error() {} } });
+  const { bundle, signature, signatureWithoutFrom } = forge(() => {});
+  assert.throws(() => replica.receive(bundle, signatureWithoutFrom), /signature mismatch/, 'the pre-fix signed string');
+  // A captured bundle cannot be re-filed under another configured peer's directory.
+  assert.throws(() => replica.receive({ ...bundle, from: 'http://third:8001' }, signature), /signature mismatch/);
+  assert.equal(fs.existsSync(path.join(process.env.INTMAX_REPLICA_ROOT, replica.hostKey('http://third:8001'))), false);
+});
+
+test('H5-05: promote installs no name a bundle may not carry, and never replaces a backing that names another recipient', () => {
+  const key = replica.hostKey(SELF);
+  const dir = path.join(process.env.INTMAX_REPLICA_ROOT, key);
+  const manifestFile = path.join(dir, 'manifest-ch7.json');
+  const manifest = JSON.parse(fs.readFileSync(manifestFile, 'utf8'));
+  const local = path.join(WORK, 'ch7', 'channel_backing.json');
+  const before = fs.readFileSync(local, 'utf8');
+  // (a) a replica stored by an older build holds a planted CLI state.
+  fs.writeFileSync(path.join(dir, 'ch7', 'cli_state.json'), '{"planted":true}');
+  fs.writeFileSync(manifestFile, JSON.stringify({ ...manifest, files: { ...manifest.files, 'ch7/cli_state.json': 'x', 'producer/zz': 'y' } }));
+  assert.throws(() => replica.promote(7, key), /may not carry: ch7\/cli_state\.json/);
+  assert.equal(fs.existsSync(path.join(WORK, 'ch7', 'cli_state.json')), false);
+  // (b) an allowed name with another deposit recipient / rollup than this host's backing.
+  fs.writeFileSync(manifestFile, JSON.stringify(manifest));
+  for (const [mine, theirs, what] of [
+    [{ rollup: '0xAA', deposit_recipient: '0x01' }, { rollup: '0xaa', deposit_recipient: '0x02' }, /another deposit_recipient/],
+    [{ rollup: '0xAA', deposit_recipient: '0x01' }, { rollup: '0xbb', deposit_recipient: '0x01' }, /another rollup/],
+  ]) {
+    fs.writeFileSync(local, JSON.stringify(mine));
+    fs.writeFileSync(path.join(dir, 'ch7', 'channel_backing.json'), JSON.stringify(theirs));
+    assert.throws(() => replica.promote(7, key), what);
+    assert.deepEqual(JSON.parse(fs.readFileSync(local, 'utf8')), mine);
+  }
+  // The same backing (letter case aside) passes this test and reaches the existing guards.
+  fs.writeFileSync(path.join(dir, 'ch7', 'channel_backing.json'), JSON.stringify({ rollup: '0xaa', deposit_recipient: '0x01' }));
+  assert.throws(() => replica.promote(7, key), /already has a live snapshot on this host/);
+  fs.writeFileSync(local, before);
 });
 
 test('without INTMAX_CLUSTER_SECRET nothing is shipped and ensureReplicated says so', async () => {

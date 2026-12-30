@@ -18,6 +18,7 @@ const { extractSlimAnchor } = require('./slim-wire');
 const { publicBacking } = require('./public-backing');
 const { installBrowserClaimRoutes } = require('./browser-claim-routes');
 const { pkgAssets } = require('./pkg-assets');
+const { depositTicketParams } = require('./wallet-ticket-store');
 const pExecFile = promisify(execFile);
 
 const ROOT = __dirname;
@@ -248,6 +249,24 @@ function upsertTicket(ch, ticket) {
 
 // RPC the close-lifecycle commands talk to (this box targets a real chain — set RPC in the env).
 const RPC = process.env.RPC || 'http://127.0.0.1:8545';
+// J1-02: this relay has no authentication, and close / settle / withdraw / deploy-settlement /
+// pw-finalize sign with every co-signer key of a SHARED channel and spend the host's L1 funds.
+// They exist for the local devnet demo only: anywhere else they answer 501 before any lock or
+// signature (the main relay's rule, wallet-relay.js `requireCapability`). The chain id is read
+// from the RPC, never from a label; an unreadable RPC keeps the routes closed. An operator who
+// set L1_CHAIN_ID to another chain keeps them closed whatever the RPC answers.
+let rpcIsDevnet = null;
+function requireDevnet(res, what) {
+  if (rpcIsDevnet === null) {
+    try {
+      rpcIsDevnet = Number(require('child_process').execFileSync('cast', ['chain-id', '--rpc-url', RPC], { encoding: 'utf8', stdio: 'pipe', timeout: 30000 }).trim()) === 31337
+        && ['', '31337'].includes(process.env.L1_CHAIN_ID || '');
+    } catch (e) { /* unreadable: answered 501 now, read again on the next request */ }
+  }
+  if (rpcIsDevnet) return true;
+  res.status(501).json({ code: 'DEVNET_ONLY', error: `${what} is only available on the local devnet (chain 31337) on this relay. Nothing was signed or sent.` });
+  return false;
+}
 function rollupOf(ch) {
   const b = JSON.parse(fs.readFileSync(wc(ch, 'channel_backing.json'), 'utf8'));
   if (!b.rollup) throw new Error('channel has no rollup in channel_backing.json');
@@ -516,6 +535,8 @@ app.use((err, req, res, next) => {
   if (err.type === 'entity.parse.failed') return res.status(400).json({ error: 'invalid JSON: ' + err.message });
   next(err);
 });
+// H5-11: Content-Security-Policy, nosniff, no framing (hosting/wallet/security-headers.js).
+app.use(require('./security-headers').securityHeaders(() => PUBLIC));
 app.use((req, res, next) => {
   res.setHeader('Cross-Origin-Embedder-Policy', 'require-corp');
   res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
@@ -537,14 +558,26 @@ installBrowserClaimRoutes(app, { reqChannel, wc, rollupOf, cli, rpc: RPC });
 app.get('/api/health', (req, res) => res.json({ ok: true, channels: CHANNELS }));
 app.get('/api/channels', (req, res) => res.json({ channels: CHANNELS }));
 
+// J1-05 here as on the main relay: off the devnet a join carries the exit address's own signature
+// (`joinProof`, node/common/wallet-join-identity.js); without it the first caller naming an
+// address would take every deposit made from it. The chain id is read from the RPC.
+let joinChainId = null;
 app.post('/api/init', (req, res) => {
   const ch = reqChannel(req);
   withLock(ch, async () => {
+    const { joinProof, ...contribution } = req.body || {};
+    if (joinChainId === null) {
+      joinChainId = Number(require('child_process').execFileSync('cast', ['chain-id', '--rpc-url', RPC], { encoding: 'utf8', stdio: 'pipe', timeout: 30000 }).trim());
+    }
+    if (joinChainId !== 31337) {
+      require('../../node/common/wallet-join-identity').assertJoinProof({ chainId: joinChainId, rollup: rollupOf(ch), channel: ch,
+        site: process.env.RELAY_PUBLIC_HOST || req.get('host') }, contribution, joinProof);
+    }
     fs.mkdirSync(chDir(ch), { recursive: true });
-    fs.writeFileSync(wc(ch, 'contribution.json'), JSON.stringify(req.body));
+    fs.writeFileSync(wc(ch, 'contribution.json'), JSON.stringify(contribution));
     await cli(ch, ['init', 'contribution.json', 'channel_snapshot.json']);
     res.json(JSON.parse(fs.readFileSync(wc(ch, 'channel_snapshot.json'), 'utf8')));
-  }).catch((e) => { console.error(e.stderr ? String(e.stderr) : (e.message||e)); res.status(500).json({ error: String(e.stderr || e.message || e) }); });
+  }).catch((e) => { console.error(e.stderr ? String(e.stderr) : (e.message||e)); res.status(e.status || 500).json({ error: String(e.stderr || e.message || e), ...(e.code ? { code: e.code } : {}) }); });
 });
 
 // ---- SLIM DOWNLINK: state deltas for /api/snapshot ------------------------------------------
@@ -966,6 +999,7 @@ app.post('/api/cosign-burn', (req, res) => {
 });
 
 app.post('/api/deploy-settlement', (req, res) => {
+  if (!requireDevnet(res, 'Deploying a settlement stack from a browser')) return;
   const ch = reqChannel(req);
   withLock(ch, async () => {
     if (fs.existsSync(wc(ch, 'settlement.json'))) {
@@ -997,6 +1031,7 @@ app.get('/api/settlement', (req, res) => {
 // A partial withdrawal is paid on L1 by its base withdrawal proof alone (no settlement-manager
 // submission): prove the payout, publish the validity batch it is anchored at, then pay.
 app.post('/api/pw-finalize', (req, res) => {
+  if (!requireDevnet(res, 'Settling a withdrawal from a browser')) return;
   const ch = reqChannel(req);
   withLock(ch, async () => {
     const live = require('../../api/lib/partial-withdrawal-live');
@@ -1018,6 +1053,7 @@ app.post('/api/pw-finalize', (req, res) => {
 
 // ─── Close lifecycle (close → settle → withdraw → claim) ──────────────────────────────────
 app.post('/api/close', (req, res) => {
+  if (!requireDevnet(res, 'Closing a shared channel')) return;
   const ch = reqChannel(req);
   // Locked + async (was an unlocked sync handler; execFileSync used to serialize implicitly).
   withLock(ch, async () => {
@@ -1031,6 +1067,7 @@ app.post('/api/close', (req, res) => {
   }).catch((e) => { console.error(e.stderr ? String(e.stderr) : (e.message||e)); res.status(500).json({ error: String(e.stderr || e.message || e) }); });
 });
 app.post('/api/settle', (req, res) => {
+  if (!requireDevnet(res, 'Closing a shared channel')) return;
   const ch = reqChannel(req);
   // Locked + async (was an unlocked sync handler; execFileSync used to serialize implicitly).
   withLock(ch, async () => {
@@ -1044,6 +1081,7 @@ app.post('/api/settle', (req, res) => {
   }).catch((e) => { console.error(e.stderr ? String(e.stderr) : (e.message||e)); res.status(500).json({ error: String(e.stderr || e.message || e) }); });
 });
 app.post('/api/withdraw', (req, res) => {
+  if (!requireDevnet(res, 'Closing a shared channel')) return;
   const ch = reqChannel(req);
   // Locked + async (was an unlocked sync handler; execFileSync used to serialize implicitly).
   withLock(ch, async () => {
@@ -1085,12 +1123,13 @@ app.get('/api/tickets/history', (req, res) => {
 // purely so the pending/history UI can label an ERC-20 deposit instead of assuming ETH.
 app.post('/api/ticket/deposit', (req, res) => {
   const ch = reqChannel(req);
-  const { amount, depositor, txHash, recipientSlot, tokenIndex } = req.body || {};
-  if (!amount || !depositor || !txHash) return res.status(400).json({ error: 'needs { amount, depositor, txHash, recipientSlot }' });
+  // SECURITY: the stored ticket is shown to every user of the channel. `depositTicketParams`
+  // admits one shape per field, so no markup or oversized value can be stored through this route.
+  const params = depositTicketParams(req.body);
+  if (!params) return res.status(400).json({ error: 'needs { amount: decimal base units, depositor: 0x address, txHash: 0x 32-byte hash, recipientSlot }' });
+  const { txHash } = params;
   const existing = findActiveTicket(ch, 'deposit');
   if (existing) return res.status(409).json({ error: 'deposit already pending', ticket: existing });
-  const params = { amount: String(amount), depositor, recipientSlot: recipientSlot || 0, txHash };
-  if (Number.isInteger(tokenIndex) && tokenIndex >= 0 && tokenIndex <= 0xffffffff) params.tokenIndex = tokenIndex;
   const ticket = upsertTicket(ch, {
     id: 'dep_' + Date.now(), type: 'deposit', status: 'l1_done',
     createdAt: Date.now(), updatedAt: Date.now(),

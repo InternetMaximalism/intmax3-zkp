@@ -7,7 +7,17 @@ const test = require('node:test');
 
 // A cheap source sentinel, not a substitute for the Rust happy-path tests: proposal
 // construction must never release a channel-state signature before host admission.
-const source = fs.readFileSync(path.join(__dirname, '../../src/wallet_core.rs'), 'utf8');
+// `wallet_core` is a root file plus role modules under `src/wallet_core/`; the builders live in
+// the modules, so the sentinel reads all of them (unit-test modules excluded).
+const walletCoreRoot = path.join(__dirname, '../../src');
+const moduleDir = path.join(walletCoreRoot, 'wallet_core');
+const source = [
+  path.join(walletCoreRoot, 'wallet_core.rs'),
+  ...fs.readdirSync(moduleDir)
+    .filter(name => name.endsWith('.rs') && !name.endsWith('tests.rs'))
+    .sort()
+    .map(name => path.join(moduleDir, name)),
+].map(file => fs.readFileSync(file, 'utf8')).join('\n');
 
 function functionBody(name, visibility) {
   const start = source.indexOf(`${visibility}fn ${name}(`);

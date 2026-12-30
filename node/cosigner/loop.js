@@ -112,6 +112,7 @@ function makeRuntime(ch, deps) {
         }
         case BRANCHES.TIMER_SETTLE_DUE: return await closeB.driveCloseStep(event, ctx);
         case BRANCHES.TIMER_PW_FINALIZE_DUE: return await closeB.drivePwFinalize(event, ctx);
+        case BRANCHES.TIMER_STALE_CLOSE_DUE: return await closeB.resumeDeferredStaleClose(event, ctx);
         case BRANCHES.INVALID_REQUEST: return await abnormalB.rejectAndScore({ ...event, reason: event.reason || 'classified invalid' }, ctx);
         case BRANCHES.CHAIN_CLOSE_REQUESTED: return await closeB.onCloseObserved(event, ctx);
         case BRANCHES.CHAIN_CLOSE_SUBMITTED: return await closeB.onCloseIntentObserved(event, ctx);

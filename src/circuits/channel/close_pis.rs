@@ -36,15 +36,25 @@ use crate::{
 // 95 limbs at that point. The insertion (not append) keeps the close PI order byte-identical to
 // the H1 preimage order (accumulator root right after the chain).
 //
-// Multi-token (detail2 §N-6, TM-11): `token_funds_digest` (8 limbs) is APPENDED at the very END
-// (limbs 95..103), for 103 limbs total. It is
+// Multi-token (detail2 §N-6, TM-11): `token_funds_digest` (8 limbs) is APPENDED after
+// `delegate_count` (limbs 95..103), for 103 limbs at that point. It is
 // `keccak([IMTF, token_registry (10 x u32, zero-padded), token_count, amounts (10 x U256,
 // zero-padded)])` — the ALWAYS-full-width commitment to the per-token fund vector and its
 // registry alignment, recomputed IN-CIRCUIT from the same witnessed registry/count/amounts that
 // feed the signed H1/IMCH and the TFD. The canonical close identity at limbs 57..65 is IMCS over
 // `(channelId, finalChannelStateDigest, closeFreezeNonce)` and intentionally does not duplicate
 // the full fund vector.
-pub const CHANNEL_CLOSE_PUBLIC_INPUTS_LEN: usize = 103;
+//
+// Deployment (hunt-2 T1-7): `deployment` (8 limbs) is APPENDED at the very END (limbs 103..111),
+// for 111 limbs total; no earlier offset moves. It is the final state's `ChannelState::deployment`
+// — the last eight limbs of the IMCH preimage whose keccak is `finalChannelStateDigest`, on the
+// same wires. L1 (`ChannelSettlementVerifier._expectedCloseLimbs`) strict-binds these limbs to
+// the deployment digest the Manager injects (its own immutable, never a caller field), so a head
+// signed for another Rollup or chain is not a closable head here, in BOTH head-authentication
+// modes (signature mode and posted-head mode).
+pub const CHANNEL_CLOSE_PUBLIC_INPUTS_LEN: usize = 111;
+/// Limb offset of the deployment word in the close public inputs (the last eight limbs).
+pub const CHANNEL_CLOSE_DEPLOYMENT_OFFSET: usize = 103;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -101,11 +111,18 @@ pub struct ChannelClosePublicInputs {
     pub delegate_count: u32,
     /// Multi-token (detail2 §N-6, TM-11): `keccak([IMTF, token_registry(10), token_count,
     /// amounts(10 x U256)])` — the fixed 92-word commitment to the per-token fund vector,
-    /// appended at the very END of the close PI vector (limbs 95..103). Recomputed IN-CIRCUIT
+    /// appended after `delegate_count` (limbs 95..103). Recomputed IN-CIRCUIT
     /// from the witnessed registry/count/amounts (the SAME wires that feed the signed H1 and
     /// the IMCH/TFD commitments), so L1 can settle per-token funds against a member-signed
     /// commitment. Native mirror: [`crate::common::channel::token_funds_digest`].
     pub token_funds_digest: Bytes32,
+    /// hunt-2 T1-7: the final state's deployment word (`ChannelState::deployment`), the LAST
+    /// eight limbs (103..111). In-circuit these are the tail wires of the IMCH preimage of
+    /// `final_channel_state_digest`, so the exposed value is the one the head's digest commits
+    /// (and, in signature mode, the one the members signed). L1 compares it with its own
+    /// deployment digest.
+    #[serde(default)]
+    pub deployment: Bytes32,
 }
 
 #[derive(Debug, Error)]
@@ -140,6 +157,7 @@ impl ChannelClosePublicInputs {
             vec![self.member_count as u64],
             vec![self.delegate_count as u64],
             self.token_funds_digest.to_u64_vec(),
+            self.deployment.to_u64_vec(),
         ]
         .concat()
     }
@@ -195,6 +213,10 @@ impl ChannelClosePublicInputs {
             })?,
             token_funds_digest: Bytes32::from_u64_slice(&values[95..103])
                 .map_err(|e| ChannelClosePublicInputsError::InvalidField(e.to_string()))?,
+            deployment: Bytes32::from_u64_slice(
+                &values[CHANNEL_CLOSE_DEPLOYMENT_OFFSET..CHANNEL_CLOSE_PUBLIC_INPUTS_LEN],
+            )
+            .map_err(|e| ChannelClosePublicInputsError::InvalidField(e.to_string()))?,
         })
     }
 }
@@ -270,6 +292,10 @@ impl ChannelCloseWitness {
                 self.final_channel_state.balance_state.token_count,
                 &self.close_intent.channel_fund_snapshot.amounts,
             ),
+            // hunt-2 T1-7: the deployment word of the head being closed. The circuit feeds the
+            // SAME limbs into the IMCH preimage tail, so a value that is not the head's is
+            // rejected at proving (the recomputed digest would not be the signed/recorded one).
+            deployment: self.final_channel_state.deployment,
         })
     }
 }
@@ -364,6 +390,7 @@ mod tests {
                 .unwrap(),
             unallocated_confirmed_incoming: U256::zero(),
             prev_digest: Bytes32::default(),
+            deployment: crate::common::channel::devnet_deployment(),
             digest: Bytes32::default(),
             member_signatures: vec![MemberSignature {
                 member_slot: 0,
@@ -402,8 +429,18 @@ mod tests {
         assert_eq!(
             limbs.len(),
             CHANNEL_CLOSE_PUBLIC_INPUTS_LEN,
-            "closePIHash preimage is exactly 103 BE u32 words (77 legacy + 8 accumulatorRoot + \
-             8 memberSetCommitment + 1 memberCount + 1 delegateCount + 8 tokenFundsDigest)"
+            "closePIHash preimage is exactly 111 BE u32 words (77 legacy + 8 accumulatorRoot + \
+             8 memberSetCommitment + 1 memberCount + 1 delegateCount + 8 tokenFundsDigest + \
+             8 deployment)"
+        );
+        assert_eq!(CHANNEL_CLOSE_PUBLIC_INPUTS_LEN, 111);
+        // hunt-2 T1-7: the deployment word is the LAST eight limbs and is the final state's.
+        assert_eq!(CHANNEL_CLOSE_DEPLOYMENT_OFFSET, 103);
+        assert_ne!(witness.final_channel_state.deployment, Bytes32::default());
+        assert_eq!(
+            &limbs[103..111],
+            &witness.final_channel_state.deployment.to_u64_vec()[..],
+            "deployment occupies limbs 103..111 (hunt-2 T1-7)"
         );
         // Stage 3: final_settled_tx_accumulator_root occupies limbs 77..85, shifting the rest +8.
         assert_eq!(
@@ -428,7 +465,7 @@ mod tests {
             limbs[94], public_inputs.delegate_count as u64,
             "delegate_count occupies limb 94 (delegate account, shifted +8)"
         );
-        // Multi-token (§N-6, TM-11): token_funds_digest occupies the final 8 limbs (95..103) and
+        // Multi-token (§N-6, TM-11): token_funds_digest occupies limbs 95..103 and
         // equals the native fixed-width keccak over (registry, token_count, amounts).
         assert_eq!(
             &limbs[95..103],

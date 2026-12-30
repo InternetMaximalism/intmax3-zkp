@@ -265,8 +265,11 @@ fn test_zk() {
 
     type ChallengeHidingMmcs = ExtensionMmcs<Val, Challenge, ValHidingMmcs>;
 
-    let n = 1 << 3;
-    let x = 21;
+    // VENDOR EDIT (Immunefi #104925 / #104944): the hiding PCS refuses a trace with fewer
+    // blinding rows than twice the evaluations the proof publishes (2 queries over a quartic
+    // extension: 2 * (2 * 2 + 2 * 4) = 24), so the 8-row trace became 32 rows; F(32) = 2178309.
+    let n = 1 << 5;
+    let x = 2_178_309;
 
     let challenge_mmcs = ChallengeHidingMmcs::new(val_mmcs.clone());
     let dft = Dft::default();

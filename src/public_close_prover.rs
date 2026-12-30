@@ -472,6 +472,110 @@ fn validate_transport_values(
     Ok(())
 }
 
+/// How a close proof authenticates the head it closes (Immunefi #104962).
+///
+/// The close circuit has ONE verifying key and two statements, told apart by public-input limbs
+/// 65..66 (`ChannelClosePublicInputs::snapshot_medium_block_number`):
+///   * `Signatures` (limbs zero): the N registered members signed the head.
+///   * `PostedHead` (limbs = `block_number`): the proof shows NO signature. It is meaningful only
+///     together with L1's record that finalized block `block_number` was posted with exactly this
+///     head digest (`IntmaxRollup.isFinalizedPostedHead`), which `ChannelSettlementManager` checks
+///     at admission.
+///
+/// SECURITY (consumer rule): code that reads "a valid close proof" as "the N members signed"
+/// must require `snapshot_medium_block_number == 0`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloseHeadAuthentication {
+    Signatures,
+    PostedHead {
+        /// The rollup block whose signed sub-block posted the head.
+        block_number: u64,
+        /// `IntmaxRollup.postedHeadDigest(block_number)` as the caller read it from L1 at a
+        /// finalized checkpoint. The envelope's head must have exactly this digest.
+        recorded_digest: Bytes32,
+    },
+}
+
+/// What L1 says about the newest signed post of a channel, read at ONE L1 block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PostedHeadObservation {
+    /// `CloseFundingMaterializer.lastPostedBlock(channelId)`: the newest rollup block that
+    /// carries a signed sub-block of the channel (no earlier head can close once it is posted).
+    pub posted_block_number: u64,
+    /// `IntmaxRollup.postedHeadDigest(posted_block_number)`; zero when that block recorded none.
+    pub posted_head_digest: Bytes32,
+    /// `IntmaxRollup.latestFinalizedBlockNumber()`.
+    pub latest_finalized_block_number: u64,
+}
+
+/// The outcome of [`choose_close_head_authentication`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloseHeadAuthenticationChoice {
+    /// The party holds every member signature over the head: prove in signature mode.
+    Signatures,
+    /// The head is the recorded head of a FINALIZED posted block: prove in posted-head mode and
+    /// submit a `CloseIntent` whose `snapshotMediumBlockNumber` is `block_number`.
+    PostedHead { block_number: u64 },
+    /// The head is the recorded head of a posted block that is not finalized yet. Nothing is
+    /// closable right now: the record is unauthenticated calldata until a validity proof covers
+    /// the block, and the predecessor head stopped being backable when the block was posted.
+    /// Wait; the block either finalizes (then `PostedHead`) or is rolled back at the finalize
+    /// deadline (then the predecessor closes again in signature mode).
+    WaitForFinalization {
+        block_number: u64,
+        latest_finalized_block_number: u64,
+    },
+    /// The party lacks member signatures over the head and L1 has no record of it.
+    NotClosable { reason: &'static str },
+}
+
+/// The selection rule of Immunefi #104962 for a party that wants to close on head `head_digest`.
+///
+///   1. It holds all N member signatures over the head: signature mode. (Nothing about the posted
+///      record is needed, and a signature-mode proof never depends on finality.)
+///   2. Otherwise the head must be the one L1 recorded for the channel's newest signed post. Once
+///      that block is finalized: posted-head mode. Before that: wait.
+///   3. Otherwise the party cannot close on this head.
+///
+/// SECURITY: this function authorizes nothing; it only stops a prover from spending minutes on
+/// a proof L1 would refuse. The binding checks are the close circuit's and the Manager's. The
+/// record is keyed by block number only, so `posted_head_digest == head_digest` is also what
+/// ties the observed block to THIS channel's head (the IMCH preimage commits to the channel id):
+/// a `lastPostedBlock` floor that is another channel's block never matches.
+pub fn choose_close_head_authentication(
+    head_digest: Bytes32,
+    holds_all_member_signatures: bool,
+    posted: Option<&PostedHeadObservation>,
+) -> CloseHeadAuthenticationChoice {
+    if holds_all_member_signatures {
+        return CloseHeadAuthenticationChoice::Signatures;
+    }
+    let Some(posted) = posted else {
+        return CloseHeadAuthenticationChoice::NotClosable {
+            reason: "the head lacks member signatures and no posted-head record was observed",
+        };
+    };
+    if head_digest == Bytes32::default()
+        || posted.posted_block_number == 0
+        || posted.posted_head_digest != head_digest
+    {
+        return CloseHeadAuthenticationChoice::NotClosable {
+            reason: "the head lacks member signatures and is not the head recorded for the \
+                     channel's newest signed post",
+        };
+    }
+    if posted.posted_block_number <= posted.latest_finalized_block_number {
+        CloseHeadAuthenticationChoice::PostedHead {
+            block_number: posted.posted_block_number,
+        }
+    } else {
+        CloseHeadAuthenticationChoice::WaitForFinalization {
+            block_number: posted.posted_block_number,
+            latest_finalized_block_number: posted.latest_finalized_block_number,
+        }
+    }
+}
+
 /// Whose authority the envelope's `signed_head` carries.
 #[derive(Clone, Copy, Debug)]
 enum HeadAuthority {
@@ -891,11 +995,69 @@ pub fn wrap_and_export_circuit_mle(
 
 /// Build a close proof and its MLE artifact entirely from public data. This function has no key
 /// parameter by design. Both generated proofs are verified before the bundle is returned.
+///
+/// Signature mode: the envelope's head carries the complete N-of-N.
 pub fn prove_public_close(
     envelope: &PublicCloseBackingEnvelope,
     expected: &PublicCloseExpectations,
 ) -> PublicCloseResult<PublicCloseProofBundle> {
-    let validated = validate_public_backing(envelope, expected)?;
+    prove_public_close_with(envelope, expected, CloseHeadAuthentication::Signatures)
+}
+
+/// [`prove_public_close`] for a head the caller holds WITHOUT its complete N-of-N, namely the
+/// head a pre-sign exit kit was prepared for, once L1 has a finalized record of it (Immunefi
+/// #104962). `recorded_digest` is `IntmaxRollup.postedHeadDigest(block_number)` as the caller
+/// read it from L1 after establishing `block_number <= latestFinalizedBlockNumber`
+/// ([`choose_close_head_authentication`]). The envelope is verified exactly like a pre-sign kit
+/// (pinned Balance verifier data, Balance proof, backing proof), with its head pinned to
+/// `recorded_digest` instead of to a signature set.
+///
+/// The returned bundle's `close_descriptor.snapshot_medium_block_number` is `block_number`; the
+/// submitted `CloseIntent` must carry it, and the Manager admits the proof only while
+/// `isFinalizedPostedHead(block_number, final_channel_state_digest)` holds.
+pub fn prove_public_close_posted_head(
+    envelope: &PublicCloseBackingEnvelope,
+    expected: &PublicCloseExpectations,
+    block_number: u64,
+    recorded_digest: Bytes32,
+) -> PublicCloseResult<PublicCloseProofBundle> {
+    prove_public_close_with(
+        envelope,
+        expected,
+        CloseHeadAuthentication::PostedHead {
+            block_number,
+            recorded_digest,
+        },
+    )
+}
+
+fn prove_public_close_with(
+    envelope: &PublicCloseBackingEnvelope,
+    expected: &PublicCloseExpectations,
+    authentication: CloseHeadAuthentication,
+) -> PublicCloseResult<PublicCloseProofBundle> {
+    let validated = match authentication {
+        CloseHeadAuthentication::Signatures => validate_public_backing(envelope, expected)?,
+        CloseHeadAuthentication::PostedHead {
+            block_number,
+            recorded_digest,
+        } => {
+            if block_number == 0 || recorded_digest == Bytes32::default() {
+                return Err(PublicCloseError::Proving(
+                    "posted-head close needs the nonzero posted block number and the nonzero \
+                     head digest L1 recorded for it"
+                        .into(),
+                ));
+            }
+            validate_public_backing_with(
+                envelope,
+                expected,
+                HeadAuthority::Proposed {
+                    digest: recorded_digest,
+                },
+            )?
+        }
+    };
     let artifact = &envelope.backing;
 
     let backing_public_inputs = validated
@@ -936,17 +1098,35 @@ pub fn prove_public_close(
     )?;
 
     let prover = CloseProver::new(&validated.vd);
-    let witness = prover
-        .build_full_witness_from_signatures(
-            &artifact.channel_record,
-            &artifact.signed_head,
-            &artifact.signed_head.member_signatures,
-            validated.balance_proof,
-        )
-        .map_err(|error| PublicCloseError::Proving(error.to_string()))?;
-    let close_proof = prover
-        .prove(&witness)
-        .map_err(|error| PublicCloseError::Proving(error.to_string()))?;
+    let (witness, close_proof) = match authentication {
+        CloseHeadAuthentication::Signatures => {
+            let witness = prover
+                .build_full_witness_from_signatures(
+                    &artifact.channel_record,
+                    &artifact.signed_head,
+                    &artifact.signed_head.member_signatures,
+                    validated.balance_proof,
+                )
+                .map_err(|error| PublicCloseError::Proving(error.to_string()))?;
+            let close_proof = prover
+                .prove(&witness)
+                .map_err(|error| PublicCloseError::Proving(error.to_string()))?;
+            (witness, close_proof)
+        }
+        CloseHeadAuthentication::PostedHead { block_number, .. } => {
+            let witness = prover
+                .build_full_witness_for_posted_head(
+                    &artifact.channel_record,
+                    &artifact.signed_head,
+                    validated.balance_proof,
+                )
+                .map_err(|error| PublicCloseError::Proving(error.to_string()))?;
+            let close_proof = prover
+                .prove_posted_head(&witness, block_number)
+                .map_err(|error| PublicCloseError::Proving(error.to_string()))?;
+            (witness, close_proof)
+        }
+    };
     let close_vd = prover.close_vd();
 
     let close_proof_bytes = close_proof.to_bytes();
@@ -982,6 +1162,30 @@ pub fn prove_public_close(
         &close_public_inputs[..CHANNEL_CLOSE_PUBLIC_INPUTS_LEN],
     )
     .map_err(|error| PublicCloseError::Proving(format!("parse close PIs: {error:?}")))?;
+    // Immunefi #104962: limbs 65..66 name the statement this proof makes. Never hand back a
+    // proof whose mode is not the one that was asked for, nor a posted-head proof of a head
+    // other than the recorded one.
+    let expected_posted_head_block = match authentication {
+        CloseHeadAuthentication::Signatures => 0,
+        CloseHeadAuthentication::PostedHead { block_number, .. } => block_number,
+    };
+    if close_pis.snapshot_medium_block_number != expected_posted_head_block {
+        return Err(PublicCloseError::Proving(format!(
+            "close proof exposes posted-head block number {} but {expected_posted_head_block} \
+             was requested",
+            close_pis.snapshot_medium_block_number
+        )));
+    }
+    if let CloseHeadAuthentication::PostedHead {
+        recorded_digest, ..
+    } = authentication
+    {
+        if close_pis.final_channel_state_digest != recorded_digest {
+            return Err(PublicCloseError::Proving(
+                "posted-head close proof exposes a head digest other than the recorded one".into(),
+            ));
+        }
+    }
 
     let close_mle_json = prover
         .prove_mle(&close_proof)
@@ -1007,8 +1211,12 @@ pub fn prove_public_close(
         burn_amount: state.channel_fund.amounts[0],
         zkp: Vec::new(),
     };
-    let close_intent = CloseIntent::new(state, &close_tx)
+    let mut close_intent = CloseIntent::new(state, &close_tx)
         .map_err(|error| PublicCloseError::Proving(format!("rebuild close intent: {error:?}")))?;
+    // Immunefi #104962: the canonical intent carries 0 (signature mode). In posted-head mode the
+    // intent the Manager is handed must name the posted block, exactly as the proof's limbs
+    // 65..66 do (`_checkCanonicalCloseMetadata`). The field is not part of the close state id.
+    close_intent.snapshot_medium_block_number = close_pis.snapshot_medium_block_number;
     if close_intent.signing_digest() != close_pis.close_intent_digest {
         return Err(PublicCloseError::Proving(
             "reconstructed public close intent digest differs from the self-verified close proof"
@@ -1076,6 +1284,99 @@ pub fn prove_public_close(
 mod tests {
     use super::*;
     use crate::ethereum_types::u32limb_trait::U32LimbTrait as _;
+
+    fn digest_word(limb: u32) -> Bytes32 {
+        Bytes32::from_u32_slice(&[limb; 8]).expect("digest")
+    }
+
+    /// Immunefi #104962: the close-mode selection rule.
+    #[test]
+    fn close_head_authentication_selection_rule() {
+        let head = digest_word(0xa1);
+        let finalized = PostedHeadObservation {
+            posted_block_number: 9,
+            posted_head_digest: head,
+            latest_finalized_block_number: 9,
+        };
+        let pending = PostedHeadObservation {
+            latest_finalized_block_number: 8,
+            ..finalized
+        };
+
+        // (1) The full signature set always selects signature mode, whatever L1 recorded.
+        for posted in [None, Some(&finalized), Some(&pending)] {
+            assert_eq!(
+                choose_close_head_authentication(head, true, posted),
+                CloseHeadAuthenticationChoice::Signatures
+            );
+        }
+
+        // (2) Without it: posted-head mode, but only once the posted block is finalized.
+        assert_eq!(
+            choose_close_head_authentication(head, false, Some(&finalized)),
+            CloseHeadAuthenticationChoice::PostedHead { block_number: 9 }
+        );
+        assert_eq!(
+            choose_close_head_authentication(head, false, Some(&pending)),
+            CloseHeadAuthenticationChoice::WaitForFinalization {
+                block_number: 9,
+                latest_finalized_block_number: 8
+            }
+        );
+        // Finalized far past the post is still posted-head mode.
+        assert_eq!(
+            choose_close_head_authentication(
+                head,
+                false,
+                Some(&PostedHeadObservation {
+                    latest_finalized_block_number: 40,
+                    ..finalized
+                })
+            ),
+            CloseHeadAuthenticationChoice::PostedHead { block_number: 9 }
+        );
+
+        // (3) Nothing recorded, another head recorded, no record at all, or a zero digest:
+        // not closable by this party. A zero record never matches (zero = "no record").
+        let not_closable =
+            |choice| matches!(choice, CloseHeadAuthenticationChoice::NotClosable { .. });
+        assert!(not_closable(choose_close_head_authentication(
+            head, false, None
+        )));
+        assert!(not_closable(choose_close_head_authentication(
+            head,
+            false,
+            Some(&PostedHeadObservation {
+                posted_head_digest: digest_word(0xb2),
+                ..finalized
+            })
+        )));
+        assert!(not_closable(choose_close_head_authentication(
+            head,
+            false,
+            Some(&PostedHeadObservation {
+                posted_head_digest: Bytes32::default(),
+                ..finalized
+            })
+        )));
+        assert!(not_closable(choose_close_head_authentication(
+            Bytes32::default(),
+            false,
+            Some(&PostedHeadObservation {
+                posted_head_digest: Bytes32::default(),
+                ..finalized
+            })
+        )));
+        assert!(not_closable(choose_close_head_authentication(
+            head,
+            false,
+            Some(&PostedHeadObservation {
+                posted_block_number: 0,
+                latest_finalized_block_number: 0,
+                ..finalized
+            })
+        )));
+    }
 
     fn channel(id: u64) -> ChannelId {
         ChannelId::new(id).expect("valid channel")

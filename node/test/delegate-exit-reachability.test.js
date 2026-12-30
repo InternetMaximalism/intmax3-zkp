@@ -293,3 +293,33 @@ test('cosigner exposes close/claim and proxies only a closed configured manager 
   });
   assert.equal(wrongManager.status, 400);
 });
+
+// ── hunt-3 H6-07: L1 authenticates the deployment-time participant PREFIX ───────────────────────
+test('H6-07: after a post-deployment join the path is built over the Manager\'s registered prefix', async () => {
+  const { deploymentPrefixProof } = require('../delegate/branches/exit');
+  const deployed = buildParticipantCloseProof(snapshot(), 2, RECIPIENTS[2]); // what the Manager stores
+  // One more delegate joins after deployment: the signed head now holds four participants.
+  const joined = snapshot();
+  joined.record = { memberCount: 2, delegateCount: 2, memberPkGs: [...PK_GS, `0x${'44'.repeat(32)}`] };
+  joined.state.balanceState = { memberCount: 2, delegateCount: 2, recipients: [...RECIPIENTS, '0x4444444444444444444444444444444444444444'] };
+  const live = buildParticipantCloseProof(joined, 2, RECIPIENTS[2]);
+  assert.notEqual(live.participantRoot, deployed.participantRoot, 'the live tree is not what L1 stores');
+  const prefix = buildParticipantCloseProof(joined, 2, RECIPIENTS[2], 3);
+  assert.equal(prefix.participantRoot, deployed.participantRoot);
+  assert.equal(prefix.activeParticipantCount, 3);
+  assert.deepEqual(prefix.siblings, deployed.siblings);
+  assert.equal(recomputeRoot(prefix), deployed.participantRoot);
+  // Exactly L1's rule: a slot outside the registered prefix has no path; nothing above the head.
+  assert.throws(() => buildParticipantCloseProof(joined, 3, '0x4444444444444444444444444444444444444444', 3), /outside active participant prefix 3/);
+  assert.throws(() => buildParticipantCloseProof(joined, 2, RECIPIENTS[2], 5), /registers 5 participants, the signed head holds 4/);
+  // The exit path asks the Manager once and rebuilds from the retained signed snapshot.
+  const ctx = (count) => ({ slot: 2, recipient: RECIPIENTS[2], ch: { manager: '0x' + '0a'.repeat(20) },
+    participantCloser: { deployedParticipantCount: async () => count },
+    snapshotVault: { load: (digest) => (digest === joined.state.digest ? joined : null) } });
+  const rebuilt = await deploymentPrefixProof(ctx(3), live);
+  assert.equal(rebuilt.participantRoot, deployed.participantRoot);
+  assert.equal(rebuilt.stateDigest, live.stateDigest);
+  assert.equal(await deploymentPrefixProof(ctx(4), live), live, 'no join since deployment: unchanged');
+  await assert.rejects(deploymentPrefixProof({ ...ctx(3), slot: 3, recipient: '0x4444444444444444444444444444444444444444' },
+    buildParticipantCloseProof(joined, 3, '0x4444444444444444444444444444444444444444')), /outside active participant prefix/);
+});

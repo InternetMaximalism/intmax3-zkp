@@ -16,6 +16,10 @@ minimal fixes, the regenerated wire-v3 fixture cohort, the wallet-core snapshot/
 Their historical sections remain history. This document does not describe the Lean models or the
 audit reports; see [lean-current-safety.md](audit/lean-current-safety.md) for that scope.
 
+**What belongs here:** the design as the code implements it, and dated records of design changes.
+No to-do items, open questions, work-in-progress notes, test-run logs, review status or decisions
+not to change something; those belong in the issue tracker, the PR or the audit documents.
+
 **How to read:** Chapter 1 (Overview) uses plain words and avoids type and function names. Every
 Overview line has an id (`N..` network, `C..` channels, `G..` deposit/close game). Chapter 2 (Detail)
 introduces the concrete names and cites the Overview lines it realises as `→ N12` etc. Source
@@ -158,9 +162,10 @@ citations are `path:line` in the tree named above; line numbers drift with later
 - **C14** Before any signature that moves assets is released, the signer must hold a prepared *exit
   kit* for exactly that successor (see G-lines): a head without an exit kit is "kit-pending" and
   blocks further in-channel signatures until the kit is installed. No signature waits for
-  Ethereum: a successor is final for the channel once the sig-cluster has signed it. The block
-  producer posts the block of every debit, burn or deposit import right away, so its head's backing
-  finalizes and a close can use it (G16).
+  Ethereum: a successor is final for the channel once the sig-cluster has signed it. The one
+  exception is the destination's import of an inter-channel payment (C18), which is signed only
+  once the sending channel's block is posted. The block producer posts the block of every debit,
+  burn or deposit import right away, so its head's backing finalizes and a close can use it (G16).
 - **C15** *Inter-channel payment:* the sending channel debits the sender's ciphertext and its fund
   vector, builds one base-layer transfer to the destination channel, and signs a state whose H2 is
   the root of the one-transaction tree. Authorizing the payment and agreeing to the debit are one
@@ -175,9 +180,21 @@ citations are `path:line` in the tree named above; line numbers drift with later
   "unapplied incoming" leaf to its settled-transaction tree and raises its fund vector and an
   "unallocated incoming" counter; *bundle apply* swaps that leaf for the plain hash, credits the
   recipient's ciphertext and lowers the counter. Both steps are signed by the destination's
-  sig-cluster.
-- **C19** Both channels' new states are written to a two-phase journal before either channel's head
-  is replaced; recovery rolls the journal forward and never signs a second version of the transfer.
+  sig-cluster, and only after the payment's block is posted on Ethereum: each destination signer
+  reads the rollup itself and signs when the head recorded for that block (`postedHeadDigest`) is
+  the sending channel's signed debit head, that head is N-of-N signed by the sig-cluster the
+  rollup registered for the sending channel, and its exit kit is anchored and funded. Until then
+  the payment changes nothing in the destination: no head, no ledger entry, no kit-pending state.
+  The destination keeps signing its own traffic and imports the payment later on whatever head it
+  then has. The payee holds the sender's N-of-N signed debit meanwhile; if the destination closes
+  before importing, the late-incoming lane pays it (G-lines).
+- **C19** The two channels commit separately. The sending channel writes its debit to a
+  roll-forward journal before its head is replaced, together with a *pending credit* for the
+  destination (the signed debit head, the sending channel's record, the transfer and the debit's
+  exit kit). The destination treats that pending credit as untrusted input and re-verifies all of
+  it when it imports; its own two states go through its own journal. Recovery rolls each journal
+  forward and never signs a second version; a replay ledger on each side refuses a second debit
+  or a second credit of the same transfer.
 - **C20** A channel can hold up to 10 tokens; the registry is append-only and every base-layer token
   index maps to exactly one local slot. Amounts of different tokens are never added together.
 - **C21** Delegates join at any time through a cosigner-signed state that appends a balance row;
@@ -283,8 +300,10 @@ citations are `path:line` in the tree named above; line numbers drift with later
   retained exit kit are enough; only gas and an Ethereum transaction signer are needed to publish.
 - **G18** The old cooperative close-funding path, the special-close penalty game and the late
   outgoing-debit correction are retired entry points that always revert.
-- **G19** A validity candidate that still contains a sub-block of a frozen or exited channel is
-  refused by the block producer before any Ethereum transaction, with a readable error.
+- **G19** A validity candidate that contains a sub-block Ethereum would refuse now (an exited
+  channel, or a frozen channel whose post window is over) is refused by the block producer before
+  any Ethereum transaction, with a readable error. A sub-block of a frozen channel inside its post
+  window is posted, and a close that such a post overtakes cannot finalize.
 - **G20** Devnet exceptions (chain 31337) shorten the challenge period and allow unguarded posting;
   they are not available on public chains.
 - **G21** When a co-signer approves a deposit import it rebuilds the whole import head from its own
@@ -352,23 +371,29 @@ sequenceDiagram
 ```mermaid
 sequenceDiagram
   participant A as Channel A (sender)
-  participant J as 2PC journal
+  participant J as Roll-forward journals
   participant P as Block producer
   participant L1 as Ethereum
   participant B as Channel B (receiver)
   A->>A: debit proof (deltas encrypt amount), base transfer, H2 = tx root
   A->>A: prepare exit kit for the debit head
   A->>A: N-of-N sign debit head
-  B->>B: verify A's debit, build fund-import + bundle-apply states
-  B->>B: N-of-N sign both (credit-only, kit-pending)
-  A->>J: PREPARED (both post-states, fsync)
+  A->>B: read B's head, check that B could import (nothing of B is signed or written)
+  A->>J: PREPARED (A's post-state + pending credit for B, fsync)
   J->>A: replace head A
-  J->>B: replace head B
+  J->>B: hand over the pending credit (untrusted)
   J->>J: COMMITTED
   A->>P: signed sub-block (tx root)
-  P->>L1: later: post block + validity proof, finalize
   A->>A: live settle, install exit kit
+  Note over A: A is done and keeps signing
+  Note over B: B keeps signing its own traffic, the credit is pending
+  P->>L1: post block (postedHeadDigest[n] = A's debit head)
+  B->>L1: read postedHeadDigest(n), blockNumber, A's registered sig-cluster
+  B->>B: re-verify the pending credit from scratch on B's current head
+  B->>B: N-of-N sign fund-import + bundle-apply (credit-only, kit-pending)
+  B->>J: PREPARED (B's post-state, fsync), replace head B, COMMITTED
   B->>B: receive via balance proof, install exit kit
+  P->>L1: later: validity proof, finalize
 ```
 
 #### Deposit into a channel → G01–G03
@@ -562,8 +587,10 @@ the producer head and exports `posting_artifact` / `finalize_artifact`; the keyl
 its cursor only after an L1 acknowledgement (`acknowledge_candidate_from_l1`). The block producer's
 `public_validity_publisher` signs exactly `postBlockAndSubmitGuarded`, `attestProofData`,
 `finalize` (`src/public_validity_publisher.rs:1-7, 67-70`) → N06, N11, N12. Before the post, the
-block producer's publish step (`api/lib/wallet-l1.js:110-133`) refuses a candidate containing a sub-block of a
-frozen or exited bound channel with `VALIDITY_CANDIDATE_CONTAINS_FROZEN_CHANNEL_BLOCK` → G19.
+block producer's publish step (`api/lib/wallet-l1.js:110-133`) refuses a candidate containing a sub-block that L1
+would refuse now: `VALIDITY_CANDIDATE_CONTAINS_EXITED_CHANNEL_BLOCK` for an exited bound channel, and
+`VALIDITY_CANDIDATE_CONTAINS_FROZEN_CHANNEL_BLOCK` for a frozen one whose post window
+(`frozenPostDeadline`) is over. A frozen channel inside its post window is posted → G19.
 
 **Constants** (`src/constants.rs`): block number u63 (`:13`), channel id 32 bits (`:16`), token
 index 32 bits (`:2`); deposit tree 63, send/nullifier/asset trees 32 (`:15-38`);
@@ -602,8 +629,32 @@ the genesis-only cosigner signing path checked the own digest) → C01, C24.
 **`ChannelState` signing digest (IMCH)** commits: channel id, `epoch`, `small_block_number`,
 `close_freeze_nonce`, the fund vector `channel_fund.amounts: [U256; 10]` (aligned to the registry,
 never summed across tokens, `channel.rs:489-499`), `intmax_state_root`, H1, the nullifier root,
-`unallocated_confirmed_incoming`, `prev_digest`, `h2_tag`, `state_version` (`channel.rs:623-647`)
-→ C03, C05. `h2_tag` (**H2**) is zero for an in-channel update and the channel's own 1-leaf
+`unallocated_confirmed_incoming`, `prev_digest`, `h2_tag`, `state_version` and, as its last eight
+limbs, the **deployment digest** `deployment` (`ChannelState::signing_digest` / `imch_digest`,
+`src/common/channel.rs`; 147 u32 limbs, 588 bytes, five keccak blocks) → C03, C05.
+
+**Deployment digest (IMDP).** `D = keccak256("IMDP" ‖ uint256(chainId) ‖ address(rollupOrZero))`
+(56 bytes), with `rollupOrZero = address(0)` on chain 31337 and the `IntmaxRollup` address on
+every other chain (`deployment_digest` in `src/common/channel.rs`, `DeploymentDigest.ofRollup` in
+`contracts/src/DeploymentDigest.sol`; one shared golden vector). A channel's genesis sets
+`deployment = D`, every successor copies it, every transition verifier refuses a change, and every
+signer refuses a state whose word is zero or is not its own deployment's (the CLI's
+`ledgered_state_signature_with`, the wasm wallet's `wallet_sign_state` / `wallet_cosign`). An
+N-of-N signature therefore names one deployment, and L1 compares the word with its own immutable
+digest on every lane that accepts a signed head:
+
+| lane | where the word is exposed | who compares |
+| --- | --- | --- |
+| validity (`update_channel_tree`) | posted-head seal `keccak("IMPH" ‖ blockHash ‖ headDigest ‖ D)` (100 bytes, one block); no public input | `IntmaxRollup._sealPostedHead` seals with its own `deploymentDigest`; `finalize` needs equal chains |
+| close | close public inputs 103..111 (111 limbs) | `ChannelSettlementVerifier._expectedCloseLimbs`, word injected by the Manager |
+| cancel-close | cancel public inputs 29..37 (37 limbs) | `ChannelSettlementVerifier._expectedCancelCloseLimbs`, word injected by the Manager |
+| signed-head late claim | signed-head public inputs 17..25 (25 limbs), copied to late-incoming limbs 67..75 (75 limbs, statement version 3); zero in closed-head mode | `CloseFundingMaterializer._requireLateRecipientHead` |
+
+In each circuit the exposed limbs are the same wires that end the IMCH keccak preimage, so the
+exposed word is the one the members signed. On chain 31337 every deployment shares one `D`
+(fixtures and forge tests do not depend on a deploy address); it is not a public network. The
+inter-channel credit gate (`wallet_core::verify_inter_channel_credit_transition`) additionally
+requires the source head and the destination head to name the same `D`. `h2_tag` (**H2**) is zero for an in-channel update and the channel's own 1-leaf
 `tx_tree_root` for an inter-channel send (`:592-598`); a zero root is refused on that path
 (`src/circuits/channel/state_update_verifier.rs:660-670`) → C03, C15. Every transition checks
 `epoch = prev.epoch + 1` and `prev_digest = prev.digest` (`state_update_verifier.rs:1485-1493`)
@@ -680,14 +731,55 @@ Decryption alone never gave this: a delta encrypted with randomness `r = 0` decr
 amount under every slot key, which is also why the receive-side verifiers now refuse such deltas
 (`RegevCiphertext::reject_key_independent`) → C18, G13.
 
-**Two-phase commit.** `cosign-inter-transfer` signs A's `InterChannelDebit` and B's
-`InterChannelFundImport` + `InterChannelBundleApply` in one process after checking spent and replay
-ledgers (`channel_member.rs:12006, ~12092-12185`); both post-states are fsynced into the
-`.inter-transfer-journal` PREPARED record before either head is replaced, recovery is an idempotent
-roll-forward (`:1501-1522, 2578-2600`), and the signing member runs `recover-inter-transfers` before
-signing anew (`api/lib/inter-channel-send.js:161`) → C19. The sequence in `api/lib/inter-channel-send.js`
-is: journal commit → `producer.postInterChannel` → live settle A → `installHeadExitKit(A)` → live
-receive B → `installHeadExitKit(B)` (`:237-267`) → C17.
+**Two phases.** `cosign-inter-transfer` (run by the sending channel) signs A's
+`InterChannelDebit` after checking the spent ledger, validates B's credit in memory against B's
+current head (`inter_credit::build_checked_inter_credit`: capacity, `verify_inter_channel_credit_transition`,
+conservation, credit-safety bounds) and checks A's own registration and debit kit the way B will,
+so a payment B would refuse never debits A. It commits A alone through a single-leg journal
+(`.inter-transfer-journal/<tx>.debit.json`, `inter_credit::commit_source_debit`) whose roll-forward
+also writes the pending credit `ch<B>/pending_inter_credits/<tx>.json`. `cosign-inter-credit` (run by
+the destination, at any later time) reads that file as untrusted input, reads the rollup
+(`CastExitKitL1View::credit_source_posted_read`, `registered_member_set_commitment`), verifies and
+anchors A's debit kit under B's own context (`verified_source_debit_kit_receipt`), rebuilds the
+credit on B's current head and signs `InterChannelFundImport` + `InterChannelBundleApply` only
+through `admit_credit_source` → `wallet_core::verify_inter_channel_credit_source_evidence` +
+`verify_inter_channel_credit_source_final`; it commits B through its own single-leg journal
+(`<tx>.credit.json`) and is a no-op when B's replay ledger already holds the transfer. It exits
+with status 3, having written nothing, while the import condition below does not hold or the
+rollup cannot be read (the JSON line names the cause: `source_not_posted`, `source_not_final`,
+`l1_unreadable`).
+
+**Import condition: subjective finality.** The destination's sig-cluster imports a credit when
+the source block is final for its own signer: (1) the block is posted on L1 and the rollup records
+the source debit head for it (`postedHeadDigest`), and (2) the signer has verified off-chain the
+posted validity proof of the submission that contains the block and of every earlier submission
+that is not finalized yet; a block the rollup has already finalized needs no proof. The destination
+does not wait for the on-chain execution of `finalize`. "Verified" is what `finalize` will check,
+replayed in posting order from the finalized state: the proof bytes are the ones the post committed
+to (the Proof-DA commitment recomputed from their blob hashes), the rollup's pinned validity
+verifier accepts them (run as a read-only call, no transaction) and returns the hash of public
+inputs that chain from the previous state to the submission's recorded state root, batch end and
+block hash chain. Posted alone is not enough: a posted batch that is never finalized is removed at
+the finalize deadline together with every batch after it, at no cost to the block producer, so an
+earlier unfinalized submission without a verified proof also refuses the import. What a verified
+proof leaves open is liveness only: anyone holding the bytes can attest and finalize, and a
+submission within 300 L1 blocks of its deadline is treated as not final
+(`wallet_core::verify_inter_channel_credit_source_final`,
+`inter_credit::read_credit_source_finality`).
+A two-channel journal written by a build before 2026-12-18 is still rolled forward
+(`roll_forward_inter_transfer_commit`) → C18, C19. The sequence in `api/lib/inter-channel-send.js`
+is: A's journal commit → `producer.postInterChannel` → live settle A → `installHeadExitKit(A)` →
+publication of the block → (the send returns) → `completePendingInterCredits(B)`: `cosign-inter-credit`,
+then live receive B and `installHeadExitKit(B)` through B's own recovery path → C17.
+Three rules this split needs, each found by the 2026-12-18 public-chain rehearsal:
+(1) operator keys are derived per (chain id, Rollup, channel id), so the in-memory validation of
+B inside A's process derives B's keys from B's own record, in a scope that signs nothing
+(`with_sibling_key_derivation`); (2) an import attempt that finds the block not posted starts
+A's publication again when A is served from the same working tree (`ensureSourcePublication`):
+the publication started at the debit can fail or die with a restart, and the credit would
+otherwise wait for good; (3) the import is a block-free journal entry on top of a head that is
+already finalized, so a burn payout is anchored by ROOT, not by journal generation
+(`finalized_root_at` / `candidate_root_ends_at` in `src/bin/block_producer_service.rs`).
 
 **Burn.** `build_burn_send` (`wallet_core.rs:3168-3192, 2938-2949`) is an inter-channel send to
 `BURN_CHANNEL_ID` with a padding Regev key as phantom receiver and an `ADDRESS_TAG` recipient;
@@ -854,8 +946,9 @@ atomically (`:1080-1094`; `CloseFundingMaterializer.sol:298-310`) → G06.
 GRACE_BEFORE_PROCESS_SECS (600)` (`:565, 1164-1182`), current freeze nonce, horizon fixed at
 `now + 2 × challengePeriod`. `CHALLENGE_PERIOD_SECS = 86 400` (floor; `:197, 580`),
 `MIN_CLOSE_RESPONSE_SECS = 3 600` (`:617`). Deadline = min(now + challengePeriod, horizon), floored
-at now + minResponse and capped at horizon + minResponse (`:1236-1251`). The close proof (103 limbs,
-`ChannelSettlementVerifier.sol:40`) is bound to the member-set commitment, `member_count` (limb 93,
+at now + minResponse and capped at horizon + minResponse (`:1236-1251`). The close proof (111 limbs,
+`ChannelSettlementVerifier.sol`; limbs 103..110 are the deployment digest, see §IMCH) is bound to
+the member-set commitment, `member_count` (limb 93,
 exact) and the delegate floor (limb 94) (`:1866-1901`); limbs 95..102 (IMTF) must have an attested
 backing (`requireSignedHeadBacking`, `:1836-1841`) whose processed-send block is ≥ `lastPostedBlock`
 (`CloseFundingMaterializer.sol` after `8acbe309`) → G07, G12. Metadata must be canonical:
@@ -865,7 +958,8 @@ backing (`requireSignedHeadBacking`, `:1836-1841`) whose processed-send block is
 
 **Challenge.** A replacement must land by the deadline and by horizon + minResponse, carry the
 current freeze nonce and be strictly newer in `(epoch, stateVersion)` (`:1113-1163, 1912-1915`)
-→ G08. **Cancel** needs a cancel proof (29 limbs) for a revived version above the pending one and
+→ G08. **Cancel** needs a cancel proof (37 limbs; limbs 29..36 are the revived head's deployment
+digest, which must be this deployment's) for a revived version above the pending one and
 above `highestCancelledRevivedStateVersion` (`:1291-1369`); it restores Active, clears the pending
 close, decrements the freeze nonce by one and unfreezes the materializer (`:1373-1451`); it never
 lowers `closeRequestGeneration` or the revived-version floor (`:1373-1378`) → G09.
@@ -891,9 +985,18 @@ nullifier (`:1652-1660`) → G13, G14. `pullChannelTokenFunds(token)`: Closed an
 exactly `cap − received`, reverts on any balance-delta mismatch, token 0 native (`:1689-1727`) → G15.
 `claimWithdrawalCredit(bytes32)` pays one record to `msg.sender == payout.recipient`, capped by
 `receivedChannelFunds`, deleting the record before the transfer (`:1733-1771`) → G13.
+**Who builds the claim proof.** The claim circuit is a recursive circuit and is proved natively
+(peak above 30 GB); a participant whose keys live in a browser or WASM wallet hands the proof to
+any prover it chooses (`claim_delegation`). It gives the prover its slot's row and Merkle path in
+the closed state and the slot's lattice key pair; the prover returns the public proof and the
+participant checks it against the finalized close and submits it. The prover learns that slot's
+amounts wherever that lattice key is used. It cannot redirect the payout: the proof opens the
+signed leaf and pays its exit address (G13), and the signing key is not shared.
 `submitPostCloseClaim` (58 limbs, version 2): IMCK nullifier from (closeId, incomingTx, receiverPkG),
 proof against H1 and the accumulator root, same cap (`:503, 1618-1641`) → G14.
-`claimLateIncoming(manager, proof)` on the materializer (59 limbs, limb 58 = 1): closeId, H1, cursor
+`claimLateIncoming(manager, proof)` on the materializer (75 limbs, statement version 3 at limb 66;
+limbs 58..65 are the member-set commitment of the signed head the recipient binding opens and
+limbs 67..74 that head's deployment digest, all zero for a closed-head claim): closeId, H1, cursor
 commitment at limbs 17..25, finalized root at 33..41, anchor window, unused per-channel nullifier,
 registered token, nonzero recipient and amount; it advances the cursor to limbs 25..33, credits
 rollup escrow and calls `creditLateIncoming` with an **IMLC** claim key
@@ -930,6 +1033,14 @@ manager and freeze nonce passes (`node/delegate/participant-close.js:413-425`) �
 | a materialized fund vector is the proof-attested one | IMTF recompute in `_materialize` (§2.6) | G07 |
 | no intermediate signed deposit head | single `L1DepositImport` head (§2.3) | G02 |
 | the newest backable head is the one closed | `close` head fallback (§2.5) | G16 |
+
+**Trust in the sig-cluster as a whole.** The design trusts the sig-cluster of a channel when all
+of its co-signers act together: N-of-N signatures are final, and all co-signers together can sign
+any state of their channel, including any cell of any slot. An attack that needs every co-signer
+of the victim's own channel to collude and sign is a very low priority attack. The design does not
+add mechanism against it; it defends against any proper subset of the co-signers, delegates, block
+producers, depositors and anyone else, and against the whole sig-cluster of one channel acting on
+users of another channel, the rollup or escrow outside that channel's own funds.
 
 ### 2.8 Open items carried from the fixes (owner decisions)
 
@@ -1244,6 +1355,157 @@ roles (sig-cluster signers, delegates, the block producer, depositors, anyone).
   mock verifier); the prepare route's adoption against a chain; any public-chain or browser run of
   the removed wait. A late refund still needs a finalized block after the deposit, so it depends on
   the block producer posting (unchanged by this change).
+
+### 2.13 Changes of 2026-12-18 (a destination imports an inter-channel payment after the post)
+
+Owner decision of 2026-12-18: the destination channel's import signatures
+(`InterChannelFundImport`, `InterChannelBundleApply`) are released only once the destination's
+signer reads on Ethereum that the sending channel's sub-block is posted. This is the one exception
+to §2.12's "no signature waits for the block producer's post". Everything else stays immediate:
+the sending channel's debit signature, in-channel sends, deposit imports, burns. No circuit, signed
+digest or proof fixture changes.
+
+- **Why.** Before, the destination signed the import while the sending channel's block existed
+  only in the block producer's journal. If that block was never posted, every destination head from
+  the import on could not be backed and everything signed on top of it rolled back at close, while
+  the sending channel kept its funds. Now a payment whose block is not on Ethereum changes nothing
+  in the destination: there is no kit-pending head, no halt and nothing to roll back.
+- **Rule** (in the signing gate, `admit_credit_source` in `src/bin/channel_member.rs`; the pure
+  checks are `wallet_core::verify_inter_channel_credit_source_evidence` and
+  `verify_inter_channel_credit_source_posted`). A destination signer signs the import for the
+  sending channel's head `a` only if, by its own reads at signing time and without waiting:
+  the transition verifies (`verify_inter_channel_credit_transition`: `a` is N-of-N signed under the
+  presented record, the proof and the transaction inclusion hold, the recipient is bound); the
+  replay ledger does not hold the transfer; `channelMemberSetCommitment(A)` is nonzero and commits
+  to the presented record; A's debit kit verifies under the destination's own chain, rollup and
+  Balance verifier, is anchored by the destination's signer and processed the debit at its anchor
+  block; and `postedHeadDigest(n) == a.digest` with `n <= blockNumber()`, where `n` is the block
+  named for the debit (untrusted; the equality is the check). Any failed read refuses. A refusal
+  leaves no trace, so the same payment is presented again later.
+- **"Posted", not "finalized".** `postedHeadDigest` is block-producer calldata until its batch is
+  finalized, which is why the N-of-N check under the registered sig-cluster stays mandatory. What
+  remains open: a block that is posted and later removed because its batch never finalizes. That
+  is a block producer fault (it forfeits the posting bond), not something a sending sig-cluster can
+  cause alone; a destination that imported in that window is in the pre-2026-12-18 situation for
+  that one payment and closes on its pre-import head.
+- **Forged pending credit.** The single-command form guaranteed that the destination only ever saw
+  a debit head its own process had just produced. The pending credit is a file anyone could write.
+  It gives nothing: a head signed by keys other than the registered sig-cluster fails either the
+  signature check (registered record presented) or the registration check (own record presented);
+  a head the registered sig-cluster did sign is a real debit of that channel, importable once and
+  only when its block is posted.
+- **What it costs.** An inter-channel payment is spendable by the payee after the block is posted
+  (one publication of the block producer, minutes on a public chain) instead of at once; the payer's
+  debit is immediate as before. The sending channel is free as soon as its debit is committed and
+  admitted; the destination is never held.
+- **Not verified**: see the change's report; no run against a chain was made for this change.
+
+### 2.14 Changes of 2026-12-16 → 2026-12-21 (Immunefi findings and four internal re-hunts)
+
+Six commits (`de03edf9`, `7a588e2c`, `4fbaf4b2`, `5eb06321`, `d650297f`, `c04866fd`). The
+sections above already describe the resulting design where it changed (§IMCH and IMDP in §2.2, the
+subjective-finality import in §2.3); this section is the change record. Every circuit identity
+changed at least once: Rollup, Manager and materializer are redeployed together, and no channel or
+signed state made before `4fbaf4b2` is valid after it.
+
+Owner decisions taken in this period: the deposit fee is adjustable with a default of
+0.001 ether; signed states are bound to their deployment even at the cost of circuit changes; the
+inter-channel import condition is **subjective finality** (posted on Ethereum and the posted
+validity proof verified off-chain by the destination's members; no wait for the on-chain
+`finalize`), which replaces the "posted" rule of §2.13; a wallet-held slot claims through a
+delegated native prover (no Plonky2 proving in a browser).
+
+- **Deployment digest (IMDP).** `D = keccak256("IMDP" ‖ chainId ‖ rollup)` is the last eight limbs
+  of the IMCH preimage (139 → 147 limbs, still five keccak blocks). The posted-head seal carries
+  `D` (68 → 100 bytes); Close 103 → 111, cancel-close 29 → 37, signed-head 17 → 25 and
+  late-incoming 67 → 75 public inputs; the Manager and the materializer inject their own digest.
+  Signers, the block producer and the wasm wallet refuse a state whose word is zero or foreign.
+  Circuit degrees are unchanged.
+- **Inter-channel payment is two commands.** `cosign-inter-transfer` signs and commits the source
+  debit and leaves a pending-credit package; `cosign-inter-credit` signs the destination's import.
+  The package is untrusted and re-verified against the source's registration, its N-of-N
+  signatures and its anchored exit kit. The import is signed only when every finalizable chain of
+  posted proofs below the source block leads to it (`verify_inter_channel_credit_source_final`); a
+  finalizable side branch below the source block refuses the import.
+- **Exit kit anchoring.** A signer accepts an exit kit only when its root is finalized on Ethereum
+  or is in the block producer journal the signer replayed itself, and signs a debit only on a kit
+  that processed exactly up to the debit's block. The gates compare the whole verifier data, not
+  the circuit digest alone.
+- **Close game.** `cancel-close` rebuilds the pending close from `getPendingClose()`, so a member
+  cancels a close it did not submit. Posts for a frozen channel are accepted until
+  `frozenPostDeadline`; a close is finalized only against a backing that has processed every
+  posted block of the channel (`CloseBackingNotCurrent`); a stale pending close can be replaced;
+  the block producer does not stop on a sibling channel's freeze. `submitCloseIntent` refuses an
+  Active channel with no pending close before verifying the proof. One cancel per close, a minimum
+  cancel delay and a thaw after a cancel (from the Immunefi fixes).
+- **Posting bond.** A submission that stays first in line past the finalize deadline is removed
+  without a proof and forfeits `baseStake + postStake`; a removal without a proven fraud takes the
+  first submission in line only (`TimedOutNotFirstInLine`).
+- **Deposits.** Zero and above-u64 amounts are refused. A deposit pays the non-refundable
+  `depositFee` (storage, `setDepositFee` by the deployer, capped at `MAX_DEPOSIT_FEE` = 1 ether).
+  Deposits stay closed off the dev chain until the exit satellite is installed;
+  `bindManager` requires a canonical head only when the rollup already holds a deposit. The
+  deposit sequencer journals every deposit of one run in a single block producer block, whichever
+  channel it is for, and imports each channel leaf in deposit-index order; at most
+  `DEPOSIT_MAX_UNFINALIZED_BLOCKS` (default 4) deposit blocks stay unfinalized.
+- **Payout.** `withdrawToken` and the Manager's token payout also require the paying contract's own
+  balance to fall by exactly the amount, so a token that surcharges the sender reverts.
+- **Delegated claim.** The claim circuit does not fit a wasm32 wallet. The wallet exports a claim
+  delegation (its slot view of the closed state and the slot's Regev key pair), a native prover
+  returns the public artifact (`channel_member prove-claim-delegation`), and the wallet checks the
+  artifact against its own statement and submits it. The prover can read that slot's amounts; the
+  payout stays bound to the signed exit address. One job per slot and token, bounded queue, the key
+  reaches the prover on stdin and is never written to disk.
+- **Native verifiers and gates.** L1 deposit import keeps the fund's channel id and
+  `intmax_state_root` and requires an active depositor slot; amount relations compare before they
+  add; a ciphertext coefficient ≥ q is refused with an error; in-channel sends screen `enc_amount`
+  for key independence; a delegate join never inherits the previous head's `h2_tag`.
+- **Dependencies.** `vendor/plonky2_keccak-2507786` (CTL challenges absorb every looking value,
+  booleanity of the bit columns), `vendor/whir-3db5dec` and the `polygon-plonky2` submodule at
+  `9ce4cf34` (round constraint weights `[x, x², …]`); the unused `not-constrain-keccak` feature
+  and the direct Plonky3 0.4.2 dependency are removed.
+
+### 2.15 Changes of 2026-12-22 (native verifier bindings, append-only nullifiers)
+
+Two Plonky2 receive circuits and the Regev AIRs changed, so the fixture cohort is regenerated and
+the wallet WASM, every binary and the contracts are deployed together.
+
+- **Nullifier insertion is append-only** (#108458, #108560, #106917;
+  `src/utils/trees/indexed_merkle_tree/insertion.rs`). `IndexedInsertionProof` additionally opens
+  the leaf hash at `index − 1` under the previous root and requires it non-empty; the sentinel at
+  index 0 is the base case, and `index = 0` has no valid `index − 1`. Native `get_new_root` and the
+  circuit agree. `ReceiveTransferCircuit` 12,804 → 12,838 gates and `ReceiveDepositCircuit`
+  4,740 → 4,775 gates, both still 2^16; the distinctness chains of the close circuits use
+  `conditional_get_new_root` and are unchanged. `IncrementalMerkleTree::update` returns an error
+  for an index beyond the leaves instead of panicking.
+- **u64 range in the decrypted AIRs** (#107738; `src/regev/transfer_stark.rs`). Two main columns (a
+  row counter and a selector that may flip only on the transition 63 → 64) and `sel · m = 0` on
+  every plaintext column (`m_before`, `m_after`, each delta); the refresh AIR has the same
+  constraint. Trace width 75 → 77 (send) and 85 → 87 (update), constraint degree 3, proof size
+  +66 and +379 bytes, prove time within run-to-run spread (native). A slot above u64 was already
+  unspendable by the honest prover; `ChannelCreditBounds::opening` now bounds the initial cells too:
+  every genesis cell is opened, a joined slot is the canonical zero, and a genesis is signed only
+  with the empty settled-tx accumulator root.
+- **The native transition verifiers check what only the co-signer gate checked**
+  (`src/circuits/channel/state_update_verifier.rs`; the wallet gate calls the same functions).
+  Send: the sender hash signature under the registered `pk_b` (#108195, #108005), the canonical
+  binding of `tx_tree_root` for a one-leaf block or the aggregate manifest for a window (#107891,
+  #108128). Fund import and receiver bundle: the source channel's N-of-N signed head, its
+  deployment, the `TxV2` inclusion (`verify_source_debit`, #107892), the sender key, the post-debit
+  ciphertext and, through a `SourcePreDebitOpening` (the pre-debit header that hashes to the signed
+  head's `prev_digest` plus the slot's Merkle path), the pre-debit ciphertext (#108189). Send, fund
+  import and L1 deposit import: an `AccumulatorAppendProof` that the new leaf is appended at the
+  first empty position (#106282); the library send gate requires it. Old descriptors and debit
+  payloads parse and are refused.
+- **`DepositRecord` removed** (#108262): the per-deposit storage write that nothing read; one
+  reserved slot keeps the layout.
+- **Re-hunt of this round.** The empty-accumulator rule for a genesis lives in
+  `ChannelCreditBounds::opening`, so the browser genesis signer applies it as the CLI does (a
+  seeded IMUI leaf would be paid from the escrow after close).
+- **#108166 (a claim publishes the decryption of the final cell).** A crafted cell reaches a
+  claim only through a final state that all co-signers signed, which is the collusion case of
+  §2.7 (very low priority). The wallet decrypts the cell of the finalized head it holds; no
+  history of the cell is kept or proven.
 
 ### Appendix A — Code comments known to be stale at `039e9e63`
 

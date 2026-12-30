@@ -34,7 +34,7 @@ use thiserror::Error;
 
 use crate::MerkleTreeError::{
     CapMismatch, EmptyBatch, IncompatibleHeights, IndexOutOfBounds, MissingMatrixInjection,
-    WrongBatchSize, WrongHeight,
+    WrongBatchSize, WrongHeight, WrongWidth,
 };
 use crate::merkle_tree::padded_len;
 use crate::{MerkleCap, MerkleTree};
@@ -312,6 +312,20 @@ where
         // Check that the openings have the correct shape.
         if dimensions.len() != opened_values.len() {
             return Err(WrongBatchSize);
+        }
+        // VENDOR EDIT (Immunefi #105020): the declared widths are binding. Rows of matrices that
+        // share a height are hashed as ONE flat stream (`hash_iter_slices`), so the digest does
+        // not say where one matrix ends and the next begins: only the caller's `dimensions` can.
+        // Upstream ignored `Dimensions::width` here, which let an opening move elements between
+        // neighbouring rows of the same leaf. Callers must now declare the real width of every
+        // matrix (the vendored FRI verifier does; `ExtensionMmcs` scales it by the extension
+        // degree and `MerkleTreeHidingMmcs` adds its salt).
+        if opened_values
+            .iter()
+            .zip(dimensions)
+            .any(|(row, dims)| row.len() != dims.width)
+        {
+            return Err(WrongWidth);
         }
 
         let mut heights_tallest_first = dimensions

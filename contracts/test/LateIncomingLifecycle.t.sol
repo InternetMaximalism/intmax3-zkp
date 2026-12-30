@@ -15,6 +15,8 @@ contract LateReceiptRollup is MockRollupRegistry {
     address public immutable deployer = msg.sender;
     uint64 public blockNumber = 10;
     uint64 public latestFinalizedBlockNumber = 10;
+    /// Read by `bindManager` when the post journal starts (Immunefi #104937).
+    uint64 public depositCount;
     CloseFundingMaterializer public materializer;
     mapping(uint32 => uint256) public escrow;
     constructor(IChannelSettlementVerifier verifier) MockRollupRegistry(verifier) {}
@@ -82,25 +84,26 @@ contract LateIncomingLifecycleTest is CloseSettlementBase {
     function _proof(bytes32 previous, bytes32 next, bytes32 nf, address recipient, uint32 asset, uint64 amount)
         internal view returns (bytes memory)
     {
-        uint256[] memory pi = new uint256[](59);
+        uint256[] memory pi = new uint256[](75);
         pi[0] = uint32(CHANNEL_ID); _word(pi, 1, manager.finalizedCloseIntentDigest());
         _word(pi, 9, manager.finalizedBalanceStateH1()); _word(pi, 17, previous);
         _word(pi, 25, next); _word(pi, 33, EXT); pi[41] = 10; _word(pi, 42, nf);
         for (uint256 i; i < 5; ++i) pi[50+i] = uint32(uint160(recipient) >> (128-32*i));
-        pi[55] = asset; pi[56] = amount >> 32; pi[57] = uint32(amount); pi[58] = 1;
+        pi[55] = asset; pi[56] = amount >> 32; pi[57] = uint32(amount); pi[66] = 3;
         return abi.encode(pi);
     }
     function _key(bytes32 nf) internal view returns (bytes32) {
         return keccak256(abi.encodePacked(bytes4(0x494d4c43), uint32(CHANNEL_ID), manager.finalizedCloseIntentDigest(), nf));
     }
+    /// Every late claim starts from an attested Balance state of the closed head (here the one
+    /// the exit was materialized with); there is no cursor (Immunefi #104912, #104915).
     function _receive(uint32 asset, uint64 amount, address recipient, uint256 id) internal returns (bytes32 key) {
-        bytes32 previous = materializer.lateBalanceStateCommitment(uint32(CHANNEL_ID));
         bytes32 nf = keccak256(abi.encode("incoming", id));
-        materializer.claimLateIncoming(manager, _proof(previous, keccak256(abi.encode(previous,id)), nf, recipient, asset, amount));
+        materializer.claimLateIncoming(manager, _proof(INITIAL, keccak256(abi.encode(INITIAL,id)), nf, recipient, asset, amount));
         return _key(nf);
     }
     function _assertNoLateCredit(bytes32 nf) internal view {
-        assertEq(materializer.lateBalanceStateCommitment(uint32(CHANNEL_ID)), INITIAL);
+        assertTrue(materializer.isLateClaimStart(uint32(CHANNEL_ID), INITIAL));
         assertFalse(materializer.lateReceiveNullifierUsed(uint32(CHANNEL_ID), nf));
         assertEq(manager.lateIncomingFundAmount(0), 0);
         assertEq(manager.lateIncomingFundAmount(TOKEN), 0);
@@ -108,10 +111,13 @@ contract LateIncomingLifecycleTest is CloseSettlementBase {
         assertEq(registry.pendingTokenWithdrawals(TOKEN, address(manager)), 40);
     }
 
-    function test_initialCursorIsExactBackingCommitmentNotZeroOrFinalH1() external view {
-        assertEq(materializer.lateBalanceStateCommitment(uint32(CHANNEL_ID)), INITIAL);
-        assertEq(materializer.lateBalanceAnchorBlock(uint32(CHANNEL_ID)), 10);
+    function test_lateStartIsExactAttestedBackingCommitmentNotZeroOrFinalH1() external view {
+        uint32 channel = uint32(CHANNEL_ID);
+        assertTrue(materializer.isLateClaimStart(channel, INITIAL));
+        assertFalse(materializer.isLateClaimStart(channel, bytes32(0)));
+        assertFalse(materializer.isLateClaimStart(channel, manager.finalizedBalanceStateH1()));
         assertTrue(INITIAL != manager.finalizedBalanceStateH1());
+        assertTrue(materializer.materializedBackingStatementKey(channel) != bytes32(0));
     }
 
     function test_endToEndBothAssetsAfterOriginalFundsAlreadyPaid() external {
@@ -151,19 +157,25 @@ contract LateIncomingLifecycleTest is CloseSettlementBase {
         assertEq(alice.balance, 12);
     }
 
-    function test_competingBranchesRejectLoserThenAllowRebase() external {
+    /// Two receipts proved concurrently from the same start are both payable: a claim never
+    /// invalidates another claimer's proof (the old cursor made the second one a "loser" that had
+    /// to be re-proved on the winner's `next`, which only the winner could necessarily extend).
+    function test_concurrentClaimsFromTheSameStartBothSucceed() external {
         bytes32 a = keccak256("a"); bytes32 b = keccak256("b"); bytes32 nf = keccak256("nf");
-        bytes memory loser = _proof(INITIAL, b, nf, alice, TOKEN, 7);
+        bytes memory second = _proof(INITIAL, b, nf, alice, TOKEN, 7);
         materializer.claimLateIncoming(manager, _proof(INITIAL, a, keccak256("winner"), bob, 0, 3));
-        vm.expectRevert(CloseFundingMaterializer.InvalidLateIncoming.selector);
-        materializer.claimLateIncoming(manager, loser);
-        assertFalse(materializer.lateReceiveNullifierUsed(uint32(CHANNEL_ID), nf));
-        assertEq(manager.lateIncomingFundAmount(TOKEN), 0);
-        materializer.claimLateIncoming(manager, _proof(a, b, nf, alice, TOKEN, 7));
+        materializer.claimLateIncoming(manager, second);
+        assertTrue(materializer.lateReceiveNullifierUsed(uint32(CHANNEL_ID), nf));
         assertEq(manager.withdrawalCredits(TOKEN, alice), 7);
+        assertEq(manager.withdrawalCredits(0, bob), 3);
+        // Building on a previous claim's `next` is not possible, and not needed.
+        bytes memory chained = _proof(a, b, keccak256("chained"), alice, TOKEN, 7);
+        vm.expectRevert(CloseFundingMaterializer.InvalidLateIncoming.selector);
+        materializer.claimLateIncoming(manager, chained);
+        assertEq(manager.lateIncomingFundAmount(TOKEN), 7);
     }
 
-    function test_escrowFailurePreservesCursorAndCanRetryExactProof() external {
+    function test_escrowFailureIsAtomicAndCanRetryExactProof() external {
         bytes32 nf = keccak256("retry");
         bytes memory proof = _proof(INITIAL, keccak256("next"), nf, bob, TOKEN, 8);
         rollup.setEscrow(TOKEN, 7);
@@ -223,5 +235,20 @@ contract LateIncomingLifecycleTest is CloseSettlementBase {
         assertEq(alice.balance, a); assertEq(carol.balance, c); assertEq(token.balanceOf(bob), b);
         assertEq(manager.receivedChannelFunds(0) - manager.totalCreditedOut(0), 75);
         assertEq(manager.receivedChannelFunds(TOKEN) - manager.totalCreditedOut(TOKEN), 40);
+    }
+
+    /// A3-C4: the 59-limb version-1 statement has no circuit any more and is refused even when
+    /// every field of it is otherwise valid; the same claim in the 75-limb form is paid.
+    function test_version1StatementIsRefused() external {
+        bytes32 nf = keccak256("v1 statement");
+        uint256[] memory v3 = abi.decode(_proof(INITIAL, keccak256("next"), nf, carol, 0, 17), (uint256[]));
+        uint256[] memory v1 = new uint256[](59);
+        for (uint256 i; i < 58; ++i) v1[i] = v3[i];
+        v1[58] = 1;
+        vm.expectRevert(CloseFundingMaterializer.InvalidLateIncoming.selector);
+        materializer.claimLateIncoming(manager, abi.encode(v1));
+        _assertNoLateCredit(nf);
+        materializer.claimLateIncoming(manager, abi.encode(v3));
+        assertTrue(materializer.lateReceiveNullifierUsed(uint32(CHANNEL_ID), nf));
     }
 }

@@ -41,7 +41,9 @@ authenticated `/close/claim` proxy can reach the native prover without reusing t
 bearer.
 
 `DELEGATE_SEED_HEX` is mandatory for the daemon and must be retained in an operator secret store:
-it deterministically restores the same Falcon/Regev identity after restart. It is never written to
+it deterministically restores the same Falcon/Regev identity after restart. The identity is derived
+from the seed AND the configured chain id, rollup and channel id (one key pair per channel of a
+deployment), so the slot must have been joined with that derived identity. It is never written to
 the node store or snapshot vault. Losing it makes the signed delegate slot unspendable; exposing it
 gives control of that slot. Browser localStorage seed persistence remains testnet-only.
 
@@ -77,11 +79,10 @@ a later complete scan restores readiness.
   WASM-authenticated snapshot is archived by digest, `wallet_withdrawal_claim` re-imports the
   exact finalized state,
   proves with the in-WASM Regev secret, and exports only public claim/MLE calldata. The delegate
-  validates all 50 public inputs and submits each positive token claim. Production close funding
-  uses the terminal N-of-N signed child, the resident validity producer, and the keyless
-  `close_funding_publisher` to materialize the complete proof-bound native/ERC-20 lane atomically;
-  the delegate then permissionlessly pulls its exact nullifier-scoped payout with the signed
-  recipient key. The co-signer's `/close/claim` route remains an authenticated legacy
+  validates all 50 public inputs and submits each positive token claim. The cooperative
+  terminal-child close-funding route is retired on L1 (`CooperativeCloseFundingDeprecated`): a
+  close is funded from the N-of-N signed head and its exit kit, and the delegate then
+  permissionlessly pulls its exact nullifier-scoped payout with the signed recipient key. The co-signer's `/close/claim` route remains an authenticated legacy
   compatibility proxy, not the production delegate path.
 - A delegate does not accept a signed head until the byte-exact public balance backing for that
   digest has been size-bounded, cryptographically verified against the release-pinned verifier

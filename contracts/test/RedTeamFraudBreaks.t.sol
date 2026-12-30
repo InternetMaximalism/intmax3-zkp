@@ -7,6 +7,7 @@ import {BlobKZGVerifierExt} from "../src/BlobKZGVerifier.sol";
 import {KZGProof, TestProofDaVerifier} from "./helpers/ProofDaTestHelper.sol";
 import {IPinnedMleVerifierV2} from "../src/IPinnedMleVerifierV2.sol";
 import {MockPinnedMleVerifierV2} from "./helpers/MockPinnedMleVerifierV2.sol";
+import {PostedHeads} from "./helpers/PostedHeads.sol";
 
 abstract contract RedTeamPinnedVerifierV2Stub is IPinnedMleVerifierV2 {
     uint256 public constant override allowedChainId = 31337;
@@ -271,7 +272,8 @@ contract RedTeamFraudBreaksTest is Test {
             new MockPinnedMleVerifierV2(31337),
             R,
             0.1 ether,
-            0.001 ether
+            0.001 ether,
+            0
         );
         r.setKzgVerifier(BlobKZGVerifierExt(address(new TestProofDaVerifier())));
         r.setBlockProducer(submitter, true);
@@ -285,9 +287,17 @@ contract RedTeamFraudBreaksTest is Test {
         ids[0] = 1;
         _mockBlob();
         bytes32 pinA = r.pendingChainsPin();
+        PostedHeads.Head memory postHead1 = PostedHeads.read(r);
         vm.prank(submitter);
-        r.postBlockAndSubmit{value: 1 ether}(
-            _batch(1, ids, 100, bytes32(uint256(0x111))), keccak256("proofA"), 1, R, pinA
+        r.postBlockAndSubmitWithHeads{value: 1 ether}(
+            _batch(1, ids, 100, bytes32(uint256(0x111))),
+            PostedHeads.mock(_batch(1, ids, 100, bytes32(uint256(0x111)))),
+            keccak256("proofA"),
+            1,
+            R,
+            pinA,
+            postHead1.number,
+            postHead1.chain
         );
 
         // A's real public inputs and its real proof.
@@ -309,9 +319,17 @@ contract RedTeamFraudBreaksTest is Test {
         ids2[0] = 2;
         _mockBlob();
         bytes32 pinB = r.pendingChainsPin();
+        PostedHeads.Head memory postHead2 = PostedHeads.read(r);
         vm.prank(attacker);
-        r.postBlockAndSubmit{value: 1 ether}(
-            _batch(2, ids2, 200, bytes32(uint256(0x222))), keccak256("proofB_never_produced"), 1, R, pinB
+        r.postBlockAndSubmitWithHeads{value: 1 ether}(
+            _batch(2, ids2, 200, bytes32(uint256(0x222))),
+            PostedHeads.mock(_batch(2, ids2, 200, bytes32(uint256(0x222)))),
+            keccak256("proofB_never_produced"),
+            1,
+            R,
+            pinB,
+            postHead2.number,
+            postHead2.chain
         );
 
         assertEq(r.getSubmission(0).stateRoot, r.getSubmission(1).stateRoot, "roots collide");
@@ -361,7 +379,8 @@ contract RedTeamFraudBreaksTest is Test {
             new MockPinnedMleVerifierV2(31337),
             R0,
             0.1 ether,
-            0.001 ether
+            0.001 ether,
+            0
         );
         r.setKzgVerifier(BlobKZGVerifierExt(address(new TestProofDaVerifier())));
         r.setBlockProducer(submitter, true);
@@ -374,9 +393,17 @@ contract RedTeamFraudBreaksTest is Test {
         ids[0] = 1;
         _mockBlob();
         bytes32 honestPin = r.pendingChainsPin();
+        PostedHeads.Head memory postHead3 = PostedHeads.read(r);
         vm.prank(submitter);
-        r.postBlockAndSubmit{value: 1 ether}(
-            _batch(1, ids, 100, bytes32(uint256(0x111))), keccak256("proofA"), 1, R1, honestPin
+        r.postBlockAndSubmitWithHeads{value: 1 ether}(
+            _batch(1, ids, 100, bytes32(uint256(0x111))),
+            PostedHeads.mock(_batch(1, ids, 100, bytes32(uint256(0x111)))),
+            keccak256("proofA"),
+            1,
+            R1,
+            honestPin,
+            postHead3.number,
+            postHead3.chain
         );
         IntmaxRollup.ValidityPublicInputs memory pisA = IntmaxRollup.ValidityPublicInputs({
             initialBlockNumber: 0,
@@ -394,9 +421,17 @@ contract RedTeamFraudBreaksTest is Test {
         ids2[0] = 99;
         _mockBlob();
         bytes32 roguePin = r.pendingChainsPin();
+        PostedHeads.Head memory postHead4 = PostedHeads.read(r);
         vm.prank(attacker);
-        r.postBlockAndSubmit{value: 1 ether}(
-            _batch(9, ids2, 999, bytes32(uint256(0x999))), keccak256("no_proof_exists"), 1, R1, roguePin
+        r.postBlockAndSubmitWithHeads{value: 1 ether}(
+            _batch(9, ids2, 999, bytes32(uint256(0x999))),
+            PostedHeads.mock(_batch(9, ids2, 999, bytes32(uint256(0x999)))),
+            keccak256("no_proof_exists"),
+            1,
+            R1,
+            roguePin,
+            postHead4.number,
+            postHead4.chain
         );
 
         // Front-run: the rogue submission is finalized with the honest submission's proof.
@@ -521,7 +556,8 @@ contract RedTeamFraudBreaksTest is Test {
             new MockPinnedMleVerifierV2(31337),
             bytes32(0),
             0.1 ether,
-            0.001 ether
+            0.001 ether,
+            0
         );
         // This regression isolates the MLE verdict; ProofDaRollup exercises the production DA
         // satellite with the same pre-timeout conviction route.
@@ -548,10 +584,17 @@ contract RedTeamFraudBreaksTest is Test {
         uint32[] memory ids = new uint32[](1);
         ids[0] = 1;
         bytes32 pin = r.pendingChainsPin();
+        PostedHeads.Head memory postHead5 = PostedHeads.read(r);
         vm.prank(submitter);
-        r.postBlockAndSubmit{value: 1 ether}(
+        r.postBlockAndSubmitWithHeads{value: 1 ether}(
             _batch(1, ids, 100, bytes32(uint256(0xabc))),
-            keccak256(proofBytes), uint32(proofBytes.length), stateRoot, pin
+            PostedHeads.mock(_batch(1, ids, 100, bytes32(uint256(0xabc)))),
+            keccak256(proofBytes),
+            uint32(proofBytes.length),
+            stateRoot,
+            pin,
+            postHead5.number,
+            postHead5.chain
         );
 
         // The honest fraud prover has the real blob bytes, the real PIs and a self-consistent KZG
@@ -580,7 +623,8 @@ contract RedTeamFraudBreaksTest is Test {
             new MockPinnedMleVerifierV2(31337),
             bytes32(0),
             0.1 ether,
-            0.001 ether
+            0.001 ether,
+            0
         );
         r.setKzgVerifier(BlobKZGVerifierExt(address(new TestProofDaVerifier())));
         r.setBlockProducer(submitter, true);
@@ -614,9 +658,17 @@ contract RedTeamFraudBreaksTest is Test {
         hs[0] = blobHash;
         vm.blobhashes(hs);
         bytes32 pin = r.pendingChainsPin();
+        PostedHeads.Head memory postHead6 = PostedHeads.read(r);
         vm.prank(submitter);
-        r.postBlockAndSubmit{value: 1 ether}(
-            batch, keccak256(proofBytes), uint32(proofBytes.length), stateRoot, pin
+        r.postBlockAndSubmitWithHeads{value: 1 ether}(
+            batch,
+            PostedHeads.mock(batch),
+            keccak256(proofBytes),
+            uint32(proofBytes.length),
+            stateRoot,
+            pin,
+            postHead6.number,
+            postHead6.chain
         );
         assertEq(r.blockHashChain(), pis.finalBlockChain, "predicted chain must match");
 
@@ -639,7 +691,14 @@ contract RedTeamFraudBreaksTest is Test {
         packed = abi.encodePacked(
             packed, batch[0].txTreeRoot, r.depositHashChain(), r.channelRegHashChain()
         );
-        return keccak256(packed);
+        bytes32 blockHash = keccak256(packed);
+        // Immunefi #104962: a sub-block that names a signer is sealed with the head digest it
+        // is posted with ("IMPH" || blockHash || headDigest || deploymentDigest); one that names
+        // none is not. The last word is the Rollup's own immutable (hunt-2 T1-7).
+        if (!PostedHeads.namesSigner(batch[0])) return blockHash;
+        return keccak256(
+            abi.encodePacked(bytes4(0x494d5048), blockHash, PostedHeads.mockDigest(batch[0]), r.deploymentDigest())
+        );
     }
 
     // ── BLS12-381 helpers (only the precompiles Foundry 1.5.x actually provides) ──

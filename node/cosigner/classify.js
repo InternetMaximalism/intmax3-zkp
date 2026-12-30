@@ -18,6 +18,7 @@ const BRANCHES = {
   // own actions
   TIMER_SETTLE_DUE: 'TIMER_SETTLE_DUE',
   TIMER_PW_FINALIZE_DUE: 'TIMER_PW_FINALIZE_DUE',
+  TIMER_STALE_CLOSE_DUE: 'TIMER_STALE_CLOSE_DUE',
   // abnormal
   INVALID_REQUEST: 'INVALID_REQUEST',
   CHAIN_CLOSE_REQUESTED: 'CHAIN_CLOSE_REQUESTED',
@@ -47,6 +48,8 @@ const COSIGN_FAMILY = new Set([
 const TIMER_KIND_TO_BRANCH = {
   settle_due: BRANCHES.TIMER_SETTLE_DUE,
   pw_finalize_due: BRANCHES.TIMER_PW_FINALIZE_DUE,
+  // A stale-close defense the Manager deferred to a named L1 time (CancelTooEarly).
+  stale_close_due: BRANCHES.TIMER_STALE_CLOSE_DUE,
 };
 
 const CHAIN_KIND_TO_BRANCH = {

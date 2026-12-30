@@ -45,6 +45,15 @@ const SIDECARS = [
   'burn_descriptor.json', 'burn_cosigned.json', 'pw_producer.json', 'last_burn.json',
   'pw_artifacts.json', 'inter_operation.json',
 ];
+// Pending inter-channel credits of the channel (hunt-2 T1-5). Between the source's debit and the
+// destination's import (which waits for the source block's L1 post) the package in
+// `<channel>/pending_inter_credits/` is the destination's copy of the source's N-of-N signed
+// debit, and the handoff beside it says the source side is done. A standby that takes the channel
+// over without them cannot import the credit. Shipped with every bundle; a file that is gone on
+// the sender is NOT deleted on the standby (the import is idempotent: a package that was already
+// applied is retired by the CLI's replay ledger, never credited twice).
+const PENDING_CREDIT_DIR = 'pending_inter_credits';
+const PENDING_CREDIT_FILE = /^[0-9a-f]{64}(\.handoff)?\.json$/;
 
 let transport = null; // { selfUrl, peers: [{ url }], log }
 const inflight = new Map(); // channel -> Promise
@@ -60,6 +69,18 @@ function journalRel() { return path.posix.join('producer', 'journal.json'); }
 function snapshotRel(ch) { return path.posix.join('producer', 'live', `channel-${ch}`, 'balance.snapshot'); }
 function sidecarRel(ch, name) { return path.posix.join(`ch${ch}`, name); }
 
+// H5-05: the ONLY relative paths a bundle of channel `ch` may carry, for `receive` and `promote`
+// alike: the journal, this channel's live snapshot, a known sidecar of this channel's directory,
+// or one of its pending inter-channel credits. Exactly what `collect` ships.
+function bundlePathAllowed(ch, rel) {
+  if (rel === journalRel() || rel === snapshotRel(ch)) return true;
+  const prefix = `ch${ch}/`;
+  if (typeof rel !== 'string' || !rel.startsWith(prefix)) return false;
+  const name = rel.slice(prefix.length);
+  if (SIDECARS.includes(name)) return true;
+  return name.startsWith(`${PENDING_CREDIT_DIR}/`) && PENDING_CREDIT_FILE.test(name.slice(PENDING_CREDIT_DIR.length + 1));
+}
+
 // The files of channel `ch` as they are on disk right now. Returns null when the channel has no
 // live snapshot yet (nothing private exists to replicate).
 function collect(ch) {
@@ -74,6 +95,12 @@ function collect(ch) {
   add(journalRel(), producer.JOURNAL);
   add(snapshotRel(ch), snapshotPath);
   for (const name of SIDECARS) add(sidecarRel(ch, name), cli.wc(ch, name));
+  const pendingDir = cli.wc(ch, PENDING_CREDIT_DIR);
+  let pending = [];
+  try { pending = fs.readdirSync(pendingDir); } catch (e) { /* no pending credit */ }
+  for (const name of pending.sort()) {
+    if (PENDING_CREDIT_FILE.test(name)) add(sidecarRel(ch, path.posix.join(PENDING_CREDIT_DIR, name)), path.join(pendingDir, name));
+  }
   const journal = JSON.parse(fs.readFileSync(producer.JOURNAL, 'utf8'));
   return {
     schemaVersion: 1,
@@ -94,8 +121,23 @@ function digestOf(files) {
 }
 function sign(bundle) {
   return crypto.createHmac('sha256', SECRET)
-    .update(`${bundle.channel}|${bundle.sentAt}|${bundle.journalGeneration}|${digestOf(bundle.files)}`)
+    // `from` selects the directory the bundle is stored under on the peer: it is signed too (H5-05).
+    .update(`${bundle.channel}|${bundle.sentAt}|${bundle.journalGeneration}|${digestOf(bundle.files)}|${bundle.from}`)
     .digest('hex');
+}
+
+// Header-only peer check, tested by the receiver BEFORE it reads the body: a bundle may be up to
+// 1 GB, and a caller that does not hold the cluster secret must not get that much buffered and
+// parsed. It names no content (the bundle signature above does) and is valid for MAX_SKEW_MS.
+function gateHeader(now = Date.now()) {
+  return `${now}.${crypto.createHmac('sha256', SECRET).update(`live-replica-gate|${now}`).digest('hex')}`;
+}
+function gateOpen(header, now = Date.now()) {
+  const [timestamp, mac] = String(header || '').split('.');
+  if (!SECRET || !/^\d{1,16}$/.test(timestamp) || Math.abs(now - Number(timestamp)) > MAX_SKEW_MS) return false;
+  const expected = Buffer.from(gateHeader(Number(timestamp)).split('.')[1], 'utf8');
+  const given = Buffer.from(String(mac || ''), 'utf8');
+  return given.length === expected.length && crypto.timingSafeEqual(given, expected);
 }
 
 // Ship channel `ch` to every peer. `sync` waits for the peers and resolves with the acknowledgement
@@ -124,7 +166,8 @@ function replicate(ch, why, { sync = false } = {}) {
       try {
         const r = await fetch(String(peer.url).replace(/\/$/, '') + '/api/cluster/live-replica', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'x-intmax-replica-signature': signature },
+          headers: { 'Content-Type': 'application/json', 'x-intmax-replica-signature': signature,
+            'x-intmax-replica-gate': gateHeader() },
           body,
         });
         const text = await r.text();
@@ -191,7 +234,7 @@ function receive(bundle, signature) {
   if (Math.abs(Date.now() - Number(bundle.sentAt)) > MAX_SKEW_MS) throw status(403, 'replica timestamp outside the accepted window');
   const files = {};
   for (const [rel, entry] of Object.entries(bundle.files)) {
-    if (rel.includes('..') || path.posix.isAbsolute(rel)) throw status(400, `bad replica path ${rel}`);
+    if (rel.includes('..') || path.posix.isAbsolute(rel) || !bundlePathAllowed(ch, rel)) throw status(400, `bad replica path ${rel}`);
     const bytes = Buffer.from(String(entry.base64 || ''), 'base64');
     if (sha256(bytes) !== entry.sha256) throw status(400, `replica file ${rel} does not match its digest`);
     files[rel] = bytes;
@@ -207,6 +250,11 @@ function receive(bundle, signature) {
   try { previous = JSON.parse(fs.readFileSync(manifestPath(bundle.from, ch), 'utf8')); } catch (e) { /* first bundle */ }
   if (previous && Number(previous.journalGeneration) > generation) {
     throw status(409, `replica journal generation ${generation} is behind the held ${previous.journalGeneration}`);
+  }
+  // A captured bundle stays valid for MAX_SKEW_MS: an older one of the same generation must not
+  // put older snapshot and sidecars back over the newer replica.
+  if (previous && Number(previous.sentAt) > Number(bundle.sentAt)) {
+    throw status(409, `replica bundle sent at ${bundle.sentAt} is older than the held one (${previous.sentAt})`);
   }
   for (const [rel, bytes] of Object.entries(files)) writePrivate(path.join(dir, ...rel.split('/')), bytes);
   const manifest = {
@@ -243,6 +291,22 @@ function held() {
 function promote(ch, fromKey) {
   const dir = path.join(REPLICA_ROOT, fromKey);
   const manifest = JSON.parse(fs.readFileSync(path.join(dir, `manifest-ch${ch}.json`), 'utf8'));
+  // H5-05: only the names `receive` admits are installed (a replica stored by an older build may
+  // hold others), and never over a local backing that names another rollup or deposit recipient:
+  // wallets are served that recipient and the deposit sequencer maps deposits by it.
+  for (const rel of Object.keys(manifest.files)) {
+    if (!bundlePathAllowed(ch, rel)) throw new Error(`replica manifest of channel ${ch} names a file a bundle may not carry: ${rel}`);
+  }
+  const backingRel = sidecarRel(ch, 'channel_backing.json');
+  if (manifest.files[backingRel] && fs.existsSync(cli.wc(ch, 'channel_backing.json'))) {
+    const local = JSON.parse(fs.readFileSync(cli.wc(ch, 'channel_backing.json'), 'utf8'));
+    const incoming = JSON.parse(fs.readFileSync(path.join(dir, ...backingRel.split('/')), 'utf8'));
+    for (const key of ['rollup', 'deposit_recipient']) {
+      if (String(local[key]).toLowerCase() !== String(incoming[key]).toLowerCase()) {
+        throw new Error(`replica channel_backing.json names another ${key} (${incoming[key]}) than this host's (${local[key]}); refusing to overwrite it`);
+      }
+    }
+  }
   if (fs.existsSync(producer.liveSnapshotPath(ch))) throw new Error(`channel ${ch} already has a live snapshot on this host: ${producer.liveSnapshotPath(ch)}`);
   if (fs.existsSync(producer.JOURNAL)) throw new Error(`this host already has a producer journal: ${producer.JOURNAL}`);
   const verifier = path.join(cli.REPO, 'target', 'release', 'verify_live_replica');
@@ -255,7 +319,8 @@ function promote(ch, fromKey) {
     const src = path.join(dir, ...rel.split('/'));
     const dst = rel.startsWith('producer/')
       ? (rel === journalRel() ? producer.JOURNAL : producer.liveSnapshotPath(ch))
-      : cli.wc(ch, path.posix.basename(rel));
+      // A channel file keeps its place inside the channel directory (pending_inter_credits/…).
+      : cli.wc(ch, rel.startsWith(`ch${ch}/`) ? path.join(...rel.slice(`ch${ch}/`.length).split('/')) : path.posix.basename(rel));
     writePrivate(dst, fs.readFileSync(src));
   }
   return { promoted: true, channel: ch, from: manifest.from, journalGeneration: manifest.journalGeneration, verified: r.stdout.trim() };
@@ -263,7 +328,7 @@ function promote(ch, fromKey) {
 
 function status(code, message) { const e = new Error(message); e.status = code; return e; }
 
-module.exports = { configure, configured, enabled, replicate, ensureReplicated, receive, held, promote, hostKey, REPLICA_ROOT };
+module.exports = { configure, configured, enabled, replicate, ensureReplicated, receive, gateHeader, gateOpen, held, promote, hostKey, REPLICA_ROOT };
 
 if (require.main === module) {
   const [cmd, ch, key] = process.argv.slice(2);

@@ -171,3 +171,34 @@ test('a rotated live recipient is imported only through its private transaction-
   assert.deepEqual(sign.slice(-2), ['--deposit-reservation', reservation]);
   assert.ok(!inspect.some(arg => arg.startsWith('--recipient')), 'public caller cannot override native recipient authority');
 });
+
+// The deposit sequencer journals a deposit BEFORE its import and retries every failure of the
+// import except a refusal: it must be able to tell the co-signers' refusal of the proposal (the
+// deposit's final outcome, nothing received) from a failure that a retry can cure.
+test('only a refusal by the proposal run is marked as the deposit\'s outcome', async () => {
+  const stub = cliModule.cli;
+  // The pipeline binds `cli` when it is loaded: load a copy over each failing CLI.
+  const pipelineOver = failing => {
+    cliModule.cli = (ch, args, env) => (failing(args) ? (() => { throw new Error(failing(args)); })() : stub(ch, args, env));
+    delete require.cache[require.resolve('../../api/lib/deposit-pipeline')];
+    return require('../../api/lib/deposit-pipeline').importL1Deposit;
+  };
+  write(10, 'channel_backing.json', { rollup: '0x' + '44'.repeat(20) });
+  try {
+    events.length = 0;
+    const refusing = pipelineOver(args => args.includes('--propose-exit-kit') && 'CREDIT MISDIRECTION REFUSED');
+    const refusal = await refusing(10, 0, '0x' + '0a'.repeat(32)).then(() => null, error => error);
+    assert.match(refusal.message, /CREDIT MISDIRECTION REFUSED/);
+    assert.equal(refusal.depositImportRefused, true);
+    assert.ok(events.includes('postDeposit') && !events.some(event => event.startsWith('liveReceive')),
+      'the channel received nothing');
+
+    const timingOut = pipelineOver(args => args[0] === 'inspect-l1-deposit' && 'RPC timeout');
+    const transient = await timingOut(10, 0, '0x' + '0a'.repeat(32)).then(() => null, error => error);
+    assert.match(transient.message, /RPC timeout/);
+    assert.equal(transient.depositImportRefused, undefined);
+  } finally {
+    cliModule.cli = stub;
+    delete require.cache[require.resolve('../../api/lib/deposit-pipeline')];
+  }
+});

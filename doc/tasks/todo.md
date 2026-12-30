@@ -88,11 +88,14 @@ on the branch cut from it. Full note: detail2 §K.1 resolution note (2026-10-15)
       sub-block reverts the whole `[A, B]` batch; `[B]` alone posts; `cancelClose` restores posting;
       a materialized exit refuses the sub-block forever).
 - [x] Show the producer journal cannot exclude the sub-block:
-      `tests/block_producer_service.rs::journaled_sub_block_of_a_frozen_channel_cannot_be_excluded_from_the_candidate_span`.
+      `tests/block_producer_service.rs::a_journaled_signed_sub_block_ends_its_own_candidate_span_and_is_never_dropped`
+      (renamed: each signed sub-block now ends its own candidate span).
 - [x] Producer side (refusal option, not rebuild): `api/lib/wallet-l1.js` reads the materializer's
       `managerOfChannel`/`frozenGeneration`/`materializedChannelExit` for every channel in the
       validity candidate and throws `VALIDITY_CANDIDATE_CONTAINS_FROZEN_CHANNEL_BLOCK` with the
       operator action, before any L1 transaction (`node/test/wallet-l1-frozen-channel.test.js`).
+      Since the freeze post window (`frozenPostDeadline`) the refusal applies only when L1 would
+      refuse the post now; an exited channel gets `VALIDITY_CANDIDATE_CONTAINS_EXITED_CHANNEL_BLOCK`.
 - [x] Close tooling fallback to the newest predecessor whose backing root is finalized and whose kit
       is retained, never fabricating a kit, said in the output: `channel_member close`
       (`resolve_close_head`; `CLOSE_HEAD_FALLBACK=off` opts out) and the delegate

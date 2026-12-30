@@ -1,6 +1,6 @@
 {
   "genesis_state_root": "0x65fab2e06add194475e8e31c05e3765d286956d7297ab88e008e9c223391c70e",
-  "final_state_root": "0xd5f9181d0e0ea15d7d3c778c69174e441664f0f583a5482a3a8a6bbf4d35e3da",
+  "final_state_root": "0x6eae43fd8297704e5b50057bf84970b23d6b4a980ba2f157fff7de4277c7ff68",
   "registration": {
     "channel_id": 1,
     "bp_member_slot": 0,
@@ -41,7 +41,8 @@
         0,
         0
       ],
-      "block_number": 1
+      "block_number": 1,
+      "head_digest": "0x0000000000000000000000000000000000000000000000000000000000000000"
     },
     {
       "channel_id": 0,
@@ -51,17 +52,19 @@
         0,
         0
       ],
-      "block_number": 2
+      "block_number": 2,
+      "head_digest": "0x0000000000000000000000000000000000000000000000000000000000000000"
     },
     {
       "channel_id": 1,
       "timestamp": 2,
-      "tx_tree_root": "0x660a0214ac213c5e4cb0ef5b9e022ac8ebf4924225dcb342a3d5bf006a3fdec1",
+      "tx_tree_root": "0x88a6856860335789fdb423805a38bc84c0d69f1c31f4875002c3dcddf22bf8cf",
       "key_ids": [
         1,
         0
       ],
-      "block_number": 3
+      "block_number": 3,
+      "head_digest": "0x19be6f81a85e6adb162cf5377a35808daea487a516d8eeafa1deedc16c99ed91"
     }
   ],
   "vpis": {
@@ -69,10 +72,10 @@
     "initial_block_chain": "0x0000000000000000000000000000000000000000000000000000000000000000",
     "initial_ext_commitment": "0x65fab2e06add194475e8e31c05e3765d286956d7297ab88e008e9c223391c70e",
     "final_block_number": 3,
-    "final_block_chain": "0x24432d25d1d854693a8bb1dd776f2c5b9e4123edb5ce6c0c72fe06caa12a2471",
-    "final_ext_commitment": "0xd5f9181d0e0ea15d7d3c778c69174e441664f0f583a5482a3a8a6bbf4d35e3da",
+    "final_block_chain": "0x50f2294b1aa5ab9a80d0fb916a616fc67c89720eeeb28661e46542a53f676764",
+    "final_ext_commitment": "0x6eae43fd8297704e5b50057bf84970b23d6b4a980ba2f157fff7de4277c7ff68",
     "prover": "0x0000000000000000000000000000000000000000"
   },
-  "proof_hash": "0xa3dd989239bc6b22a6d06807981c56f1fcdace34aa28e7d5ca9484ea2d1ff327",
-  "proof_length": 122764
+  "proof_hash": "0x1ef9f199a5482a0f8bdfc55c5670bbedff42690c91c98cef508f1f535cf9a0aa",
+  "proof_length": 123820
 }

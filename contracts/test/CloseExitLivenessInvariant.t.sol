@@ -191,7 +191,8 @@ contract CloseExitLivenessInvariantTest is CloseSettlementBase, ICloseExitOracle
             intent,
             manager.registeredMemberSetCommitment(),
             manager.activeMemberCount(),
-            uint32(manager.activeDelegateCount())
+            uint32(manager.activeDelegateCount()),
+            manager.deploymentDigest()
         );
     }
 
@@ -212,7 +213,8 @@ contract CloseExitLivenessInvariantTest is CloseSettlementBase, ICloseExitOracle
                 manager.registeredMemberSetCommitment(),
                 pending.finalStateVersion,
                 revivedStateVersion,
-                keccak256(abi.encodePacked("revived", revivedStateVersion))
+                keccak256(abi.encodePacked("revived", revivedStateVersion)),
+                manager.deploymentDigest()
             )
         );
     }
@@ -314,8 +316,8 @@ contract CloseExitLivenessInvariantTest is CloseSettlementBase, ICloseExitOracle
     // ── DETERMINISTIC NON-VACUITY PIN ────────────────────────────────────────────────────────
 
     /// The R3-1 shape without a burn, handed to the SAME `_probeExits` machinery the invariant uses:
-    /// A1's floor spends the supply top, a stale close is installed and parked past the fixed
-    /// response-tail end. `cancelClose` is then genuinely shut (`CancelCloseReplay`: the newest
+    /// A1's floor spends the supply top, a stale close is installed and parked past its
+    /// challenge deadline. `cancelClose` is then genuinely shut (`CancelCloseReplay`: the newest
     /// existing state was already consumed) and `submitCloseIntent` is genuinely shut
     /// (`ChallengeWindowClosed`), so `finalizeClose` is the only exit — and it must stay reachable.
     /// A version-dependent refusal in `finalizeClose` makes all three probes false here.
@@ -327,6 +329,8 @@ contract CloseExitLivenessInvariantTest is CloseSettlementBase, ICloseExitOracle
             this.oBuildIntent(28, manager.currentCloseFreezeNonce());
         manager.submitCloseIntent(stale1, this.oCloseProof(stale1));
         bytes32 d1 = manager.computeCloseIntentDigest(stale1);
+        // Immunefi #104920: a close can be cancelled only once its era's first intent is an hour old.
+        vm.warp(vm.getBlockTimestamp() + manager.MIN_CLOSE_RESPONSE_SECS());
         manager.cancelClose(
             ChannelSettlementManager.CancelCloseRequest({
                 closeIntentDigest: d1,
@@ -337,7 +341,9 @@ contract CloseExitLivenessInvariantTest is CloseSettlementBase, ICloseExitOracle
         );
         assertEq(manager.highestCancelledRevivedStateVersion(), 30, "A1 floor at the supply top");
 
-        // 2. the same stale close again, parked past the fixed response-tail end.
+        // 2. the same stale close again, parked past its challenge deadline. Immunefi #105667: the
+        //    channel thaws first; no close can be requested before `closeThawUntil`.
+        vm.warp(manager.closeThawUntil());
         _requestCloseAndElapseGrace();
         ChannelSettlementManager.CloseIntent memory stale2 =
             this.oBuildIntent(28, manager.currentCloseFreezeNonce());
@@ -350,7 +356,7 @@ contract CloseExitLivenessInvariantTest is CloseSettlementBase, ICloseExitOracle
         assertEq(
             uint8(manager.channelStatus()),
             uint8(ChannelSettlementManager.ChannelLifecycleStatus.ClosePending),
-            "the machine is parked in ClosePending, past the fixed response-tail end"
+            "the machine is parked in ClosePending, past the pending close's deadline"
         );
 
         // THE CHECK, with the supply top pinned at 30 — no party can manufacture v31.
@@ -360,6 +366,6 @@ contract CloseExitLivenessInvariantTest is CloseSettlementBase, ICloseExitOracle
         assertTrue(f || c || r, "EXIT LIVENESS: every exit from ClosePending is closed -- total permanent fund lock");
         assertTrue(f, "finalizeClose is the exit that stays reachable");
         assertFalse(c, "the spent A1 floor really refuses the newest existing state's cancel");
-        assertFalse(r, "H-3/R3-4's fixed absolute end really does refuse the replacement");
+        assertFalse(r, "the pending close's own deadline really does refuse the replacement");
     }
 }

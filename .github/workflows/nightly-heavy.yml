@@ -5,7 +5,7 @@
 #
 #  The suites below are the only tests in this repository that exercise the exit path with real
 #  proofs against a real node — `close_lifecycle_cli_e2e` calls itself, in its own header, "THE
-#  live verification point for the close lifecycle". They are also ~10 GB RSS and minutes to tens
+#  live verification point for the close lifecycle". They also need more than 16 GB and minutes to tens
 #  of minutes each, and the ~500-test `--lib` unit suite has never been timed end to end. They
 #  cannot gate a pull request. A green PR check therefore does NOT mean the close lifecycle, the
 #  inter-channel flow, the partial-withdrawal flow or the ITX faucet work; it means the cheap
@@ -44,9 +44,9 @@ on:
     inputs:
       runner:
         description: >-
-          Runner label. `ubuntu-latest` is 4 vCPU / 16 GB RAM; the CLI E2Es peak around 10 GB RSS,
-          which fits but leaves little room. Use a larger or self-hosted runner if a job is OOM-
-          killed rather than raising the timeout.
+          Runner label. `ubuntu-latest` is 4 vCPU / 16 GB RAM, which the CLI E2Es exceed (measured
+          on run 52797695450: 15,043 MiB in one process, 156 MiB left). They need a larger or
+          self-hosted runner.
         required: false
         default: ubuntu-latest
       include_lib_suite:
@@ -118,6 +118,23 @@ jobs:
           key: cargo-deps-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
           restore-keys: cargo-deps-${{ runner.os }}-
 
+      # close_lifecycle_cli_e2e and itx_faucet_cli_e2e drive the resident block producer through
+      # tests/*_stack/*.js, which load the relay library (api/lib) and with it node/'s `ethers`.
+      # Same pinned Node and locked installs as ci.yml's node job.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.18.0"
+          cache: npm
+          cache-dependency-path: node/package-lock.json
+
+      - name: Install node/'s locked dependencies without lifecycle scripts
+        working-directory: node
+        run: npm ci --ignore-scripts
+
+      - name: Install the relay's locked dependencies
+        working-directory: api
+        run: npm ci --ignore-scripts
+
       # ── Preflight ─────────────────────────────────────────────────────────────────────────────
       # Every heavy test in this repo self-skips — printing "[skip] …" and returning GREEN — when
       # Foundry is missing or a checked-in fixture is absent. rust-test-guard.sh fails on that
@@ -126,14 +143,17 @@ jobs:
       - name: Preflight — tools, fixtures, ports
         run: |
           set -euo pipefail
-          for t in anvil forge cast; do
+          for t in anvil forge cast node; do
             command -v "$t" >/dev/null || { echo "::error::$t not on PATH — every heavy test would self-skip and pass"; exit 1; }
           done
+          # The CLI E2E stacks must load before a proving run starts, not 40 minutes into it.
+          node -e 'require("./api/lib/live-registration.js"); require("./api/lib/exit-kit.js")' \
+            || { echo "::error::the tests/*_stack scripts cannot load the relay library (npm ci missing?)"; exit 1; }
           # Full proofs whose absence makes close_lifecycle_cli_e2e and two_token_cli_e2e return
           # green without doing anything (see their own skip lists), plus the six proof-free V2
           # configs DeployCloseCli.s.sol actually consumes. Direct member-set update is retired;
-          # its historical V1 artifacts are quarantined under test/data/deprecated and must never
-          # be restored to this production-path preflight.
+          # its historical V1 artifacts were removed and must never be restored to this
+          # production-path preflight.
           missing=0
           for f in close_lifecycle.json close_lifecycle_validity_mle.json close_withdrawal_mle.json \
                    close_intent_mle.json withdrawal_claim_mle.json post_close_claim_mle.json \
@@ -153,6 +173,18 @@ jobs:
             fi
           done
           echo "preflight ok"
+
+      # A step that dies with exit code 143 and no test output leaves no evidence of why. Sample
+      # the machine's memory for the whole job so the final step can say whether a kill was the
+      # runner running out of memory (the suites below peak well above 16 GB RSS on a 48 GB host).
+      - name: Start the memory sampler
+        run: |
+          nohup bash -c 'while true; do
+            printf "%s " "$(date -u +%H:%M:%S)"
+            free -m | awk "/^Mem:/{printf \"used=%d avail=%d \", \$3, \$7} /^Swap:/{printf \"swap=%d \", \$3}"
+            ps -eo rss=,comm= --sort=-rss | head -1 | awk "{printf \"top=%s:%dMiB\\n\", \$2, \$1/1024}"
+            sleep 15
+          done' > "$RUNNER_TEMP/memory.log" 2>&1 &
 
       - name: Build the heavy suites
         run: |
@@ -202,19 +234,6 @@ jobs:
         # a pass here as evidence that IntmaxRollup is deployable.
         run: .github/ci/rust-test-guard.sh 1 0 -- cargo test --release --locked --test partial_withdrawal_e2e
 
-      # ── The three `#[ignore]`d CLI lifecycles. ────────────────────────────────────────────────
-      # `--ignored` runs ONLY the ignored tests, so the guard expects 0 ignored and N passed. If
-      # the `#[ignore]` attribute is ever removed, `passed` drops to 0 here and the step fails —
-      # which is the correct signal, not a silent no-op.
-      - name: close_lifecycle_cli_e2e — THE live close-lifecycle verification point [anvil 8554]
-        run: .github/ci/rust-test-guard.sh 1 0 -- cargo test --release --locked --test close_lifecycle_cli_e2e -- --ignored
-
-      - name: two_token_cli_e2e [anvil 8557]
-        run: .github/ci/rust-test-guard.sh 1 0 -- cargo test --release --locked --test two_token_cli_e2e -- --ignored
-
-      - name: itx_faucet_cli_e2e [anvil 8559]
-        run: .github/ci/rust-test-guard.sh 1 0 -- cargo test --release --locked --test itx_faucet_cli_e2e -- --ignored
-
       # ── Moved from ci.yml on 2026-11-27 (the PR job hit its 60-minute limit with them). ───────
       #
       # `mle_onchain_e2e` proves a validity proof end to end: prove -> 2x WrapperCircuit -> MLE ->
@@ -258,6 +277,57 @@ jobs:
       - name: cargo test --lib (opt-in; runtime unmeasured)
         if: ${{ github.event.inputs.include_lib_suite == 'true' }}
         run: .github/ci/rust-test-guard.sh 400 0 -- cargo test --release --locked --lib
+
+      # ── The three `#[ignore]`d CLI lifecycles. ────────────────────────────────────────────────
+      # `--ignored` runs ONLY the ignored tests, so the guard expects 0 ignored and N passed. If
+      # the `#[ignore]` attribute is ever removed, `passed` drops to 0 here and the step fails —
+      # which is the correct signal, not a silent no-op.
+      # ORDER: these three run LAST, smallest first. They are the suites a 16 GB hosted runner cannot
+      # hold: close_lifecycle_cli_e2e ended run 52797695450 with exit code 143 at 156 MiB available.
+      # The suites above must get their verdict before these can take the runner down. Peak RSS on a 48 GB host: itx_faucet 20.0 GB, two_token 22.4 GB,
+      # close_lifecycle 27.8 GB.
+      - name: itx_faucet_cli_e2e [anvil 8559]
+        # The memory samples are streamed into this step's own log: when the runner is torn down
+        # mid-step, the always-run report below never executes, and the last samples before the
+        # kill are the only evidence left.
+        run: |
+          tail -n 0 -F "$RUNNER_TEMP/memory.log" & tailer=$!
+          rc=0
+          .github/ci/rust-test-guard.sh 1 0 -- cargo test --release --locked --test itx_faucet_cli_e2e -- --ignored || rc=$?
+          kill "$tailer" 2>/dev/null || true
+          exit "$rc"
+
+      - name: two_token_cli_e2e [anvil 8557]
+        # The memory samples are streamed into this step's own log: when the runner is torn down
+        # mid-step, the always-run report below never executes, and the last samples before the
+        # kill are the only evidence left.
+        run: |
+          tail -n 0 -F "$RUNNER_TEMP/memory.log" & tailer=$!
+          rc=0
+          .github/ci/rust-test-guard.sh 1 0 -- cargo test --release --locked --test two_token_cli_e2e -- --ignored || rc=$?
+          kill "$tailer" 2>/dev/null || true
+          exit "$rc"
+
+      - name: close_lifecycle_cli_e2e — THE live close-lifecycle verification point [anvil 8554]
+        # The memory samples are streamed into this step's own log: when the runner is torn down
+        # mid-step, the always-run report below never executes, and the last samples before the
+        # kill are the only evidence left.
+        run: |
+          tail -n 0 -F "$RUNNER_TEMP/memory.log" & tailer=$!
+          rc=0
+          .github/ci/rust-test-guard.sh 1 0 -- cargo test --release --locked --test close_lifecycle_cli_e2e -- --ignored || rc=$?
+          kill "$tailer" 2>/dev/null || true
+          exit "$rc"
+
+      - name: Memory report (always)
+        if: always()
+        run: |
+          log="$RUNNER_TEMP/memory.log"
+          test -s "$log" || { echo "no memory samples"; exit 0; }
+          echo "samples: $(wc -l < "$log")"
+          echo "lowest available memory:"; sort -t= -k3 -n "$log" | head -3
+          echo "last samples:"; tail -5 "$log"
+          echo "kernel OOM lines:"; sudo dmesg 2>/dev/null | grep -iE 'out of memory|oom-kill|killed process' | tail -10 || true
 
       - name: Assert the run did not modify the tree
         # The CLI E2Es stage fixtures into contracts/test/data/ and are expected to restore them

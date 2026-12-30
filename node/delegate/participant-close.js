@@ -129,7 +129,13 @@ function participantCloseActionId({ chainId, manager, channelId, slot, era }) {
   return `participant-close:${identity.channelId}:${identity.slot}:${digest}`;
 }
 
-function buildParticipantCloseProof(snapshot, configuredSlot, configuredRecipient) {
+// `deployedParticipantCount` (optional): the settlement Manager's immutable
+// `activeParticipantCount()`. L1 authenticates a participant against the DEPLOYMENT-TIME prefix
+// (`_isParticipant`: `slot < activeParticipantCount` and a path to the immutable
+// `participantRoot`), and delegates join after deployment, so the path must be built over exactly
+// that prefix of the signed head's participants, not over all of them (H6-07): the live tree has a
+// different root as soon as one delegate joined, and no registered participant could freeze.
+function buildParticipantCloseProof(snapshot, configuredSlot, configuredRecipient, deployedParticipantCount) {
   const state = snapshot && snapshot.state;
   const record = snapshot && snapshot.record;
   const balance = state && aliased(state, 'balanceState', 'balance_state', 'state.balanceState');
@@ -143,9 +149,16 @@ function buildParticipantCloseProof(snapshot, configuredSlot, configuredRecipien
   if (recordMembers !== balanceMembers || recordDelegates !== balanceDelegates) {
     throw new Error('signed record/balance participant counts disagree');
   }
-  const activeParticipantCount = recordMembers + recordDelegates;
+  let activeParticipantCount = recordMembers + recordDelegates;
   if (activeParticipantCount < 2 || activeParticipantCount > MAX_PARTICIPANTS) {
     throw new Error(`invalid active participant count ${activeParticipantCount}`);
+  }
+  if (deployedParticipantCount != null) {
+    const deployed = boundedCount(deployedParticipantCount, 'deployed participant count');
+    if (deployed < 2 || deployed > activeParticipantCount) {
+      throw new Error(`settlement manager registers ${deployed} participants, the signed head holds ${activeParticipantCount}`);
+    }
+    activeParticipantCount = deployed;
   }
   if (slot >= activeParticipantCount) {
     throw new Error(`delegate slot ${slot} is outside active participant prefix ${activeParticipantCount}`);
@@ -355,6 +368,11 @@ function makeParticipantCloser({
     chainId: expectedChainId.toString(),
     durableOutbox: true,
     outbox,
+    // The Manager's immutable deployment-time participant count (the prefix L1 authenticates).
+    async deployedParticipantCount(managerAddress) {
+      await assertNetwork();
+      return Number(await new Contract(getAddress(managerAddress), MANAGER_PARTICIPANT_ABI, provider).activeParticipantCount());
+    },
     async readRequestEra(managerAddress, checkpoint) {
       await assertNetwork();
       if (!checkpoint || checkpoint.number == null || !isHexString(checkpoint.hash, 32)) {

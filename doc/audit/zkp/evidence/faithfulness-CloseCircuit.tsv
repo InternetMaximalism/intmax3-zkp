@@ -23,6 +23,7 @@ checkedPublicField memberSet	close_circuit.rs:142-171	range	ok	every allocated l
 checkedPublicField memberCount	close_circuit.rs:142-171	range	ok	every allocated limb carries range_check(limb, 32)
 checkedPublicField delegateCount	close_circuit.rs:142-171	range	ok	every allocated limb carries range_check(limb, 32)
 checkedPublicField tokenFundsDigest	close_circuit.rs:142-171	range	ok	every allocated limb carries range_check(limb, 32)
+checkedPublicField deployment	close_circuit.rs:142-171	range	ok	every allocated limb carries range_check(limb, 32)
 checkedPrivateField stateFreezeNonce	close_circuit.rs:483-487	range	ok	every allocated limb carries range_check(limb, 32)
 checkedPrivateField sharedNullifierRoot	close_circuit.rs:483-487	range	ok	every allocated limb carries range_check(limb, 32)
 checkedPrivateField unallocatedIncoming	close_circuit.rs:483-487	range	ok	every allocated limb carries range_check(limb, 32)
@@ -47,7 +48,8 @@ addFreezeU64OneFinalCarryZero	ethereum_types/u64.rs:182-197	range	ok	both output
 addFreezeU64OneFinalCarryZero	ethereum_types/u64.rs:182-197	arith	not-static	the carry equations and the final-carry-zero connect are on internal wires
 connectFreezeSuccessor	close_circuit.rs:610	connect	ok	the incremented nonce is connected to the close_freeze_nonce PI
 connectCloseNonceToFreeze	close_circuit.rs:618-620	connect	ok	close_nonce.connect(close_freeze_nonce)
-zeroSnapshot2	close_circuit.rs:621-623	constant	ok	every snapshot limb is connected to the constant 0
+postedHeadSelector2	ChannelCloseCircuit::new head-authentication mode	constant	ok	the posted-head block number limbs are public inputs, not the constant 0
+postedHeadSelector2	ChannelCloseCircuit::new head-authentication mode	arith	not-static	by_signatures = and(is_equal(hi, 0), is_equal(lo, 0)); by_posted_head = not(by_signatures)
 zeroBurnHash8	close_circuit.rs:624-626	constant	ok	every burn_tx_hash limb is connected to the constant 0
 authenticatedUnallocated8	ChannelCloseCircuit::new IMCH preimage	connect	ok	unallocated incoming is signed in IMCH; the historical zero-unallocated Lean model needs revision
 recomputeH1AndConnect	close_circuit.rs:644-656	connect	ok	recomputed_h1.connect(final_balance_state_h1)
@@ -67,9 +69,12 @@ connectBalanceChannel	close_circuit.rs:750	connect	ok	balance_pis.channel_id is 
 connectBalanceSettledChain	close_circuit.rs:751-753	connect	ok	balance_pis.settled_tx_chain is connected to the final_settled_tx_chain PI
 allocateAggregateProofAndConstantKey	close_circuit.rs:806	gadget	not-static	add_proof_target_and_verify bakes agg_vd in as constants
 verifyAggregateAtConstantKey	close_circuit.rs:806	gadget	not-static	recursive verification is the pinned-circuit dependency, not a copy constraint
-connectAggregateMessage	close_circuit.rs:809-812	connect	ok	agg_message.connect(state_digest), transitively the final_channel_state_digest PI
-connectAggregateCount	close_circuit.rs:815-818	connect	ok	agg signer_count is connected to the member_count PI limb
-sliceAggregateKey[0..8)	close_circuit.rs:821-826	aliasing	ok	member key slot i IS agg_proof.public_inputs[9 + 8i .. 17 + 8i] (same Targets)
+connectAggregateMessage	ChannelCloseCircuit::new (f-i)	aliasing	ok	the conditionally bound message IS agg_proof.public_inputs[0..8] (same Targets)
+connectAggregateMessage	ChannelCloseCircuit::new (f-i)	arith	not-static	conditional_assert_eq(by_signatures, agg_message limb, state_digest limb) x 8
+connectAggregateCount	ChannelCloseCircuit::new (f-ii)	arith	not-static	conditional_assert_eq(by_signatures, agg signer_count, member_count)
+sliceAggregateKey[0..8)	ChannelCloseCircuit::new (f-iii)	aliasing	ok	signature-mode key slot i IS agg_proof.public_inputs[9 + 8i .. 17 + 8i] (same Targets)
+selectMemberKeyByMode[0..8)	ChannelCloseCircuit::new (f-iii)	arith	not-static	select(by_posted_head, posted_head_member_pk_g limb, aggregate pk limb) x 64
+checkedPostedHeadKey[0..8)	ChannelCloseCircuit::new (f-iii)	range	ok	the posted-head-mode key limbs feed the IMCM keccak and are 32-bit range-checked
 selectImcmKeyWords[0..8)	close_circuit.rs:836-841	arith	not-static	select(is_active, limb, zero) outputs are arithmetic wires
 selectImcmKeyWords[0..8)	close_circuit.rs:830-841	preimage	ok	IMCM preimage is [IMCM domain constant, member_count PI, 64 selected limbs]
 allocateCheckedInsertionPath4[0..8)	close_circuit.rs:873-879	width	ok	one height-4 indexed insertion proof per cosigner slot; Lean holds = True
@@ -78,5 +83,6 @@ constantEmptyDistinctRoot	close_circuit.rs:882-885	constant	ok	the chain starts 
 conditionalIndexedInsert[0..8)	close_circuit.rs:886-895	gadget	not-static	conditional_get_new_root is the audited insertion gadget, not a copy constraint
 computeMemberSetAndConnect	close_circuit.rs:897-899	connect	ok	member_set_commitment.connect(member_set_commitment PI)
 computeMemberSetAndConnect	plonky2_keccak	gadget	not-static	the keccak relation itself is Environment.keccak
-registerPublicInputs103	close_circuit.rs:901 / :174-199	public-inputs	ok	the 103 registered wires are exactly the 20 fields in `PublicInputs.words` order
+deploymentIsImchTail8	ChannelCloseCircuit::new IMCH preimage	connect	ok	state_digest_inputs[139..147] are the deployment PI wires
+registerPublicInputs111	ChannelCloseCircuit::new / ChannelClosePublicInputsTarget::to_vec	public-inputs	ok	the 111 registered wires are exactly the 21 fields in `PublicInputs.words` order
 build	close_circuit.rs:902	no-gate	trivial	builder.build emits no constraint; Lean holds = True

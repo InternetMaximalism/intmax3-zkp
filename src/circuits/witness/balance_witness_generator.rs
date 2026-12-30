@@ -801,10 +801,13 @@ mod tests {
             .commit_receive_deposit(&new_balance_proof, &receive_deposit_witness)
             .unwrap();
 
-        // detail2 §C-6: the consumed deposit chains its nullifier from the genesis chain (= 0).
+        // detail2 §C-6 (Immunefi #105989): the consumed deposit chains its IMTD entry
+        // (nullifier, token, amount) from the genesis chain (= 0).
         let chain_after_deposit = settled_tx_chain_push(
             Bytes32::default(),
-            receive_deposit_witness.deposit_witness.deposit.nullifier(),
+            crate::common::balance_state::settled_deposit_entry(
+                &receive_deposit_witness.deposit_witness.deposit,
+            ),
         );
         assert_eq!(
             balance_witness_generator
@@ -851,6 +854,21 @@ mod tests {
             transfer_tree_root,
             nonce: balance_witness_generator.full_private_state.nonce,
         };
+        // The two chain steps of this ONE transfer (Immunefi #105989 / #106841): the sender's
+        // IMTS entry over the settled tx hash, the receiver's IMTR entry over the transfer
+        // nullifier. Neither is the bare tx leaf both sides used to fold.
+        let send_entry = crate::common::balance_state::settled_send_entry(&tx, &transfer);
+        let receive_entry = crate::common::balance_state::settled_receive_entry(
+            &crate::common::transfer::SettledTransfer::new(
+                transfer.clone(),
+                channel_id,
+                transfer_index,
+                tx.nonce,
+            ),
+        );
+        assert_ne!(send_entry, receive_entry);
+        assert_ne!(send_entry, inter_channel_tx_leaf);
+        assert_ne!(receive_entry, inter_channel_tx_leaf);
 
         // generate tx tree
         let mut tx_tree = TxTree::init();
@@ -898,9 +916,8 @@ mod tests {
             .commit_send_tx(&new_balance_proof, &send_tx_witness, &spend_witness)
             .unwrap();
 
-        // Sender chain: deposit fold, then the outgoing inter-channel tx leaf (detail2 §F-1).
-        let sender_chain_after_send =
-            settled_tx_chain_push(chain_after_deposit, inter_channel_tx_leaf);
+        // Sender chain: deposit fold, then the IMTS entry of the outgoing send (detail2 §F-1).
+        let sender_chain_after_send = settled_tx_chain_push(chain_after_deposit, send_entry);
         assert_eq!(
             balance_witness_generator
                 .get_public_inputs()
@@ -920,13 +937,23 @@ mod tests {
             .commit_receive_transfer(&new_balance_proof, &receive_transfer_witness)
             .unwrap();
 
-        // Receiver chain: genesis (= 0) folded with the same inter-channel tx leaf — both sides
-        // of the transfer agree on the leaf they chain.
+        // Receiver chain: genesis (= 0) folded with the IMTR entry of the received transfer.
+        // A receipt is a different chain step from the send of the same transfer, so the
+        // receiver's Balance history can never back a head that SENT it (Immunefi #106841).
+        let receiver_chain = balance_witness_generator2
+            .get_public_inputs()
+            .unwrap()
+            .settled_tx_chain;
         assert_eq!(
-            balance_witness_generator2
-                .get_public_inputs()
-                .unwrap()
-                .settled_tx_chain,
+            receiver_chain,
+            settled_tx_chain_push(Bytes32::default(), receive_entry),
+        );
+        assert_ne!(
+            receiver_chain,
+            settled_tx_chain_push(Bytes32::default(), send_entry),
+        );
+        assert_ne!(
+            receiver_chain,
             settled_tx_chain_push(Bytes32::default(), inter_channel_tx_leaf),
         );
     }

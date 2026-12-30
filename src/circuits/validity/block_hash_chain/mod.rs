@@ -8,6 +8,8 @@ pub mod ext_public_state;
 /// hole is closed. Test-only — it exists to be run, never to be linked into anything.
 #[cfg(test)]
 mod nofn_attack;
+/// Immunefi #104962: seals the block hash chain with the head a signing block authorized.
+pub mod posted_head;
 pub mod small_block_message;
 pub mod update_channel_tree;
 pub mod validity_circuit;

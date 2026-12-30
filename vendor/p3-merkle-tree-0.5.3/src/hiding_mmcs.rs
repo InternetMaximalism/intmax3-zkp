@@ -157,13 +157,35 @@ where
         if salts.iter().any(|salt| salt.len() != SALT_ELEMS) {
             return Err(MerkleTreeError::WrongWidth);
         }
+        // VENDOR EDIT (Immunefi #105020): review C07 fixed the salt length only, which still
+        // left `opened || salt` re-sliceable: with eight quotient chunks in one leaf, any split
+        // of the stream into eight `row || 4-element salt` segments hashed to the same root.
+        // Each row must have exactly the declared width; the inner tree then sees the committed
+        // matrix `row || salt` and enforces `width + SALT_ELEMS` itself.
+        if dimensions.len() != opened_values.len() {
+            return Err(MerkleTreeError::WrongBatchSize);
+        }
+        if opened_values
+            .iter()
+            .zip(dimensions)
+            .any(|(row, dims)| row.len() != dims.width)
+        {
+            return Err(MerkleTreeError::WrongWidth);
+        }
+        let salted_dimensions = dimensions
+            .iter()
+            .map(|dims| Dimensions {
+                width: dims.width + SALT_ELEMS,
+                height: dims.height,
+            })
+            .collect_vec();
         let opened_salted_values = rows_and_salts
             .map(|(opened, salt)| opened.iter().chain(salt.iter()).copied().collect_vec())
             .collect_vec();
 
         self.inner.verify_batch(
             commit,
-            dimensions,
+            &salted_dimensions,
             index,
             BatchOpeningRef::new(&opened_salted_values, siblings),
         )
@@ -230,6 +252,56 @@ mod tests {
                 Err(MerkleTreeError::WrongWidth)
             ),
             "a salt of SALT_ELEMS + 1 elements must be refused"
+        );
+    }
+
+    /// Immunefi #105020: two matrices of one height share a leaf, hashed as the flat stream
+    /// `row_0 || salt_0 || row_1 || salt_1`. Moving the cut between them keeps the stream, and
+    /// with it the root, unchanged; before the declared widths were enforced such a re-sliced
+    /// opening verified, so a prover chose the matrix boundaries after the fact.
+    #[test]
+    fn resliced_rows_of_one_leaf_are_refused() {
+        let mut rng = SmallRng::seed_from_u64(13);
+        let perm = Perm::new_from_rng_128(&mut rng);
+        let hash = MyHash::new(perm.clone());
+        let compress = MyCompress::new(perm);
+        let mmcs = MyMmcs::new(hash, compress, 0, rng.clone());
+
+        let mats = vec![
+            RowMajorMatrix::<F>::rand(&mut rng, 8, 8),
+            RowMajorMatrix::<F>::rand(&mut rng, 8, 8),
+        ];
+        let dims = mats.iter().map(|m| m.dimensions()).collect_vec();
+        let (commit, prover_data) = mmcs.commit(mats);
+        let opening = mmcs.open_batch(5, &prover_data);
+        mmcs.verify_batch(&commit, &dims, 5, (&opening).into())
+            .expect("the honest opening verifies");
+
+        // Widths 7 and 9, same stream: row_0 gives its last element to salt_0, whose last
+        // element becomes the first of row_1.
+        let mut resliced = opening.clone();
+        let row0_last = resliced.opened_values[0].pop().unwrap();
+        let salt0_last = resliced.opening_proof.0[0].pop().unwrap();
+        resliced.opening_proof.0[0].insert(0, row0_last);
+        resliced.opened_values[1].insert(0, salt0_last);
+        assert!(
+            matches!(
+                mmcs.verify_batch(&commit, &dims, 5, (&resliced).into()),
+                Err(MerkleTreeError::WrongWidth)
+            ),
+            "an opening whose rows do not have the declared widths must be refused"
+        );
+        // The caller cannot be talked into the other widths either: they describe a different
+        // commitment only if the verifier itself declares them.
+        let mut wrong_dims = dims.clone();
+        wrong_dims[0].width = 7;
+        wrong_dims[1].width = 9;
+        assert!(
+            matches!(
+                mmcs.verify_batch(&commit, &wrong_dims, 5, (&opening).into()),
+                Err(MerkleTreeError::WrongWidth)
+            ),
+            "declared widths that differ from the opened rows must be refused"
         );
     }
 

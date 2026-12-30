@@ -1,0 +1,33 @@
+[package]
+name = "plonky2_keccak"
+version = "0.1.0"
+edition = "2021"
+
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[dependencies]
+# Vendored into intmax3-zkp (see the root Cargo.toml `[patch]` entry). Upstream names these two
+# as `git = ".../polygon-plonky2.git", branch = "main"`; the root crate redirects that URL to the
+# `contracts/lib/polygon-plonky2` submodule. They are path dependencies here so the vendored crate
+# resolves to that same single copy without a git fetch (an unlocked git dependency cannot be
+# resolved offline, even when it is patched).
+plonky2 = { path = "../../contracts/lib/polygon-plonky2/plonky2", default-features = false }
+starky = { path = "../../contracts/lib/polygon-plonky2/starky", default-features = false }
+hex = "0.4.3"
+rand = "0.8.5"
+anyhow = "1.0.82"
+itertools = "0.12.1"
+hashbrown = "0.14.5"
+env_logger = "0.11.3"
+log = "0.4.21"
+tiny-keccak = "2.0.2"
+futures = { version = "0.3", optional = true }
+
+[features]
+# Bridges the sync `SimpleGenerator::run_once` to starky's async
+# `prove_with_commitment_async` via `futures::executor::block_on`. Required when
+# the host enables `starky/gpu_merkle` on `wasm32` — otherwise starky's sync
+# `prove_with_commitment` panics ("Stark prover must be awaited on wasm with
+# gpu_merkle enabled"). On native or without `starky/gpu_merkle`, the sync path
+# is used as before.
+gpu_merkle = ["dep:futures"]

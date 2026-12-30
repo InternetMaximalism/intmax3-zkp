@@ -62,9 +62,19 @@ impl<V: Leafable> IncrementalMerkleTree<V> {
         self.leaves.is_empty()
     }
 
-    pub fn update(&mut self, index: u64, leaf: V) {
+    /// Rewrites an occupied leaf. An index at or past `len()` is refused before any mutation:
+    /// leaves are only ever added by `push`, and writing the inner tree there would leave it
+    /// out of step with `leaves`.
+    pub fn update(&mut self, index: u64, leaf: V) -> Result<(), MerkleProofError> {
+        if index >= self.leaves.len() as u64 {
+            return Err(MerkleProofError::VerificationFailed(format!(
+                "cannot update leaf {index} of an incremental Merkle tree with {} leaves",
+                self.leaves.len()
+            )));
+        }
         self.merkle_tree.update_leaf(index, leaf.hash());
         self.leaves[index as usize] = leaf;
+        Ok(())
     }
 
     pub fn push(&mut self, leaf: V) {
@@ -365,7 +375,7 @@ mod tests {
         for i in 0..5 {
             let new_leaf = V::rand(&mut rng);
             let old_root = tree.get_root();
-            tree.update(i, new_leaf);
+            tree.update(i, new_leaf).unwrap();
 
             // Verify the leaf was updated
             assert_eq!(tree.get_leaf(i), new_leaf);
@@ -377,6 +387,27 @@ mod tests {
             let proof = tree.prove(i);
             proof.verify(&new_leaf, i, tree.get_root()).unwrap();
         }
+    }
+
+    /// Immunefi #108560: an index that `push` has not reached is an error, not a panic, and
+    /// leaves the tree as it was.
+    #[test]
+    fn test_incremental_merkle_tree_update_out_of_range_is_an_error() {
+        let mut rng = rand::thread_rng();
+        type V = Bytes32;
+        let mut tree = IncrementalMerkleTree::<V>::new(5);
+        assert!(tree.update(0, V::rand(&mut rng)).is_err());
+        for _ in 0..3 {
+            tree.push(V::rand(&mut rng));
+        }
+        let root = tree.get_root();
+        for index in [3u64, 4, 31, 32, u64::MAX] {
+            assert!(tree.update(index, V::rand(&mut rng)).is_err());
+            assert_eq!(tree.get_root(), root);
+            assert_eq!(tree.len(), 3);
+        }
+        tree.update(2, V::rand(&mut rng)).unwrap();
+        assert_ne!(tree.get_root(), root);
     }
 
     #[test]
@@ -536,7 +567,7 @@ mod tests {
         // Test with index 0
         let index_min: u64 = 0;
         let leaf_min = Bytes32::rand(&mut rng);
-        tree.update(index_min, leaf_min);
+        tree.update(index_min, leaf_min).unwrap();
         let proof_min = tree.prove(index_min);
         proof_min
             .verify(&leaf_min, index_min, tree.get_root())
@@ -545,7 +576,7 @@ mod tests {
         // Test with max index
         let index_max: u64 = (1 << height) - 1;
         let leaf_max = Bytes32::rand(&mut rng);
-        tree.update(index_max, leaf_max);
+        tree.update(index_max, leaf_max).unwrap();
         let proof_max = tree.prove(index_max);
         proof_max
             .verify(&leaf_max, index_max, tree.get_root())

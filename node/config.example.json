@@ -45,7 +45,7 @@
     "maxCosignRetries": 3,
     "cosignTimeoutMs": 600000,
     "amountCapWei": "100000000000000000000",
-    "staleCloseResponse": "cancel"
+    "staleCloseResponse": "replace"
   },
   "keys": {
     "seedSource": "env:DELEGATE_SEED_HEX"

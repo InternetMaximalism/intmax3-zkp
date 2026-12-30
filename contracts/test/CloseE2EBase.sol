@@ -163,7 +163,7 @@ abstract contract CloseE2EBase is Test {
             type(IntmaxRollup).creationCode,
             // Same posting-bond parameters as the deploy scripts (868bd28c added them to the
             // constructor; the printer and `_deployAll` must share this initcode byte-for-byte).
-            abi.encode(FRAUD_TREASURY, adapters.validity, adapters.withdrawal, genesis, BASE_STAKE, POST_STAKE)
+            abi.encode(FRAUD_TREASURY, adapters.validity, adapters.withdrawal, genesis, BASE_STAKE, POST_STAKE, uint256(0))
         );
     }
 

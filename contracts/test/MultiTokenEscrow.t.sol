@@ -13,8 +13,10 @@ import {
     FalseReturnERC20,
     ShortReturnERC20,
     ReentrantHookERC20,
-    SenderFeeERC20
+    SenderFeeERC20,
+    SenderSurchargeERC20
 } from "./tokens/TestTokens.sol";
+import {PostedHeads} from "./helpers/PostedHeads.sol";
 
 /// @title Multi-token L1 escrow adversarial suite (multitoken Phase 3, detail2 §N-7).
 /// @notice Covers the TM-1/TM-4/TM-10 obligations on `IntmaxRollup`: set-once token registry,
@@ -65,7 +67,8 @@ contract MultiTokenEscrowTest is Test {
             withdrawalMle,
             bytes32(0),
             0.1 ether,
-            0.001 ether
+            0.001 ether,
+            0
         );
         rollup.setKzgVerifier(BlobKZGVerifierExt(address(new TestProofDaVerifier())));
 
@@ -114,8 +117,15 @@ contract MultiTokenEscrowTest is Test {
             probeBlobs[0] = keccak256("mt_blob_probe");
             vm.blobhashes(probeBlobs);
             vm.deal(address(this), address(this).balance + 1 ether);
-            rollup.postBlockAndSubmit{value: 1 ether}(
-                batch0, keccak256("probe"), 1, finalizedRoot, rollup.pendingChainsPin()
+            rollup.postBlockAndSubmitWithHeads{value: 1 ether}(
+                batch0,
+                PostedHeads.mock(batch0),
+                keccak256("probe"),
+                1,
+                finalizedRoot,
+                rollup.pendingChainsPin(),
+                rollup.blockNumber(),
+                rollup.blockHashChain()
             );
             vpis.finalBlockNumber = rollup.blockNumber();
             vpis.finalBlockChain = rollup.blockHashChain();
@@ -138,8 +148,15 @@ contract MultiTokenEscrowTest is Test {
         blobs[0] = keccak256("mt_blob");
         vm.blobhashes(blobs);
         vm.deal(address(this), 10 ether);
-        rollup.postBlockAndSubmit{value: 1 ether}(
-            batch0, keccak256("proof"), 1, finalizedRoot, rollup.pendingChainsPin()
+        rollup.postBlockAndSubmitWithHeads{value: 1 ether}(
+            batch0,
+            PostedHeads.mock(batch0),
+            keccak256("proof"),
+            1,
+            finalizedRoot,
+            rollup.pendingChainsPin(),
+            rollup.blockNumber(),
+            rollup.blockHashChain()
         );
         assertTrue(rollup.finalize(0, finalizedRoot, vpis, mleProof), "finalize must succeed");
     }
@@ -508,6 +525,35 @@ contract MultiTokenEscrowTest is Test {
         assertEq(feeToken.balanceOf(recipient1), 0, "under-delivery rolled back");
         assertEq(rollup.pendingTokenWithdrawals(feeIndex, recipient1), 200, "credit remains retryable");
         assertEq(feeToken.balanceOf(address(rollup)), 200, "escrow custody restored");
+    }
+
+    /// Immunefi #107818 / #108111: a token that debits the Rollup MORE than it delivers leaves
+    /// the recipient delta exact while custody falls below the remaining withdrawal ledger. The
+    /// pull must also compare the Rollup's own balance delta and roll back.
+    function test_withdrawToken_senderSurcharge_revertsAndKeepsCustody() public {
+        SenderSurchargeERC20 feeToken = new SenderSurchargeERC20(1_000); // 10%
+        uint32 feeIndex = 26;
+        rollup.registerToken(feeIndex, address(feeToken));
+        address depositor = makeAddr("senderSurchargeDepositor");
+        feeToken.mint(depositor, 200);
+        vm.startPrank(depositor);
+        feeToken.approve(address(rollup), 200);
+        rollup.deposit(bytes32(uint256(1)), feeIndex, 200, bytes32(0));
+        vm.stopPrank();
+
+        IntmaxRollup.Withdrawal[] memory ws = new IntmaxRollup.Withdrawal[](2);
+        ws[0] = _leaf(recipient1, feeIndex, 100, keccak256("sender-surcharge-withdrawal-1"));
+        ws[1] = _leaf(makeAddr("surchargeVictim"), feeIndex, 100, keccak256("sender-surcharge-withdrawal-2"));
+        rollup.withdrawERC20(ws, wdProver, _withdrawalProof(ws));
+
+        feeToken.setChargedSender(address(rollup));
+        vm.prank(recipient1);
+        vm.expectRevert(IntmaxRollup.TokenWithdrawalAmountMismatch.selector);
+        rollup.withdrawToken(feeIndex, 100);
+
+        assertEq(feeToken.balanceOf(recipient1), 0, "payout rolled back");
+        assertEq(rollup.pendingTokenWithdrawals(feeIndex, recipient1), 100, "credit remains retryable");
+        assertEq(feeToken.balanceOf(address(rollup)), 200, "custody still covers the whole ledger");
     }
 
     /// ETH regression frame: the ETH path's global `totalEscrowed` semantics are untouched by the

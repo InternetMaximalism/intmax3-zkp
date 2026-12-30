@@ -116,6 +116,28 @@ impl PostCloseClaimWitness {
         &self,
         level: RegevSecurityLevel,
     ) -> Result<PostCloseClaimPublicInputs, PostCloseClaimWitnessError> {
+        self.public_inputs_checked(Some(level))
+    }
+
+    /// Public inputs of the LATE binding (`PostCloseClaimCircuit::new_late_binding`): every
+    /// check of [`Self::to_public_inputs`] except the E-3 decryption proof, with `amount` the
+    /// PUBLIC amount of the finalized base transfer.
+    ///
+    /// SECURITY (Immunefi #104981): the late lane has no decryption statement. The delta of a
+    /// payment first received after the close carries no verified E-2 proof, so the receiver
+    /// must neither decrypt it nor prove a decryption of it; `claim.claim_proof` is not read.
+    pub fn to_late_binding_public_inputs(
+        &self,
+    ) -> Result<PostCloseClaimPublicInputs, PostCloseClaimWitnessError> {
+        self.public_inputs_checked(None)
+    }
+
+    /// `e3_level = Some(level)` verifies the E-3 proof (residual claim); `None` skips it (late
+    /// binding). All other checks are shared and use public data only.
+    fn public_inputs_checked(
+        &self,
+        e3_level: Option<RegevSecurityLevel>,
+    ) -> Result<PostCloseClaimPublicInputs, PostCloseClaimWitnessError> {
         if self.claim.close_intent_digest != self.close_intent_digest {
             return Err(PostCloseClaimWitnessError::CloseIntentDigestMismatch);
         }
@@ -153,14 +175,16 @@ impl PostCloseClaimWitness {
         }
 
         // E-3 withdrawClaimZKP: receiver_amount decrypts to the public amount under receiver_pk.
-        verify_withdraw_claim(
-            level,
-            &self.receiver_pk,
-            &self.claim.receiver_amount,
-            self.amount,
-            &self.claim.claim_proof,
-        )
-        .map_err(|err| PostCloseClaimWitnessError::InvalidClaimProof(err.to_string()))?;
+        if let Some(level) = e3_level {
+            verify_withdraw_claim(
+                level,
+                &self.receiver_pk,
+                &self.claim.receiver_amount,
+                self.amount,
+                &self.claim.claim_proof,
+            )
+            .map_err(|err| PostCloseClaimWitnessError::InvalidClaimProof(err.to_string()))?;
+        }
 
         // Stage 3 (receiver-pk bind, threat-model #3): the receiver MUST be a registered member of
         // the CLOSED channel — its slot Regev pk digest must equal the witnessed receiver pk's

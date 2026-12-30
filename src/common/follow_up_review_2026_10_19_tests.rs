@@ -194,7 +194,20 @@ fn full_public_state_add_block_err_is_atomic() {
     );
     assert!(
         state
-            .add_block_with_channel(0, &[1], 0, Bytes32::default())
+            .add_block_with_channel(
+                0,
+                &[1],
+                0,
+                Bytes32::default(),
+                // A signing block carries its head digest (Immunefi #104962); the refusal under
+                // test is the channel id, not a missing digest.
+                Some(
+                    crate::circuits::validity::block_hash_chain::posted_head::PostedHead {
+                        digest: Bytes32::from_u32_slice(&[7; 8]).unwrap(),
+                        deployment: crate::common::channel::devnet_deployment(),
+                    },
+                ),
+            )
             .is_err(),
         "channel 0 with a nonzero key id must be refused"
     );

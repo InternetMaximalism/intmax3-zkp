@@ -28,11 +28,12 @@ function fakeStore(initial = {}) {
   };
 }
 
-function request(handler, { method, path, token, body, contentType = 'application/json' }) {
+function request(handler, { method, path, token, body, contentType = 'application/json', host }) {
   const encoded = body === undefined
     ? null
     : (typeof body === 'string' ? Buffer.from(body) : Buffer.from(JSON.stringify(body)));
   const headers = {};
+  if (host !== undefined) headers.host = host;
   if (token !== undefined) headers.authorization = `Bearer ${token}`;
   if (encoded) {
     headers['content-type'] = contentType;
@@ -269,5 +270,26 @@ test('only RPC availability errors are transient; contradictions remain sticky c
     'LEGACY_CURSOR_UNAUTHENTICATED',
   ]) {
     assert.equal(isTransientChainSafetyError(new ChainSafetyError(code, 'contradiction')), false);
+  }
+});
+
+test('an unauthenticated loopback listener refuses a request addressed to another name (DNS rebinding)', async () => {
+  const submitted = [];
+  const handler = createDelegateHttpHandler({
+    runtime: { async submit(event) { submitted.push(event); return { ok: true }; } },
+    store: { get() { return null; } },
+    account: { id: 7 },
+    httpSecurity: { host: '127.0.0.1', bearerToken: '', maxBodyBytes: 1024 },
+    logger: { info() {}, warn() {}, error() {} },
+  });
+  for (const host of ['evil.example:8300', 'evil.example', '127.0.0.1.evil.example:8300', undefined, '']) {
+    const refused = await request(handler, { method: 'POST', path: '/intent/send', body: { toSlot: 1, amount: 1 }, host });
+    assert.equal(refused.status, 403, String(host));
+    assert.equal((await request(handler, { method: 'GET', path: '/balance', host })).status, 403, String(host));
+  }
+  assert.equal(submitted.length, 0);
+  for (const host of ['127.0.0.1:8300', 'localhost:8300', 'LOCALHOST', '[::1]:8300']) {
+    const reached = await request(handler, { method: 'POST', path: '/intent/send', body: { toSlot: 1, amount: 1 }, host });
+    assert.notEqual(reached.status, 403, host);
   }
 });

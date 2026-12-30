@@ -18,8 +18,12 @@ router.post('/', (req, res) => {
     return res.status(400).json({ error: 'needs { type, ... }' });
   }
   if (type === 'deposit') {
-    if (!amount || !depositor || !txHash) {
-      return res.status(400).json({ error: 'deposit ticket needs { type, amount, depositor, txHash, recipientSlot }' });
+    // H5-11: the stored ticket is served back to wallets, and this journal may be the relay's
+    // own (same work directory): store only what the relay's ticket store admits, one legal
+    // shape per field (hosting/wallet/wallet-ticket-store.js).
+    const params = require('../../hosting/wallet/wallet-ticket-store').depositTicketParams({ amount, depositor, txHash, recipientSlot });
+    if (!params) {
+      return res.status(400).json({ error: 'deposit ticket needs { type, amount: decimal base units, depositor: 0x address, txHash: 0x 32-byte hash, recipientSlot }' });
     }
     const { findActiveTicket } = require('../lib/tickets');
     const existing = findActiveTicket(ch, 'deposit');
@@ -32,7 +36,7 @@ router.post('/', (req, res) => {
       status: 'l1_done',
       createdAt: Date.now(),
       updatedAt: Date.now(),
-      params: { amount: String(amount), depositor, recipientSlot: recipientSlot || 0, txHash },
+      params,
       steps: { l1: { completedAt: Date.now(), txHash }, import: null },
     });
     return res.json(ticket);

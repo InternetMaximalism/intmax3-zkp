@@ -40,6 +40,9 @@ contract FakeManagerAdvertisingSatellite {
 ///      `registerSettlementManager` exactly like a real Manager; `bindManager` checks ABI answers
 ///      only.
 contract LyingManager {
+    /// Hunt-2 T1-1: `freezeFromManager` reads both to set the post window of the freeze.
+    uint64 public constant GRACE_BEFORE_PROCESS_SECS = 600;
+    uint64 public constant challengePeriod = 1 days;
     bytes4 public channelId;
     IntmaxRollup public registry;
     address public closeFundingMaterializer;
@@ -112,7 +115,8 @@ contract MaterializerTrustBoundaryTest is Test {
             IPinnedMleVerifierV2(address(new MockPinnedMleVerifierV2(block.chainid))),
             GENESIS_ROOT,
             0.1 ether,
-            0.001 ether
+            0.001 ether,
+            0
         );
         materializer = new CloseFundingMaterializer(
             rollup,

@@ -1,10 +1,10 @@
 {
   "channel_id": 3,
-  "close_intent_digest": "0x3ade872eace3e7c0fc73ab2d3436079705f8ab5b026b0563fc7ec6034a01c77f",
+  "close_intent_digest": "0x692c87866b62c70b0f51d32a63c2d25eb4fb699fe4b8a3e7933c0719c78c0c82",
   "member_set_commitment": "0xefa42e37f3f8867e8308f46a67db4a7825789701711bc334d202d9989222b7f1",
   "close_final_state_version": 7,
   "revived_state_version": 9,
-  "revived_channel_state_digest": "0xe31e5de7599334a85cc7b02ec8d13e6bbdd8e406b1dfe957b02d018943540511",
+  "revived_channel_state_digest": "0x6452a214fe9b80bc786ebadc5950ab53b6dce8c570f74673c03e48764c2382d7",
   "member_pk_gs": [
     "0x9a3621eaeed1f4525e44f47c9479f18ccfbf0966ae2bd9e42d4889b448a14fe2",
     "0xb5f8ecb47a9a89303f80b49ce2042c1768ba082e5438e55845134620587ffb48",

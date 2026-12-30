@@ -55,6 +55,17 @@ async function handleDepositImport(event, ctx) {
     store.completeAction(actionId, 'ok');
     log.info({ event: 'DEPOSIT_IMPORTED', channel: ch.id, actionId, slot, tokenIndex });
   } catch (e) {
+    // H4-03: the CLI ran and REFUSED this deposit (it exited with a status). A refusal concerns
+    // this one deposit; rethrowing it stopped the chain watcher at this block for EVERY channel of
+    // the host (no co-signing, no timers, no later event, the stale-close response included), and
+    // anyone can make a deposit this daemon refuses. Record it, alert, and let the watcher go on:
+    // the deposit stays on L1 and is importable by the component that prepares its exit kit.
+    // Only a failure to RUN the CLI (spawn error, timeout, kill) still holds the event below.
+    if (typeof e.code === 'number') {
+      store.completeAction(actionId, 'refused');
+      await alert.raise('fault', ch.id, 'DEPOSIT_IMPORT_REFUSED', String(e.stderr || e.message || e), { txHash: event.txHash });
+      return;
+    }
     store.releaseAction(actionId); // allow a later retry (review M6); not necessarily an attack
     // (e.g. nullifier reuse is a legit refusal); alert as a fault so an operator can inspect.
     await alert.raise('fault', ch.id, 'DEPOSIT_IMPORT_FAILED', String(e.stderr || e.message || e), { txHash: event.txHash });

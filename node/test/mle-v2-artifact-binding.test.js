@@ -34,6 +34,16 @@ test('strict Node consumer accepts the canonical full/compact/ABI MLE-WHIR wire-
   );
 });
 
+test('a proof whose JSON object keys were re-ordered (sorted by a JSON value map) is the same proof', () => {
+  const sortKeys = (value) => (Array.isArray(value) ? value.map(sortKeys)
+    : value && typeof value === 'object'
+      ? Object.fromEntries(Object.keys(value).sort().map((key) => [key, sortKeys(value[key])]))
+      : value);
+  const sorted = sortKeys(fixture());
+  assert.notEqual(JSON.stringify(sorted), JSON.stringify(fixture()));
+  assert.equal(normalizeMleProof(sorted).compactProof, normalizeMleProof(fixture()).compactProof);
+});
+
 test('human-readable public inputs cannot diverge from the compact proof sent on chain', () => {
   const value = fixture();
   value.proof.publicInputs[0] = '0x0000000000000001';

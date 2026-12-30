@@ -21,15 +21,14 @@ contract LateIncomingHistoryTest is LateIncomingLifecycleTest {
             if (asset == 0) nativeAmount += amount;
             else tokenAmount += amount;
 
-            // Rebase onto the current cursor so the replay reaches the spent
-            // nullifier check rather than merely failing an old-cursor check.
-            bytes32 cursor = materializer.lateBalanceStateCommitment(channel);
+            // Replay from the same valid start, so the refusal is the spent-nullifier
+            // check (the only cross-claim uniqueness check there is) and nothing else.
             bytes32 nf = keccak256(abi.encode("incoming", i + 1));
-            bytes memory replay = _proof(cursor, keccak256(abi.encode("replay", i)), nf,
+            bytes memory replay = _proof(INITIAL, keccak256(abi.encode("replay", i)), nf,
                 recipient, asset, amount);
             vm.expectRevert(CloseFundingMaterializer.InvalidLateIncoming.selector);
             materializer.claimLateIncoming(manager, replay);
-            assertEq(materializer.lateBalanceStateCommitment(channel), cursor);
+            assertTrue(materializer.isLateClaimStart(channel, INITIAL));
             assertTrue(materializer.lateReceiveNullifierUsed(channel, nf));
             assertEq(manager.lateIncomingFundAmount(0), nativeAmount);
             assertEq(manager.lateIncomingFundAmount(TOKEN), tokenAmount);

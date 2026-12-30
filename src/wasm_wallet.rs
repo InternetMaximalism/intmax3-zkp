@@ -17,11 +17,12 @@ use wasm_bindgen::prelude::{JsValue, wasm_bindgen};
 
 use crate::{
     channel_credit_safety::{ChannelCreditBounds, OwnedPlaintexts},
-    circuits::channel::withdrawal_claim_pis::{
-        WITHDRAWAL_CLAIM_PUBLIC_INPUTS_LEN, WithdrawalClaimPublicInputs,
+    claim_delegation::{
+        CLAIM_DELEGATION_FORMAT, ClaimDelegation, FinalizedClaimContext, claim_witness,
+        prove_withdrawal_claim,
     },
     common::{
-        channel::{ChannelState, CloseIntent, CloseWithdrawal, MemberSignature, close_state_id},
+        channel::{ChannelState, MemberSignature},
         channel_id::ChannelId,
     },
     ethereum_types::{bytes32::Bytes32, u32limb_trait::U32LimbTrait},
@@ -30,11 +31,10 @@ use crate::{
         SlimInterChannelDebitPayload, SlotView, build_view_burn_send,
         build_view_inter_channel_send, build_view_refresh, build_view_send,
     },
-    utils::conversion::ToU64 as _,
     wallet_core::{
         ChannelSnapshot, InterChannelTransferDescriptor, MemberInfo, MemberKeys, SendPayload,
-        SlimSendPayload, WithdrawalClaimProver, add_signature, sign_state,
-        verify_exit_kit_preserving_successor, verify_send_transition, verify_snapshot,
+        SlimSendPayload, add_signature, sign_state, verify_exit_kit_preserving_successor,
+        verify_send_transition, verify_snapshot,
     },
 };
 
@@ -56,6 +56,10 @@ struct Session {
     /// The channel id and co-signer identities seen at the first import. The sig-cluster cannot
     /// change after deployment, so every later view must name the same set.
     pinned: Option<(ChannelId, Vec<Bytes32>)>,
+    /// The deployment digest (`deployment_digest(chain id, Rollup)`) this session works on
+    /// (hunt-2 T1-7). Set only by [`wallet_set_deployment`], which a genesis signature and every
+    /// import require. Every head this session imports, adopts or signs must name it.
+    deployment: Option<Bytes32>,
     /// The member's current balance + its encryption witness AT ONE token position:
     /// `(token_slot, amount, witness)`. `None` after a homomorphic receive.
     balance: Option<(u8, u64, AmountWitness)>,
@@ -199,6 +203,7 @@ fn keygen_with_rng(rng: &mut impl rand010::Rng) -> Result<String, JsValue> {
             view: None,
             cosigner_snapshot: None,
             pinned: None,
+            deployment: None,
             balance: None,
             pending: None,
             expected_recipient: None,
@@ -286,6 +291,56 @@ pub fn wallet_genesis_contribution(balance: u64, recipient: String) -> Result<St
     })
 }
 
+/// Tell this session which deployment it works on: the L1 chain id (decimal string) and the
+/// `IntmaxRollup` address. Returns the deployment digest (`0x`-hex) every head of this session
+/// must name.
+///
+/// SECURITY (hunt-2 T1-7): the wallet signs channel states only for this deployment. A genesis
+/// signature ([`wallet_sign_state`]) and every import of a channel head are refused until this
+/// was called: the deployment is never learned from the state being signed or imported. The host
+/// must pass the chain id and Rollup it verified with its own L1 provider, never values taken from
+/// the state it is about to have signed. One session, one deployment: a second, different value is
+/// refused.
+#[wasm_bindgen]
+pub fn wallet_set_deployment(chain_id: String, rollup: String) -> Result<String, JsValue> {
+    with_session(|session| {
+        let chain_id: u64 = chain_id
+            .trim()
+            .parse()
+            .map_err(|e| js_err(format!("chain id must be a decimal integer: {e}")))?;
+        if chain_id == 0 {
+            return Err(js_err("chain id must be nonzero"));
+        }
+        // Exactly 20 bytes: `Address::from_hex` left-pads a shorter string, which would silently
+        // name another deployment.
+        let rollup_hex = rollup.trim();
+        let rollup_digits = rollup_hex.strip_prefix("0x").unwrap_or(rollup_hex);
+        if rollup_digits.len() != 40 {
+            return Err(js_err(
+                "rollup must be a 20-byte hex address (40 hex digits)",
+            ));
+        }
+        let rollup = crate::ethereum_types::address::Address::from_hex(rollup_hex)
+            .map_err(|e| js_err(format!("rollup must be a 20-byte hex address: {e}")))?;
+        if rollup == crate::ethereum_types::address::Address::default()
+            && chain_id != crate::common::channel::LOCAL_DEVNET_CHAIN_ID
+        {
+            return Err(js_err("rollup must be a nonzero address on a public chain"));
+        }
+        let deployment = crate::common::channel::deployment_digest(chain_id, rollup);
+        match session.deployment {
+            Some(existing) if existing != deployment => Err(js_err(format!(
+                "SECURITY: this session works on deployment {existing}; refusing to switch to \
+                 {deployment} (chain {chain_id})"
+            ))),
+            _ => {
+                session.deployment = Some(deployment);
+                Ok(deployment.to_hex())
+            }
+        }
+    })
+}
+
 /// Sign a proposed (e.g. genesis) `ChannelState` after confirming our own balance slot decrypts.
 /// Returns this member's `MemberSignature`. Requires the slot to be known (via a prior import) or
 /// inferable; here the caller passes the slot explicitly.
@@ -297,6 +352,21 @@ pub fn wallet_sign_state(slot: u32, state_json: String) -> Result<String, JsValu
             return Err(js_err(
                 "state.digest does not match recomputed signing_digest()",
             ));
+        }
+        // SECURITY (hunt-2 T1-7): a genesis has no earlier head, so the deployment it names is
+        // compared with the one the host configured from its own L1 view. Unconfigured, or a
+        // genesis of another Rollup or chain (or of none), is refused before any other check.
+        let deployment = session.deployment.ok_or_else(|| {
+            js_err(
+                "call wallet_set_deployment(chainId, rollup) before signing a genesis: the \
+                 wallet signs only for a deployment it was told to work on",
+            )
+        })?;
+        if state.deployment != deployment {
+            return Err(js_err(format!(
+                "SECURITY: the genesis names deployment {}, this wallet signs only for {deployment}",
+                state.deployment
+            )));
         }
         // SECURITY: this entry signs WITHOUT head/linkage checks, so restrict it to genesis only
         // (epoch 1, version 0). All later states are signed via `wallet_cosign`, which verifies the
@@ -346,6 +416,12 @@ pub fn wallet_sign_state(slot: u32, state_json: String) -> Result<String, JsValu
             )
             .map_err(|e| js_err(format!("cannot decrypt own slot {slot} token {t}: {e}")))?;
         }
+        // SECURITY: a genesis has no predecessor and no transition proof, so nothing bounds a
+        // cell this signer cannot open. Every active cell must be the canonical zero ciphertext
+        // or this wallet's own (decrypted above): a foreign non-zero cell could hold a plaintext
+        // at or above 2^64, which no decrypted send can spend and no withdrawal claim can open.
+        ChannelCreditBounds::opening(&state, &owned_credit_plaintexts(session, &state, slot)?)
+            .map_err(|e| js_err(format!("genesis refused: {e}")))?;
         // Cosigner space: slot < member_count <= MAX_SIG_CLUSTER (checked above), so u8 fits.
         let sig: MemberSignature = sign_state(&session.keys, slot as u8, &state).map_err(js_err)?;
         serde_json::to_string(&sig).map_err(js_err)
@@ -449,6 +525,29 @@ fn adopt_view(session: &mut Session, view: SlotView) -> Result<BalanceReport, Js
             ));
         }
         _ => {}
+    }
+    // SECURITY (hunt-2 T1-7): one session, one deployment. The verified head's deployment word
+    // (part of the digest its co-signers signed) must be the one this session was configured
+    // for; a head that names none is not a head of any Rollup.
+    let head_deployment = view.state.deployment;
+    if head_deployment == Bytes32::default() {
+        return Err(js_err(
+            "SECURITY: the signed head names no deployment; refusing it",
+        ));
+    }
+    // No trust on first import: whoever serves the view must not choose the deployment, so an
+    // unconfigured session adopts nothing.
+    let Some(deployment) = session.deployment else {
+        return Err(js_err(
+            "call wallet_set_deployment(chainId, rollup) before importing a channel head: the \
+             wallet adopts only heads of the deployment it was told to work on",
+        ));
+    };
+    if deployment != head_deployment {
+        return Err(js_err(
+            "SECURITY: the view is a head of another deployment (chain / Rollup) than this \
+             wallet works on; refusing it",
+        ));
     }
     assert_own_recipient_bound(session, &view)?;
     if session.slot.is_some_and(|slot| slot != view.slot) {
@@ -555,55 +654,12 @@ pub fn wallet_balance() -> Result<String, JsValue> {
     })
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct FinalizedClaimContext {
-    close_intent_digest: Bytes32,
-    final_channel_state_digest: Bytes32,
-    final_balance_state_h1: Bytes32,
-}
-
-/// Exact `ChannelSettlementManager.WithdrawalClaim` calldata, derived only from proved public
-/// inputs. `amount` is a decimal string so JavaScript cannot round a legitimate u64 wei value.
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct WithdrawalClaimDescriptor {
-    close_intent_digest: String,
-    member_pk_g: String,
-    recipient: String,
-    user_amount_digest: String,
-    #[serde(serialize_with = "ser_u64_dec_string")]
-    amount: u64,
-    token_slot: u8,
-    token_index: u32,
-    withdrawal_nullifier: String,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct WithdrawalClaimArtifact {
-    claim: WithdrawalClaimDescriptor,
-    /// Strict canonical wire-v3 full fixture emitted by the MLE V2 API. It contains the public
-    /// proof and verifier metadata, never the Regev secret witness. The Node submitter
-    /// validates its duplicated views and submits the exact `.compactProof.bytes`; it must
-    /// never reconstruct an ABI proof tuple.
-    mle_proof: serde_json::Value,
-}
-
 /// Produce a complete on-chain withdrawal-claim artifact without exporting the Regev secret.
+/// The bindings and self-verification are [`crate::claim_delegation::prove_withdrawal_claim`]'s.
 ///
-/// Fail-closed binding order:
-/// 1. the in-memory snapshot has already passed `wallet_import_channel`'s signature/root checks;
-/// 2. its state digest and H1 must equal the manager's finalized values supplied by the caller;
-/// 3. the close state-id is recomputed from the signed state and its next freeze nonce, and must
-///    equal the manager's finalized close-intent digest;
-/// 4. the claim circuit opens this wallet's active slot, binds its signed recipient and Regev pk,
-///    and proves decryption of the selected token ciphertext;
-/// 5. both the inner proof and the MLE/WHIR wrapper self-verify before any artifact is returned.
-///
-/// The caller may import an older, locally archived signed snapshot before calling this function
-/// when an adversary finalized a stale close. That import is authenticated exactly like a live
-/// snapshot and the three finalized bindings above prevent proving against the wrong history.
+/// The plonky2 claim circuit does not fit a wasm32 address space, so a deployed wallet uses
+/// [`wallet_claim_delegation`] and a prover it chooses; this entry point remains for a WASM
+/// target that can hold the circuit.
 #[wasm_bindgen]
 pub fn wallet_withdrawal_claim(
     finalized_context_json: String,
@@ -613,94 +669,54 @@ pub fn wallet_withdrawal_claim(
         let finalized: FinalizedClaimContext =
             serde_json::from_str(&finalized_context_json).map_err(js_err)?;
         let view = current_view(session)?;
-        let state = &view.state;
-
-        if state.digest != finalized.final_channel_state_digest {
-            return Err(js_err(
-                "imported slot view is not the manager's finalized channel state",
-            ));
-        }
-        let balance_h1 = state.balance_state.h1();
-        if balance_h1 != finalized.final_balance_state_h1 {
-            return Err(js_err(
-                "imported slot view balance H1 is not the manager's finalized H1",
-            ));
-        }
-        let finalized_freeze_nonce = state
-            .close_freeze_nonce
-            .checked_add(1)
-            .ok_or_else(|| js_err("finalized close freeze nonce overflow"))?;
-        let expected_close_id =
-            close_state_id(state.channel_id, state.digest, finalized_freeze_nonce);
-        if expected_close_id != finalized.close_intent_digest {
-            return Err(js_err(
-                "manager finalized close-intent digest is not the close state-id of the imported view",
-            ));
-        }
-        let close_tx = CloseWithdrawal {
-            channel_id: state.channel_id,
-            final_channel_state_digest: state.digest,
-            final_balance_state_h1: balance_h1,
-            intmax_state_root: state.channel_fund.intmax_state_root,
-            burn_tx_hash: Bytes32::default(),
-            burn_amount: state.channel_fund.amounts[0],
-            zkp: Vec::new(),
-        };
-        let close_intent = CloseIntent::from_header(state, &close_tx).map_err(js_err)?;
-        if close_intent.signing_digest() != finalized.close_intent_digest {
-            return Err(js_err(
-                "locally reconstructed finalized close state-id mismatch",
-            ));
-        }
-
-        let recipient = view.row.recipient;
-        let prover = WithdrawalClaimProver::new();
-        let witness = WithdrawalClaimProver::full_witness_from_view(
+        let artifact = prove_withdrawal_claim(
             &view,
             token_slot,
             session.keys.pk_g(),
             &session.keys.regev_pk,
             &session.keys.regev_sk,
-            &close_intent,
-            &close_tx,
-            LEVEL,
+            &finalized,
         )
         .map_err(js_err)?;
-        let proof = prover.prove(&witness).map_err(js_err)?;
-        prover
-            .vd()
-            .verify(proof.clone())
-            .map_err(|e| js_err(format!("withdrawal claim self-verification failed: {e:?}")))?;
-        let mle_json = prover.prove_mle(&proof).map_err(js_err)?;
-
-        let pi_limbs = proof.public_inputs[..WITHDRAWAL_CLAIM_PUBLIC_INPUTS_LEN].to_u64_vec();
-        let pis = WithdrawalClaimPublicInputs::from_u64_slice(&pi_limbs).map_err(js_err)?;
-        if pis.close_intent_digest != finalized.close_intent_digest
-            || pis.final_balance_state_h1 != finalized.final_balance_state_h1
-            || pis.channel_id != state.channel_id
-            || pis.recipient != recipient
-            || pis.token_slot != token_slot
-        {
-            return Err(js_err(
-                "proved withdrawal public inputs differ from the finalized local statement",
-            ));
-        }
-
-        let artifact = WithdrawalClaimArtifact {
-            claim: WithdrawalClaimDescriptor {
-                close_intent_digest: pis.close_intent_digest.to_string(),
-                member_pk_g: pis.member_pk_g.to_string(),
-                recipient: pis.recipient.to_hex(),
-                user_amount_digest: pis.user_amount_digest.to_string(),
-                amount: pis.amount,
-                token_slot: pis.token_slot,
-                token_index: pis.token_index,
-                withdrawal_nullifier: pis.withdrawal_nullifier.to_string(),
-            },
-            mle_proof: serde_json::from_str(&mle_json)
-                .map_err(|e| js_err(format!("invalid MLE exporter JSON: {e}")))?,
-        };
         serde_json::to_string(&artifact).map_err(js_err)
+    })
+}
+
+/// Export what a prover needs to build this wallet's withdrawal claim for `token_slot` of the
+/// finalized close: the slot view, the finalized context and the slot's Regev key pair.
+///
+/// SECURITY: the returned JSON contains the Regev SECRET key. Whoever receives it can decrypt
+/// this slot's amounts under that key; it cannot move funds (the claim pays only the slot's
+/// signed recipient, and the signing key stays in this session). The same bindings as the proof
+/// itself are checked first, so a delegation is only produced for a claim that can be paid.
+#[wasm_bindgen]
+pub fn wallet_claim_delegation(
+    finalized_context_json: String,
+    token_slot: u8,
+) -> Result<String, JsValue> {
+    with_session(|session| {
+        let finalized: FinalizedClaimContext =
+            serde_json::from_str(&finalized_context_json).map_err(js_err)?;
+        let view = current_view(session)?;
+        claim_witness(
+            &view,
+            token_slot,
+            session.keys.pk_g(),
+            &session.keys.regev_pk,
+            &session.keys.regev_sk,
+            &finalized,
+        )
+        .map_err(js_err)?;
+        let delegation = ClaimDelegation {
+            format: CLAIM_DELEGATION_FORMAT,
+            view,
+            member_pk_g: session.keys.pk_g(),
+            regev_pk: session.keys.regev_pk.clone(),
+            regev_sk: session.keys.regev_sk.s.clone(),
+            token_slot,
+            finalized,
+        };
+        serde_json::to_string(&delegation).map_err(js_err)
     })
 }
 
@@ -985,6 +1001,15 @@ pub fn wallet_cosign(payload_json: String) -> Result<String, JsValue> {
         // release a signature over an H2=0 successor whose exact backing statement equals the
         // durable head's. This is the same refusal the CLI applies at its signing primitive.
         verify_exit_kit_preserving_successor(&snapshot.state, &next).map_err(js_err)?;
+        // SECURITY (hunt-2 T1-7): the successor names this session's deployment. The check
+        // above already ties it to the durable head's word; this one ties it to the word the
+        // session was configured for or pinned to at its first verified import, so a signature
+        // is never released for another Rollup or chain.
+        if session.deployment != Some(next.deployment) {
+            return Err(js_err(
+                "SECURITY: the proposed state names another deployment than this wallet works on",
+            ));
+        }
         let before_bounds = credit_bounds_for(session, &snapshot.state, slot)?;
         let after_bounds = before_bounds
             .advance_authenticated(

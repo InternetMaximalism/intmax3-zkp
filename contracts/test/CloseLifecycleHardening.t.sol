@@ -38,7 +38,8 @@ contract CloseLifecycleHardeningTest is CloseSettlementBase {
                 manager.registeredMemberSetCommitment(),
                 closeFinalStateVersion,
                 request.revivedStateVersion,
-                request.revivedChannelStateDigest
+                request.revivedChannelStateDigest,
+                manager.deploymentDigest()
             )
         );
     }
@@ -51,6 +52,17 @@ contract CloseLifecycleHardeningTest is CloseSettlementBase {
             revivedStateVersion: revivedVersion,
             revivedChannelStateDigest: keccak256(abi.encodePacked("revived", revivedVersion))
         });
+    }
+
+    /// Immunefi #104920: a pending close can be cancelled only once the era's first intent is
+    /// `MIN_CLOSE_RESPONSE_SECS` old (half the challenge period on a short devnet window).
+    function _elapseCancelDelay() internal {
+        vm.warp(vm.getBlockTimestamp() + manager.MIN_CLOSE_RESPONSE_SECS());
+    }
+
+    /// Immunefi #105667: after a cancel no close can be requested before `closeThawUntil`.
+    function _elapseThaw() internal {
+        vm.warp(manager.closeThawUntil());
     }
 
     /// An era-1 close intent at an explicit `(epoch, stateVersion)`. Era 1 is the ONLY era a real
@@ -154,6 +166,7 @@ contract CloseLifecycleHardeningTest is CloseSettlementBase {
         ChannelSettlementManager.CloseIntent memory first = _intentAt(9, 12);
         manager.submitCloseIntent(first, _closeProof(first));
 
+        _elapseCancelDelay();
         manager.cancelClose(
             _cancelRequest(manager.computeCloseIntentDigest(first), 13),
             _cancelProof(_cancelRequest(manager.computeCloseIntentDigest(first), 13))
@@ -162,6 +175,7 @@ contract CloseLifecycleHardeningTest is CloseSettlementBase {
             uint256(manager.channelStatus()),
             uint256(ChannelSettlementManager.ChannelLifecycleStatus.Active)
         );
+        _elapseThaw();
         // ── round 2: the channel must still be closable by an ORDINARY era-1 proof ──
         //
         // Deliberately NOT asserting the counter here first: the whole point is that the next two
@@ -196,6 +210,7 @@ contract CloseLifecycleHardeningTest is CloseSettlementBase {
         assertEq(staleGeneration, 1, "first request generation");
 
         ChannelSettlementManager.CancelCloseRequest memory cancellation = _cancelRequest(digest, 13);
+        _elapseCancelDelay();
         manager.cancelClose(cancellation, _cancelProof(cancellation));
         assertEq(manager.currentCloseFreezeNonce(), 0, "proof era is restored for liveness");
         assertEq(manager.closeRequestGeneration(), staleGeneration, "generation is never restored");
@@ -205,11 +220,12 @@ contract CloseLifecycleHardeningTest is CloseSettlementBase {
         vm.prank(alice);
         vm.expectRevert(ChannelSettlementManager.InvalidFreezeNonce.selector);
         manager.requestClose(0, 0);
+        _elapseThaw();
         vm.prank(alice);
         manager.requestClose(0, 13);
         assertEq(manager.closeRequestGeneration(), staleGeneration + 1, "fresh request advances generation");
 
-        vm.warp(block.timestamp + GRACE);
+        vm.warp(vm.getBlockTimestamp() + GRACE);
         manager.submitCloseIntent(intent, _closeProof(intent));
         assertEq(manager.getPendingClose().closeIntentDigest, digest, "test requires digest reuse");
         vm.warp(uint256(manager.getPendingClose().challengeDeadline) + 1);
@@ -236,7 +252,10 @@ contract CloseLifecycleHardeningTest is CloseSettlementBase {
             _requestCloseAndElapseGrace();
             assertEq(manager.currentCloseFreezeNonce(), 1, "era is always 1 inside a frozen round");
 
-            ChannelSettlementManager.CloseIntent memory intent = _intentAt(9, 12);
+            // Immunefi #104992: one cancel per close. Each round therefore closes a DIFFERENT
+            // signed state (12, 14, 16) and is cancelled by its successor (13, 15, 17); re-closing
+            // the already-cancelled state is pinned in `AuditFixCSMCloseCancelTiming.t.sol`.
+            ChannelSettlementManager.CloseIntent memory intent = _intentAt(9, 12 + 2 * round);
             manager.submitCloseIntent(intent, _closeProof(intent));
 
             bytes32 digest = manager.computeCloseIntentDigest(intent);
@@ -247,11 +266,11 @@ contract CloseLifecycleHardeningTest is CloseSettlementBase {
             // whole A1 fix, and this test is the reason the property is stated as "the era does not
             // drift across repeated HONEST cycles": an honest party who really does hold newer
             // material each round is unaffected by the floor, which is what is pinned here.
-            uint64 revived = 13 + round;
+            uint64 revived = 13 + 2 * round;
+            bytes memory cancelProof = _cancelProof(_cancelRequest(digest, revived));
+            _elapseCancelDelay();
             vm.prank(mallory);
-            manager.cancelClose(
-                _cancelRequest(digest, revived), _cancelProof(_cancelRequest(digest, revived))
-            );
+            manager.cancelClose(_cancelRequest(digest, revived), cancelProof);
             assertEq(
                 manager.highestCancelledRevivedStateVersion(),
                 revived,
@@ -262,6 +281,7 @@ contract CloseLifecycleHardeningTest is CloseSettlementBase {
             assertEq(manager.closeRequestedAt(), 0);
             assertEq(manager.closeChallengeHorizon(), 0, "the era's H-3 horizon dies with it");
             assertTrue(manager.isNativeSendAllowed(0), "era-0 signed states can send again");
+            _elapseThaw();
         }
     }
 
@@ -295,7 +315,9 @@ contract CloseLifecycleHardeningTest is CloseSettlementBase {
 
         // strictly newer is accepted
         ChannelSettlementManager.CancelCloseRequest memory ok = _cancelRequest(digest, 21);
-        manager.cancelClose(ok, _cancelProof(ok));
+        bytes memory okProof = _cancelProof(ok);
+        _elapseCancelDelay();
+        manager.cancelClose(ok, okProof);
         assertFalse(manager.getPendingClose().active);
     }
 
@@ -348,9 +370,13 @@ contract CloseLifecycleHardeningTest is CloseSettlementBase {
     ///
     /// R3-2 (round 3): admission now runs to the horizon rather than stopping `minResponse` short of
     /// it, and the guarantee is delivered by flooring each admitted rung's deadline instead of by
-    /// refusing the rung. The ladder's absolute end therefore moves from `horizon` to
-    /// `horizon + MIN_CLOSE_RESPONSE_SECS` — still a fixed cap, independent of the number of rungs,
-    /// which is the property H-3 exists to provide.
+    /// refusing the rung.
+    ///
+    /// Immunefi #104922: there is no fixed `horizon + MIN_CLOSE_RESPONSE_SECS` end any more. That
+    /// end cut the floor back, so a rung landing in the tail kept less than `minResponse` and one
+    /// landing at the end kept zero. Up to the horizon the H-3 cap is unchanged; a rung landing
+    /// after it gets exactly `now + minResponse`, and the game ends when no strictly newer signed
+    /// state is submitted inside that interval.
     ///
     /// TEST INTEGRITY: every "what time is it now" read goes through `vm.getBlockTimestamp()`, NOT
     /// `block.timestamp`. Under `via_ir = true` the Yul optimizer treats `TIMESTAMP` as movable and
@@ -407,42 +433,50 @@ contract CloseLifecycleHardeningTest is CloseSettlementBase {
             "every rung of the ladder landed within the era's absolute horizon"
         );
 
-        // R3-4: the last rung's already-budgeted response tail remains open to a strictly-newer
-        // close (cancel material may have been consumed in an earlier era), but that response must
-        // not move the fixed `horizon + minResponse` end.
-        ChannelSettlementManager.CloseIntent memory tooLate = _intentAt(9, version + 1);
-        bytes memory tooLateProof = _closeProof(tooLate);
+        // R3-4 / Immunefi #104922: the last rung's response tail remains open to a strictly-newer
+        // close (cancel material may have been consumed in an earlier era), and that response
+        // keeps a FULL response interval of its own, wherever in the tail it lands.
+        ChannelSettlementManager.CloseIntent memory tail = _intentAt(9, version + 1);
+        bytes memory tailProof = _closeProof(tail);
         vm.warp(uint256(horizon) + 1);
-        assertGe(
-            manager.getPendingClose().challengeDeadline,
-            vm.getBlockTimestamp(),
-            "the raw deadline check alone would still admit this rung"
-        );
-        manager.submitCloseIntent(tooLate, tooLateProof);
+        manager.submitCloseIntent(tail, tailProof);
         assertEq(
             manager.getPendingClose().challengeDeadline,
-            horizon + minResponse,
-            "tail replacement must not extend the absolute end"
+            horizon + 1 + minResponse,
+            "#104922: a tail replacement keeps the whole response floor"
         );
 
-        // It closes permanently one second after that fixed end.
+        // The former zero-length rung: a replacement landing exactly at the previous fixed end
+        // (`horizon + minResponse`) is still admitted and is NOT finalizable one second later.
+        ChannelSettlementManager.CloseIntent memory atOldEnd = _intentAt(9, version + 2);
+        bytes memory atOldEndProof = _closeProof(atOldEnd);
+        vm.warp(uint256(horizon) + minResponse);
+        manager.submitCloseIntent(atOldEnd, atOldEndProof);
+        assertEq(
+            manager.getPendingClose().challengeDeadline,
+            horizon + 2 * minResponse,
+            "#104922: the rung at the old absolute end gets minResponse, not zero"
+        );
+        bytes32 pendingDigest = manager.getPendingClose().closeIntentDigest;
+        uint64 generation = manager.closeRequestGeneration();
         vm.warp(uint256(horizon) + minResponse + 1);
-        ChannelSettlementManager.CloseIntent memory afterEnd = _intentAt(9, version + 2);
+        vm.expectRevert(ChannelSettlementManager.ChallengeWindowOpen.selector);
+        manager.finalizeCloseGuarded(pendingDigest, generation);
+
+        // The pending deadline is the only admission bound: one second past it nothing is admitted.
+        vm.warp(uint256(horizon) + 2 * minResponse + 1);
+        ChannelSettlementManager.CloseIntent memory afterEnd = _intentAt(9, version + 3);
         bytes memory afterEndProof = _closeProof(afterEnd);
         vm.expectRevert(ChannelSettlementManager.ChallengeWindowClosed.selector);
         manager.submitCloseIntent(afterEnd, afterEndProof);
 
-        manager.finalizeCloseGuarded(manager.getPendingClose().closeIntentDigest, manager.closeRequestGeneration());
+        manager.finalizeCloseGuarded(pendingDigest, generation);
         assertEq(
             uint256(manager.channelStatus()),
             uint256(ChannelSettlementManager.ChannelLifecycleStatus.Closed),
             "exit is reachable strictly after the final response deadline"
         );
-        assertEq(
-            vm.getBlockTimestamp(),
-            uint256(horizon) + minResponse + 1,
-            "finalization is one timestamp after horizon + MIN_CLOSE_RESPONSE_SECS"
-        );
+        assertEq(manager.finalizedStateVersion(), version + 2, "the newest submitted state settled");
     }
 
     /// The horizon is per-era, not per-manager: a cancelled era leaves no residue that would shrink
@@ -456,13 +490,15 @@ contract CloseLifecycleHardeningTest is CloseSettlementBase {
         ChannelSettlementManager.CloseIntent memory first = _intentAt(9, 12);
         manager.submitCloseIntent(first, _closeProof(first));
         bytes32 digest = manager.computeCloseIntentDigest(first);
-        manager.cancelClose(_cancelRequest(digest, 13), _cancelProof(_cancelRequest(digest, 13)));
+        bytes memory cancelProof = _cancelProof(_cancelRequest(digest, 13));
+        _elapseCancelDelay();
+        manager.cancelClose(_cancelRequest(digest, 13), cancelProof);
         assertEq(manager.closeChallengeHorizon(), 0, "cleared on cancel");
 
         // A long time later, a fresh era must get a FULL window — not a deadline in the past.
-        vm.warp(block.timestamp + 30 days);
+        vm.warp(vm.getBlockTimestamp() + 30 days);
         _requestCloseAndElapseGrace();
-        uint64 t1 = uint64(block.timestamp);
+        uint64 t1 = uint64(vm.getBlockTimestamp());
         ChannelSettlementManager.CloseIntent memory second = _intentAt(10, 30);
         manager.submitCloseIntent(second, _closeProof(second));
         assertEq(manager.getPendingClose().challengeDeadline, t1 + CHALLENGE_PERIOD);

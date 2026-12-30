@@ -33,10 +33,16 @@ test('policy: compareVersion is lexicographic (epoch, stateVersion)', () => {
   assert.equal(policy.compareVersion({ epoch: 1, stateVersion: 5 }, { epoch: 1, stateVersion: 5 }), 0);
 });
 
-test('policy: staleCloseResponse honors config, defaults to cancel', () => {
-  assert.equal(policy.staleCloseResponse({ staleCloseResponse: 'challenge' }), 'challenge');
-  assert.equal(policy.staleCloseResponse({}), 'cancel');
-  assert.equal(policy.staleCloseResponse({ staleCloseResponse: 'bogus' }), 'cancel');
+// hunt-2 T1-2: "replace when backable" is the preferred answer to a stale close; 'cancel' first
+// only when configured. Either way the other response is the fallback.
+test('policy: staleCloseResponse honors config, defaults to replace', () => {
+  assert.equal(policy.staleCloseResponse({ staleCloseResponse: 'challenge' }), 'replace', 'the older name');
+  assert.equal(policy.staleCloseResponse({ staleCloseResponse: 'replace' }), 'replace');
+  assert.equal(policy.staleCloseResponse({ staleCloseResponse: 'cancel' }), 'cancel');
+  assert.equal(policy.staleCloseResponse({}), 'replace');
+  assert.equal(policy.staleCloseResponse({ staleCloseResponse: 'bogus' }), 'replace');
+  assert.deepEqual(policy.staleCloseResponseOrder({}), ['replace', 'cancel']);
+  assert.deepEqual(policy.staleCloseResponseOrder({ staleCloseResponse: 'cancel' }), ['cancel', 'replace']);
 });
 
 // ---- store idempotency + crash-safety ----

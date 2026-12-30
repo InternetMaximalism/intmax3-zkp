@@ -12,6 +12,8 @@ contract ExitRollupHarness {
     address public materializer;
     uint64 public blockNumber;
     uint64 public latestFinalizedBlockNumber;
+    /// Read by `bindManager` when the post journal starts (Immunefi #104937).
+    uint64 public depositCount;
     mapping(uint32 => bytes32) public channelMemberSetCommitment;
     mapping(bytes32 => bool) public isFinalizedStateRoot;
     uint256 public totalEscrowed;
@@ -21,6 +23,10 @@ contract ExitRollupHarness {
 
     function setRegisteredChannel(uint32 channelId) external {
         channelMemberSetCommitment[channelId] = bytes32(uint256(1));
+    }
+
+    function setDepositCount(uint64 count) external {
+        depositCount = count;
     }
 
     function setHead(uint64 head, uint64 finalized) external {
@@ -65,6 +71,9 @@ contract ExitRollupHarness {
 }
 
 contract ExitManagerHarness {
+    /// Hunt-2 T1-1: `freezeFromManager` reads both to set the post window of the freeze.
+    uint64 public constant GRACE_BEFORE_PROCESS_SECS = 600;
+    uint64 public constant challengePeriod = 1 days;
     bytes4 public immutable channelId;
     address public immutable registry;
     address public immutable closeFundingMaterializer;
@@ -161,7 +170,11 @@ contract SignerIndependentExitTest is Test {
         assertEq(address(materializer.backingMleVerifier()), address(verifier), "backing adapter pinned");
     }
 
-    function test_bindingUsesCanonicalHeadAsPrehistoryFloor() external {
+    /// Immunefi #104937. Binding no longer writes the Rollup head into the channel's journal:
+    /// a satellite installed on a Rollup that has blocks but never took a deposit starts an
+    /// exact journal (no floor), so a channel that has not sent keeps `lastPostedBlock == 0` and
+    /// its genesis head (processed-send block 0) stays closable.
+    function test_bindingDoesNotFloorTheJournalAtTheRollupHead() external {
         ExitRollupHarness laterRollup = new ExitRollupHarness();
         laterRollup.setHead(9, 9);
         laterRollup.setRegisteredChannel(CHANNEL);
@@ -169,11 +182,42 @@ contract SignerIndependentExitTest is Test {
             new CloseFundingMaterializer(IntmaxRollup(payable(address(laterRollup))), verifier, verifier, verifier);
         ExitManagerHarness laterManager = new ExitManagerHarness(bytes4(CHANNEL), address(laterRollup), address(later));
         laterRollup.bind(later, address(laterManager));
+        assertEq(later.lastPostedBlock(CHANNEL), 0);
+        assertEq(later.unjournaledHistoryFloor(), 0);
+    }
+
+    /// The one case the journal cannot vouch for: posts made before this satellite existed on a
+    /// Rollup that had already taken deposits. There the conservative floor of the old rule is
+    /// kept, fixed at the first binding, and applied only to a channel with no journaled post.
+    function test_bindingKeepsTheFloorOnlyForUnjournaledHistoryOfARollupThatHadDeposits() external {
+        ExitRollupHarness laterRollup = new ExitRollupHarness();
+        laterRollup.setHead(9, 9);
+        laterRollup.setDepositCount(3);
+        laterRollup.setRegisteredChannel(CHANNEL);
+        laterRollup.setRegisteredChannel(8);
+        laterRollup.setRegisteredChannel(9);
+        CloseFundingMaterializer later =
+            new CloseFundingMaterializer(IntmaxRollup(payable(address(laterRollup))), verifier, verifier, verifier);
+        laterRollup.bind(later, address(new ExitManagerHarness(bytes4(CHANNEL), address(laterRollup), address(later))));
+        assertEq(later.unjournaledHistoryFloor(), 9);
         assertEq(later.lastPostedBlock(CHANNEL), 9);
+
+        // Channel 8 posts while unbound: journaled, so its later binding is exact (12, not the
+        // head 14). Channel 9 never posts after the journal started: the fixed floor 9, not 14.
+        laterRollup.post(later, 8, 12);
+        laterRollup.setHead(14, 14);
+        laterRollup.bind(later, address(new ExitManagerHarness(bytes4(uint32(8)), address(laterRollup), address(later))));
+        laterRollup.bind(later, address(new ExitManagerHarness(bytes4(uint32(9)), address(laterRollup), address(later))));
+        assertEq(later.lastPostedBlock(8), 12);
+        assertEq(later.lastPostedBlock(9), 9);
+        assertEq(later.unjournaledHistoryFloor(), 9);
     }
 
     function test_freezeRejectsPost_cancelExactGenerationRestoresPosting() external {
         manager.requestClose();
+        // Hunt-2 T1-1: a frozen channel still takes posts until `frozenPostDeadline`; this test
+        // is about the state after that window, where the old refusal is unchanged.
+        vm.warp(materializer.frozenPostDeadline(CHANNEL) + 1);
         vm.expectRevert(CloseFundingMaterializer.ChannelExitAlreadyFrozen.selector);
         rollup.post(materializer, CHANNEL, 1);
 
@@ -243,9 +287,10 @@ contract SignerIndependentExitTest is Test {
             "the close lifecycle has started"
         );
 
+        // Hunt-3 C1: admission needs an attested backing only; finalization asks for a current one.
         vm.prank(address(manager));
-        vm.expectRevert(CloseFundingMaterializer.BackingProofNotAttested.selector);
         materializer.requireSignedHeadBacking(CHANNEL, PRE_BURN_SETTLED, PRE_BURN_TFD);
+        assertFalse(materializer.hasSignedHeadBacking(address(manager), CHANNEL, PRE_BURN_SETTLED, PRE_BURN_TFD, true));
 
         vm.prank(address(manager));
         materializer.requireSignedHeadBacking(CHANNEL, POST_BURN_SETTLED, POST_BURN_TFD);
@@ -298,9 +343,10 @@ contract SignerIndependentExitTest is Test {
         );
 
         manager.requestClose();
+        // Hunt-3 C1: admission needs an attested backing only; finalization asks for a current one.
         vm.prank(address(manager));
-        vm.expectRevert(CloseFundingMaterializer.BackingProofNotAttested.selector);
         materializer.requireSignedHeadBacking(CHANNEL, PRE_BURN_SETTLED, PRE_BURN_TFD);
+        assertFalse(materializer.hasSignedHeadBacking(address(manager), CHANNEL, PRE_BURN_SETTLED, PRE_BURN_TFD, true));
 
         // Even a finalized pre-burn close cannot materialize through the re-anchored proof.
         (uint32[] memory tokens, uint256[] memory amounts) = _twoTokenVector(11, 29);
@@ -354,7 +400,11 @@ contract SignerIndependentExitTest is Test {
         manager.requestClose();
         assertEq(materializer.frozenGeneration(CHANNEL), 1, "the Manager froze the journal");
 
-        // The burn was signed but its block was not posted before the freeze: it never will be.
+        // Hunt-2 T1-1: a frozen channel still takes posts until `frozenPostDeadline`; this test
+        // is about the state after that window, where the old refusal is unchanged.
+        vm.warp(materializer.frozenPostDeadline(CHANNEL) + 1);
+        // The burn was signed but its block was posted neither before the freeze nor inside its
+        // post window: it never will be.
         vm.expectRevert(CloseFundingMaterializer.ChannelExitAlreadyFrozen.selector);
         rollup.post(materializer, CHANNEL, 4);
         assertEq(materializer.lastPostedBlock(CHANNEL), 3, "journal unchanged by the refused post");
@@ -377,11 +427,55 @@ contract SignerIndependentExitTest is Test {
         rollup.setHead(5, 5);
         manager.requestClose();
         assertEq(materializer.frozenGeneration(CHANNEL), 2, "a fresh freeze generation");
+        // Hunt-3 C1: admission needs an attested backing only; finalization asks for a current one.
         vm.prank(address(manager));
-        vm.expectRevert(CloseFundingMaterializer.BackingProofNotAttested.selector);
         materializer.requireSignedHeadBacking(CHANNEL, PRE_BURN_SETTLED, PRE_BURN_TFD);
+        assertFalse(materializer.hasSignedHeadBacking(address(manager), CHANNEL, PRE_BURN_SETTLED, PRE_BURN_TFD, true));
+        vm.warp(materializer.frozenPostDeadline(CHANNEL) + 1);
         vm.expectRevert(CloseFundingMaterializer.ChannelExitAlreadyFrozen.selector);
         rollup.post(materializer, CHANNEL, 6);
+    }
+
+    /// Hunt-2 T1-1 (satellite half): a burn block the sig-cluster signed before the freeze is
+    /// journaled inside the freeze's post window. From that post on the pre-burn backing is not
+    /// current, so no close can settle the pre-burn vector; a rollback of the block (it never
+    /// became final, so its burn was never paid) makes that backing current again; after the
+    /// window the post is refused as before.
+    function test_burnOrdering_postInsideFreezeWindowStalesThePreBurnBacking() external {
+        rollup.post(materializer, CHANNEL, 3);
+        rollup.setHead(3, 3);
+        materializer.attestSignedHeadBacking(_m(manager), _proof(3, PRE_BURN_SETTLED, PRE_BURN_TFD, BACKING_ROOT));
+
+        manager.requestClose();
+        uint64 postDeadline = materializer.frozenPostDeadline(CHANNEL);
+        assertEq(postDeadline, vm.getBlockTimestamp() + 600 + 1 days, "freeze + grace + challenge period");
+        assertTrue(materializer.hasSignedHeadBacking(address(manager), CHANNEL, PRE_BURN_SETTLED, PRE_BURN_TFD, true));
+
+        vm.warp(postDeadline);
+        rollup.post(materializer, CHANNEL, 4);
+        assertEq(materializer.lastPostedBlock(CHANNEL), 4, "journaled while frozen");
+        assertFalse(materializer.hasSignedHeadBacking(address(manager), CHANNEL, PRE_BURN_SETTLED, PRE_BURN_TFD, true));
+        // Hunt-3 C1: admission needs an attested backing only; finalization asks for a current one.
+        vm.prank(address(manager));
+        materializer.requireSignedHeadBacking(CHANNEL, PRE_BURN_SETTLED, PRE_BURN_TFD);
+        assertFalse(materializer.hasSignedHeadBacking(address(manager), CHANNEL, PRE_BURN_SETTLED, PRE_BURN_TFD, true));
+
+        rollup.rollback(materializer, 4, 3);
+        assertEq(materializer.lastPostedBlock(CHANNEL), 3, "rollback works on a frozen channel");
+        assertTrue(materializer.hasSignedHeadBacking(address(manager), CHANNEL, PRE_BURN_SETTLED, PRE_BURN_TFD, true));
+
+        vm.warp(postDeadline + 1);
+        vm.expectRevert(CloseFundingMaterializer.ChannelExitAlreadyFrozen.selector);
+        rollup.post(materializer, CHANNEL, 4);
+
+        // A new freeze opens a new window; the cancel in between leaves no stale deadline behind.
+        manager.cancelClose(1);
+        rollup.post(materializer, CHANNEL, 4);
+        rollup.rollback(materializer, 4, 3);
+        manager.requestClose();
+        assertEq(materializer.frozenPostDeadline(CHANNEL), vm.getBlockTimestamp() + 600 + 1 days);
+        rollup.post(materializer, CHANNEL, 4);
+        assertEq(materializer.lastPostedBlock(CHANNEL), 4);
     }
 
     function test_rollbackRestoresExactPerChannelPointer() external {
@@ -799,7 +893,7 @@ contract SignerIndependentExitTest is Test {
     function _late(bytes32 previous, bytes32 next, bytes32 nullifier, uint32 token, uint64 amount)
         private view returns (uint256[] memory pi)
     {
-        pi = new uint256[](59);
+        pi = new uint256[](75);
         pi[0] = CHANNEL;
         _putBytes32(pi, 1, CLOSE_DIGEST);
         _putBytes32(pi, 9, manager.finalizedBalanceStateH1());
@@ -810,29 +904,36 @@ contract SignerIndependentExitTest is Test {
         pi[54] = uint160(address(0xB0B));
         pi[55] = token;
         pi[56] = amount >> 32; pi[57] = uint32(amount);
-        pi[58] = 1;
+        pi[66] = 3;
     }
 
-    function test_lateReceiveSerializesCursorAndCreditsActualNewEscrow() external {
+    /// The mock backing of this suite exposes the all-zero Balance commitment, so `bytes32(0)`
+    /// is the attested late start here. There is no cursor (Immunefi #104912, #104915): every
+    /// claim starts from it and the nullifier set alone separates the claims.
+    function test_lateReceiveStartsFromAttestedBackingAndCreditsActualNewEscrow() external {
         _startLate();
         bytes32 first = keccak256("first receive");
         bytes32 second = keccak256("second receive");
         bytes32 nf = keccak256("nullifier one");
         bytes memory proof = abi.encode(_late(bytes32(0), first, nf, 0, 17));
         materializer.claimLateIncoming(_m(manager), proof);
-        assertEq(materializer.lateBalanceStateCommitment(CHANNEL), first);
+        assertTrue(materializer.isLateClaimStart(CHANNEL, bytes32(0)));
+        assertFalse(materializer.isLateClaimStart(CHANNEL, first));
         assertEq(rollup.pendingWithdrawals(address(manager)), 28);
         assertEq(rollup.totalEscrowed(), 983);
         assertEq(manager.lateCredits(0, address(0xB0B)), 17);
         vm.expectRevert(CloseFundingMaterializer.InvalidLateIncoming.selector);
         materializer.claimLateIncoming(_m(manager), proof);
-        bytes memory repeatedNullifier = abi.encode(_late(first, second, nf, TOKEN, 19));
+        bytes memory repeatedNullifier = abi.encode(_late(bytes32(0), second, nf, TOKEN, 19));
         vm.expectRevert(CloseFundingMaterializer.InvalidLateIncoming.selector);
         materializer.claimLateIncoming(_m(manager), repeatedNullifier);
-        materializer.claimLateIncoming(_m(manager), abi.encode(_late(first, second, keccak256("nf two"), TOKEN, 19)));
+        // The first claim's `next` is not a start.
+        bytes memory chained = abi.encode(_late(first, second, keccak256("nf two"), TOKEN, 19));
+        vm.expectRevert(CloseFundingMaterializer.InvalidLateIncoming.selector);
+        materializer.claimLateIncoming(_m(manager), chained);
+        materializer.claimLateIncoming(_m(manager), abi.encode(_late(bytes32(0), second, keccak256("nf two"), TOKEN, 19)));
         assertEq(rollup.escrowedByToken(TOKEN), 981);
         assertEq(manager.lateCredits(TOKEN, address(0xB0B)), 19);
-        assertEq(materializer.lateBalanceStateCommitment(CHANNEL), second);
         assertEq(manager.finalizedChannelFundAmount(0), 11);
         assertEq(manager.finalizedChannelFundAmount(TOKEN), 29);
     }
@@ -840,7 +941,10 @@ contract SignerIndependentExitTest is Test {
     function test_lateReceiveRejectsWrongBindingsAndLegacyStatements() external {
         _startLate();
         uint256[] memory pi = _late(bytes32(0), keccak256("next"), keccak256("nf"), TOKEN, 19);
-        uint256[8] memory offsets = [uint256(0),1,9,17,33,41,55,58];
+        // Limb 55 (the base token) is deliberately absent: a token outside the closed head's
+        // registry is a valid late receipt (Immunefi #104914, #104921; see
+        // `test_lateReceiveOfATokenOutsideTheClosedRegistryIsPaid`).
+        uint256[7] memory offsets = [uint256(0),1,9,17,33,41,58];
         for (uint256 i; i < offsets.length; ++i) {
             uint256 offset = offsets[i]; uint256 old = pi[offset]; pi[offset] = old + 1;
             vm.expectRevert(CloseFundingMaterializer.InvalidLateIncoming.selector);
@@ -852,7 +956,28 @@ contract SignerIndependentExitTest is Test {
         materializer.claimLateIncoming(_m(manager), abi.encode(pi));
         vm.expectRevert(CloseFundingMaterializer.InvalidLateIncoming.selector);
         materializer.claimLateIncoming(_m(manager), abi.encode(new uint256[](58)));
-        assertEq(materializer.lateBalanceStateCommitment(CHANNEL), bytes32(0));
+        assertFalse(materializer.lateReceiveNullifierUsed(CHANNEL, keccak256("nf")));
+    }
+
+    /// Immunefi #104914 / #104921. The closed head's registry is {native, TOKEN}. A finalized
+    /// transfer in another Rollup token (never registered by the channel, or registered by a
+    /// head newer than the fallback close head) is paid from that token's own Rollup escrow.
+    function test_lateReceiveOfATokenOutsideTheClosedRegistryIsPaid() external {
+        _startLate();
+        uint32 foreign = TOKEN + 1;
+        bytes memory proof = abi.encode(_late(bytes32(0), keccak256("next"), keccak256("foreign"), foreign, 19));
+        // No escrow in that token (e.g. an index the Rollup never registered): nothing is paid.
+        vm.expectRevert(stdError.arithmeticError);
+        materializer.claimLateIncoming(_m(manager), proof);
+        assertFalse(materializer.lateReceiveNullifierUsed(CHANNEL, keccak256("foreign")));
+        rollup.seedEscrow(1000, foreign, 19);
+        materializer.claimLateIncoming(_m(manager), proof);
+        assertEq(rollup.escrowedByToken(foreign), 0);
+        assertEq(rollup.pendingTokenWithdrawals(foreign, address(manager)), 19);
+        assertEq(manager.lateCredits(foreign, address(0xB0B)), 19);
+        // The closed head's own vector is untouched.
+        assertEq(rollup.escrowedByToken(TOKEN), 1000);
+        assertEq(manager.finalizedChannelFundAmount(foreign), 0);
     }
 
     function test_lateReceiveManagerFailureAndInsufficientEscrowAreAtomic() external {
@@ -865,7 +990,6 @@ contract SignerIndependentExitTest is Test {
         assertEq(rollup.totalEscrowed(), 1000);
         assertEq(rollup.pendingWithdrawals(address(manager)), 11);
         assertFalse(materializer.lateReceiveNullifierUsed(CHANNEL, nf));
-        assertEq(materializer.lateBalanceStateCommitment(CHANNEL), bytes32(0));
         manager.setRejectLate(false);
         rollup.seedEscrow(0, TOKEN, 0);
         vm.expectRevert();
@@ -882,7 +1006,7 @@ contract SignerIndependentExitTest is Test {
         materializer.claimLateIncoming(_m(manager), proof);
     }
 
-    function test_lateReceiptRejectsZeroAmountZeroRecipientAndUnchangedCursor() external {
+    function test_lateReceiptRejectsZeroAmountAndZeroRecipientAndIgnoresNext() external {
         _startLate();
         uint256[] memory pi = _late(bytes32(0), keccak256("next"), keccak256("nf"), 0, 1);
         pi[57] = 0;
@@ -891,30 +1015,30 @@ contract SignerIndependentExitTest is Test {
         pi[57] = 1; pi[54] = 0;
         vm.expectRevert(CloseFundingMaterializer.InvalidLateIncoming.selector);
         materializer.claimLateIncoming(_m(manager), abi.encode(pi));
-        pi[54] = 123; _putBytes32(pi, 25, bytes32(0));
-        vm.expectRevert(CloseFundingMaterializer.InvalidLateIncoming.selector);
-        materializer.claimLateIncoming(_m(manager), abi.encode(pi));
         assertEq(rollup.totalEscrowed(), 1000);
-        assertEq(materializer.lateBalanceStateCommitment(CHANNEL), bytes32(0));
+        // `next` (limbs 25..33) carries no L1 meaning: next == prev cannot reject the receipt.
+        pi[54] = 123; _putBytes32(pi, 25, bytes32(0));
+        materializer.claimLateIncoming(_m(manager), abi.encode(pi));
+        assertEq(rollup.totalEscrowed(), 999);
+        assertTrue(materializer.lateReceiveNullifierUsed(CHANNEL, keccak256("nf")));
     }
 
-    function test_lateReceiptAnchorCanStayEqualOrAdvanceButCannotMoveBack() external {
+    /// The anchor is not a cursor. Each claim is one step from the closed head, so a claim
+    /// anchored below an earlier claim's anchor is valid; the anchor only has to be finalized.
+    function test_lateReceiptAnchorMustBeFinalizedButIsNotSerializedAcrossClaims() external {
         _startLate(); rollup.setHead(8, 8);
-        bytes32 first = keccak256("first");
-        uint256[] memory pi = _late(bytes32(0), first, keccak256("one"), 0, 1);
+        uint256[] memory pi = _late(bytes32(0), keccak256("first"), keccak256("one"), 0, 1);
         pi[41] = 5;
         materializer.claimLateIncoming(_m(manager), abi.encode(pi));
-        pi = _late(first, keccak256("second"), keccak256("two"), TOKEN, 1);
-        pi[41] = 4;
-        vm.expectRevert(CloseFundingMaterializer.InvalidLateIncoming.selector);
-        materializer.claimLateIncoming(_m(manager), abi.encode(pi));
+        pi = _late(bytes32(0), keccak256("second"), keccak256("two"), TOKEN, 1);
         pi[41] = 9;
         vm.expectRevert(CloseFundingMaterializer.InvalidLateIncoming.selector);
         materializer.claimLateIncoming(_m(manager), abi.encode(pi));
-        pi[41] = 5; materializer.claimLateIncoming(_m(manager), abi.encode(pi));
-        pi = _late(keccak256("second"), keccak256("third"), keccak256("three"), 0, 1);
+        pi[41] = 4; materializer.claimLateIncoming(_m(manager), abi.encode(pi));
+        pi = _late(bytes32(0), keccak256("third"), keccak256("three"), 0, 1);
         pi[41] = 8; materializer.claimLateIncoming(_m(manager), abi.encode(pi));
-        assertEq(materializer.lateBalanceAnchorBlock(CHANNEL), 8);
+        assertEq(manager.lateCredits(0, address(0xB0B)), 2);
+        assertEq(manager.lateCredits(TOKEN, address(0xB0B)), 1);
     }
 
     function test_lateReceiptRejectsEveryNoncanonicalLimbWithoutStateChanges() external {

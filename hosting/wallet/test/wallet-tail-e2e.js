@@ -28,6 +28,17 @@ async function send(from,to,amount,tag){
   return wallet.sendInterChannel(to,slot,amount,{regevPk:member.regevPk,pkG:member.pkG},0,head.nonce);
  });
  const result=await once(tag+'-result',()=>api(from,'/api/inter/send',payload));
+ // Since 2026-12-18 the destination imports the credit only after the source block is posted on
+ // L1 (the relay needs its validity publication configured for that to ever happen). Wait for it.
+ await once(tag+'-imported',async()=>{
+  const deadline=Date.now()+20*60*1000;
+  for(;;){
+   const pending=await api(to,'/api/inter/pending');
+   if(!(pending.incomingCredits||[]).some(c=>c.txHash===payload.transferDescriptor.txHash))return{at:Date.now()};
+   if(Date.now()>deadline)throw Error('credit '+payload.transferDescriptor.txHash+' was not imported by channel '+to+' within 20 min (is the source block posted?)');
+   await new Promise(resolve=>setTimeout(resolve,3000));
+  }
+ });
  const before=(await api(to,'/api/snapshot')).state.digest;
  await api(from,'/api/inter/send',payload);
  if((await api(to,'/api/snapshot')).state.digest!==before)throw Error('duplicate receive advanced destination twice');
@@ -35,6 +46,8 @@ async function send(from,to,amount,tag){
 }
 (async()=>{
  fs.mkdirSync(directory,{recursive:true,mode:0o700});if(cast('chain-id')!=='31337')throw Error('Anvil chain required');await wallet.initialize();
+ // hunt-3 H1-C3: the wallet session is bound to the relay's deployment before it imports a head.
+ const deployment=await api(7,'/api/deployment');wallet.setDeployment({chainId:deployment.chainId,rollup:deployment.rollup});
  for(const ch of [7,8]){
   await once('seed-'+ch,async()=>crypto.randomBytes(32).toString('hex'));wallet.keygen(read('seed-'+ch));
   const contribution=await once('join-input-'+ch,async()=>wallet.genesisContribution('0',addresses[ch-7]));

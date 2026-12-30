@@ -53,8 +53,7 @@ MIN_SUITES=37
 #                     — real MLE/WHIR verification of the validity/finalize path.
 #   MemberSetUpdateDeprecated
 #                     — the unsafe direct in-place MSU statement is retired. Pins the absent
-#                       production selector/VK surface and fail-closed retired-selector behavior;
-#                       the historical V1 proof remains quarantined under test/data/deprecated.
+#                       production selector/VK surface and fail-closed retired-selector behavior.
 #   FixtureParsingGuards
 #                     — deployment input schema boundaries: gate-count/hole rejection, checked
 #                       integer narrowing and canonical Goldilocks elements.

@@ -1,7 +1,8 @@
 use crate::{
     circuits::validity::{
-        block_hash_chain::channel_state_message::{
-            ChannelStateMessageFields, ChannelStateMessageFieldsTarget,
+        block_hash_chain::{
+            channel_state_message::{ChannelStateMessageFields, ChannelStateMessageFieldsTarget},
+            posted_head::{seal_posted_head, seal_posted_head_target},
         },
         channel_reg_hash_chain::channel_reg_step::{compute_member_tree_root, lt_const_threshold},
     },
@@ -74,6 +75,9 @@ pub struct UpdateUserPublicInputs {
     pub block_timestamp: u64,
     pub prev_block_hash_chain: Bytes32,
     pub prev_account_tree_root: PoseidonHashOut,
+    /// The block hash chain after this block. `Block::hash_with_prev_hash` for a block that
+    /// applies no member signature; for a signing block that hash sealed with the IMCH digest
+    /// of the head the members signed (`posted_head::seal_posted_head`, Immunefi #104962).
     pub new_block_hash_chain: Bytes32,
     pub new_account_tree_root: PoseidonHashOut,
     pub deposit_hash_chain: Bytes32,
@@ -159,7 +163,7 @@ pub struct UpdateUserTree {
 /// Direct in-place member-set updates are retired. Every release transition preserves the
 /// registered member root; the action-kind circuit gate below separately rejects the reserved
 /// `MemberSetUpdate` tag. The unused arguments are retained only as a source-compatible
-/// tombstone for historical, feature-gated callers.
+/// tombstone.
 pub fn channel_leaf_member_root(
     _tx_v2: &TxV2,
     _channel_action: Option<&ChannelAction>,
@@ -167,81 +171,6 @@ pub fn channel_leaf_member_root(
     prev_member_pubkeys_root: PoseidonHashOut,
 ) -> PoseidonHashOut {
     prev_member_pubkeys_root
-}
-
-/// detail2 §Q-3: the structural delta a `MemberSetUpdate` block may apply to the registered
-/// member leaves — EXACTLY one slot changes, and that change is one of:
-///   * ROTATE — the slot was occupied and stays occupied, `regev_pk_digest` is PRESERVED (§Q-6:
-///     balances stay decryptable), and the signing identity (pk_g/pk_b) actually changes;
-///   * ADD — the slot was the left-packed boundary's first EMPTY slot and becomes occupied.
-/// Anything else — two slots changed, a removal, a regev swap, an add off the boundary — is
-/// refused. Mirrors `wallet_core::verify_member_set_update`'s structural half (the consent /
-/// N-of-N halves live at the co-sign gate and in the block's signature chain respectively).
-#[cfg(feature = "deprecated-msu")]
-#[deprecated(
-    note = "direct in-place member-set updates are retired; see doc/tasks/channel-change-msu.md"
-)]
-pub fn validate_member_set_delta(old: &[MemberLeaf], new: &[MemberLeaf]) -> Result<(), String> {
-    if old.len() != MAX_SIG_CLUSTER || new.len() != MAX_SIG_CLUSTER {
-        return Err(format!(
-            "member leaf arrays must be exactly MAX_SIG_CLUSTER ({MAX_SIG_CLUSTER}) long, got old {} new {}",
-            old.len(),
-            new.len()
-        ));
-    }
-    let empty = MemberLeaf::empty_leaf();
-    let changed: Vec<usize> = (0..MAX_SIG_CLUSTER).filter(|&i| old[i] != new[i]).collect();
-    let [j] = changed[..] else {
-        return Err(format!(
-            "exactly one slot may change, got {} changed slots",
-            changed.len()
-        ));
-    };
-    // SECURITY (M-1, §Q-3): the changed slot's NEW `pk_g` must be DISTINCT from every other slot's.
-    // Applies to BOTH arms (a rotate and an add are equally able to name a sitting member's key).
-    //
-    // What it stops: without this, a rotate-to-duplicate is an EFFECTIVE REMOVAL that bypasses the
-    // explicit no-removal rule below — slot j is re-pointed at slot k's `pk_g`, so slot j's holder
-    // can no longer sign and the cluster silently shrinks. It also breaks two things that other
-    // code TREATS AS THEOREMS: `signer_count` stops counting DISTINCT signers (`FalconAggCircuit`
-    // deliberately allows a repeated key, `falcon_sig::agg`), and the "one member's `pk_g` in two
-    // slots changes the root — duplicates are unrepresentable" obligation documented on
-    // `member_leaves` above becomes FALSE (the member tree happily represents a duplicate; only
-    // this gate makes it unreachable). Comparing against ALL slots — padding included — is exact,
-    // not over-strict: an occupied changed slot's `pk_g` is nonzero while padding `pk_g` is zero,
-    // and the in-circuit mirror asserts the same over the same 8 slots.
-    if let Some(k) = (0..MAX_SIG_CLUSTER).find(|&i| i != j && new[i].pk_g == new[j].pk_g) {
-        return Err(format!(
-            "slot {j}: the new pk_g already occupies slot {k} — duplicate signing identities are \
-             refused (M-1: a rotate-to-duplicate is a removal in disguise and would make \
-             signer_count stop counting distinct signers)"
-        ));
-    }
-    if old[j] == empty {
-        // ADD: must be at the left-packed boundary (every slot below occupied), new occupied.
-        if new[j] == empty {
-            return Err("add: new leaf is empty".to_string());
-        }
-        if (0..j).any(|i| old[i] == empty) {
-            return Err(format!(
-                "add at slot {j} is not at the left-packed boundary (an earlier slot is empty)"
-            ));
-        }
-        Ok(())
-    } else {
-        // ROTATE: stays occupied, regev preserved, signing identity actually changes.
-        if new[j] == empty {
-            return Err(format!(
-                "slot {j}: removal is not a supported member-set op (§Q-6)"
-            ));
-        }
-        if new[j].regev_pk_digest != old[j].regev_pk_digest {
-            return Err(format!(
-                "slot {j}: rotation must preserve regev_pk_digest (§Q-6 — Regev rotation is out of scope)"
-            ));
-        }
-        Ok(())
-    }
 }
 
 impl UpdateUserTree {
@@ -382,8 +311,13 @@ impl UpdateUserTree {
                 self.block.num_users,
             )));
         }
-        // update hash chain
-        let new_block_hash_chain = self.block.hash_with_prev_hash(self.prev_block_hash_chain)?;
+        // update hash chain. On a block that applies a member signature this value is sealed
+        // with the signed head digest below (Immunefi #104962), once the loop has decided
+        // whether the block signs.
+        let block_hash = self.block.hash_with_prev_hash(self.prev_block_hash_chain)?;
+        // Does this block apply a member signature? The native twin of the circuit's computed
+        // `any_sign`: set exactly where the block statement is folded into `bp_sig_chain`.
+        let mut applies_member_signature = false;
 
         if self.member_leaves.len() != MAX_SIG_CLUSTER {
             return Err(UpdateUserTreeError::InvalidLength(format!(
@@ -479,6 +413,7 @@ impl UpdateUserTree {
                 ))
             })?;
             bp_sig_chain = list_chain_step(prev_chain, sig_leaf).into();
+            applies_member_signature = true;
 
             let tx_v2 = &self.tx_v2s[i];
             let tx_v2_proof = &self.tx_v2_merkle_proofs[i];
@@ -617,6 +552,27 @@ impl UpdateUserTree {
             };
             account_tree_root = user_merkle_proof.get_root(&new_user_leaf, channel_id.as_u64());
         }
+
+        // SECURITY (Immunefi #104962): a block that applies a member signature commits, in the
+        // block hash chain L1 recomputes at post time, to the head those signatures authorize —
+        // the SAME `signed_digest` folded into `bp_sig_chain` above. `IntmaxRollup` seals with
+        // the digest it is given as calldata and records it, so once the block is finalized the
+        // recorded digest is the N-of-N signed head and a member can close on it without holding
+        // the signatures (`posted_head` module doc). A block that signs nothing keeps the plain
+        // block hash: there is no head to bind.
+        // SECURITY (hunt-2 T1-7): the seal also carries the deployment word of the SAME
+        // witnessed IMCH fields `signed_digest` was computed from, as the circuit does. L1 seals
+        // with its own immutable digest, so a head signed for another Rollup predicts a chain L1
+        // never reaches.
+        let new_block_hash_chain = if applies_member_signature {
+            seal_posted_head(
+                block_hash,
+                signed_digest,
+                self.channel_state_fields.deployment,
+            )
+        } else {
+            block_hash
+        };
 
         Ok(UpdateUserPublicInputs {
             block_number: self.block_number,
@@ -1029,7 +985,9 @@ impl UpdateUserTreeTarget {
             .map(|_| ChannelActionMerkleProofTarget::new(builder, TX_TREE_HEIGHT))
             .collect::<Vec<_>>();
 
-        let new_block_hash_chain =
+        // The plain block hash. Sealed with the signed head digest after the slot loop, once
+        // `any_sign` is known (Immunefi #104962).
+        let block_hash =
             block.hash_with_prev_hash::<F, C, D>(builder, prev_block_hash_chain.clone());
 
         let empty_send_leaf = SendLeafTarget::constant(builder, SendLeaf::empty_leaf());
@@ -1405,6 +1363,39 @@ impl UpdateUserTreeTarget {
             let empty_active_slot = builder.and(active_slot, member_pk_is_zero[i]);
             builder.assert_zero(empty_active_slot.target);
         }
+
+        // ── Posted-head seal (Immunefi #104962) ──
+        //
+        // SECURITY: a signing block's N-of-N signatures used to authorize a head that appeared
+        // nowhere outside this proof's private witness. L1 moved `lastPostedBlock` on the post,
+        // which made every earlier head unclosable, and the only closable head needed signatures
+        // a withholding co-signer never released. The seal makes the authorized head public and
+        // L1-checkable: `keccak(IMPH || block_hash || signed_digest || deployment)` becomes the
+        // chain value,
+        // `IntmaxRollup` computes the same value from the digest posted as calldata, and
+        // `finalize` accepts this proof only if the two chains agree.
+        //   * `signed_digest` is the wire folded into `bp_sig_chain` above — the digest the
+        //     aggregate-list proof shows the registered member set signed — never a fresh witness,
+        //     so the sealed head is exactly the signed one.
+        //   * `any_sign` is COMPUTED from the per-slot `should_update` flags, so a prover can
+        //     neither seal a block that signs nothing (advertising a head nobody signed) nor leave
+        //     a signing block unsealed (posting without advertising its head).
+        //   * The two preimage lengths differ (100 bytes sealed, >= 140 bytes plain), so a sealed
+        //     chain value never equals an unsealed one (`posted_head` module doc).
+        //   * hunt-2 T1-7: `channel_state_fields.deployment` are the SAME eight wires that end the
+        //     IMCH preimage hashed into `signed_digest` above. They are a free witness of this
+        //     circuit (no public input names a deployment); `IntmaxRollup` seals with its own
+        //     immutable `deploymentDigest`, so chain equality at `finalize` forces the word the
+        //     members signed to be this Rollup's. A head the same keys signed for the same channel
+        //     id elsewhere has no provable seal here. One keccak block before and after.
+        let sealed_block_hash = seal_posted_head_target::<F, C, D>(
+            builder,
+            &block_hash,
+            &signed_digest,
+            &channel_state_fields.deployment,
+        );
+        let new_block_hash_chain =
+            Bytes32Target::select(builder, any_sign, sealed_block_hash, block_hash);
 
         let public_inputs = UpdateUserPublicInputsTarget {
             block_number: block_number.clone(),
@@ -1785,6 +1776,7 @@ mod tests {
             unallocated_confirmed_incoming: U256::from(7u64),
             prev_digest: Bytes32::rand(&mut rng),
             state_version: 11,
+            deployment: crate::common::channel::devnet_deployment(),
         }
     }
 
@@ -2169,6 +2161,10 @@ mod tests {
         let public_inputs = update_channel_tree.to_public_inputs().unwrap();
         assert_eq!(public_inputs.prev_bp_sig_chain, prev_bp_sig_chain);
         assert_eq!(public_inputs.new_bp_sig_chain, prev_bp_sig_chain);
+        // Immunefi #104962: a block that applies no member signature has no head to advertise,
+        // so its chain value is the plain block hash, exactly as before the posted-head seal.
+        let plain_block_hash = block.hash_with_prev_hash(prev_block_hash_chain).unwrap();
+        assert_eq!(public_inputs.new_block_hash_chain, plain_block_hash);
 
         let circuit = UpdateUserCircuit::<F, C, D>::new(num_users);
         println!(
@@ -2185,6 +2181,141 @@ mod tests {
             .map(F::from_canonical_u64)
             .collect();
         assert_eq!(proof.public_inputs, expected_public_inputs);
+
+        // ... and it cannot be sealed: a chain value that advertises a head (here the digest the
+        // witnessed limbs would hash to) for a block nobody signed is unprovable. On L1 that is
+        // a sub-block posted with a head digest although it carries no member signature.
+        let unsigned_digest = update_channel_tree
+            .channel_state_fields
+            .signing_digest(channel_id, block.tx_tree_root);
+        let mut sealed = public_inputs.clone();
+        sealed.new_block_hash_chain = seal_posted_head(
+            plain_block_hash,
+            unsigned_digest,
+            update_channel_tree.channel_state_fields.deployment,
+        );
+        assert!(
+            circuit
+                .prove_with_public_inputs(&update_channel_tree, &sealed)
+                .is_err(),
+            "a block that applies no member signature must not advertise a posted head"
+        );
+    }
+
+    /// Immunefi #104962 (the validity half of the fix). A signing block's chain value is the
+    /// block hash SEALED with the IMCH digest its members signed, so the head a posted block
+    /// authorizes is fixed by the chain L1 recomputes at post time and can be closed on without
+    /// the signatures. Three things are pinned:
+    ///   * the native mirror and the circuit agree on `keccak(IMPH || block_hash || digest ||
+    ///     deployment)`;
+    ///   * the plain block hash is no longer a provable chain value for a signing block (a producer
+    ///     cannot post a signed sub-block without advertising its head);
+    ///   * a seal over any OTHER digest is unprovable (a producer cannot advertise a head the
+    ///     members did not sign);
+    ///   * hunt-2 T1-7: the seal is over the deployment word INSIDE the signed digest. The chain
+    ///     value L1 would compute on another deployment (same block hash, same head digest, its own
+    ///     word) is unprovable for this head, and so is the pre-change 68-byte seal.
+    #[cfg_attr(debug_assertions, ignore = "run with --release")]
+    #[test]
+    fn a_signing_block_seals_the_chain_with_the_signed_head_digest() {
+        let _heavy = heavy();
+        let channel = RegisteredChannel::new(2, 0x10);
+        let (tree, digest) = signing_block(&channel, TEST_CHANNEL_ID);
+
+        let plain_block_hash = tree
+            .block
+            .hash_with_prev_hash(tree.prev_block_hash_chain)
+            .unwrap();
+        let public_inputs = tree.to_public_inputs().unwrap();
+        assert_eq!(
+            public_inputs.new_block_hash_chain,
+            seal_posted_head(
+                plain_block_hash,
+                digest,
+                tree.channel_state_fields.deployment
+            ),
+            "a signing block must commit to the head its members signed"
+        );
+        assert_eq!(
+            tree.channel_state_fields.deployment,
+            crate::common::channel::devnet_deployment()
+        );
+        assert_ne!(public_inputs.new_block_hash_chain, plain_block_hash);
+
+        let proof = CIRCUIT.prove(&tree).unwrap();
+        CIRCUIT.data.verify(proof).unwrap();
+
+        // The pre-fix chain value: the signed sub-block posted without its head.
+        let mut unsealed = public_inputs.clone();
+        unsealed.new_block_hash_chain = plain_block_hash;
+        assert!(
+            CIRCUIT.prove_with_public_inputs(&tree, &unsealed).is_err(),
+            "a signing block must not be provable against the unsealed block hash"
+        );
+
+        // A head the members did not sign: same block, one limb of the digest changed.
+        let mut forged_limbs = digest.to_u32_vec();
+        forged_limbs[0] ^= 1;
+        let forged_digest = Bytes32::from_u32_slice(&forged_limbs).unwrap();
+        let mut forged = public_inputs.clone();
+        forged.new_block_hash_chain = seal_posted_head(
+            plain_block_hash,
+            forged_digest,
+            tree.channel_state_fields.deployment,
+        );
+        assert!(
+            CIRCUIT.prove_with_public_inputs(&tree, &forged).is_err(),
+            "the sealed head must be the digest folded into bp_sig_chain, not a posted one"
+        );
+
+        // hunt-2 T1-7: another deployment's Rollup seals the SAME block hash and the SAME head
+        // digest with ITS word. That chain value is unprovable for this head: the seal's
+        // deployment wires are the ones inside the signed IMCH preimage.
+        let other_rollup =
+            crate::ethereum_types::address::Address::from_u32_slice(&[0x1111_1111; 5]).unwrap();
+        let other_deployment = crate::common::channel::deployment_digest(1, other_rollup);
+        assert_ne!(other_deployment, tree.channel_state_fields.deployment);
+        let mut foreign = public_inputs.clone();
+        foreign.new_block_hash_chain = seal_posted_head(plain_block_hash, digest, other_deployment);
+        assert!(
+            CIRCUIT.prove_with_public_inputs(&tree, &foreign).is_err(),
+            "a head signed for one deployment must not seal a block of another"
+        );
+        // The prover cannot fix that by witnessing the other deployment's word either: the IMCH
+        // digest then is not the one the members signed, so the block statement folded into
+        // `bp_sig_chain` is one the aggregate-list proof cannot back (the native mirror reports
+        // the changed digest and accumulator).
+        let mut rewitnessed = tree.clone();
+        rewitnessed.channel_state_fields.deployment = other_deployment;
+        let rewitnessed_digest = rewitnessed
+            .channel_state_fields
+            .signing_digest(TEST_CHANNEL_ID, rewitnessed.block.tx_tree_root);
+        assert_ne!(rewitnessed_digest, digest);
+        let rewitnessed_public_inputs = rewitnessed.to_public_inputs().unwrap();
+        assert_eq!(
+            rewitnessed_public_inputs.new_block_hash_chain,
+            seal_posted_head(plain_block_hash, rewitnessed_digest, other_deployment)
+        );
+        assert_ne!(
+            rewitnessed_public_inputs.new_bp_sig_chain, public_inputs.new_bp_sig_chain,
+            "another deployment word is another signed statement"
+        );
+        // And the pre-change seal (no deployment word, 68 bytes) is not a provable chain value.
+        let legacy_seal = {
+            let words = [
+                vec![crate::circuits::validity::block_hash_chain::posted_head::POSTED_HEAD_SEAL_DOMAIN],
+                plain_block_hash.to_u32_vec(),
+                digest.to_u32_vec(),
+            ]
+            .concat();
+            crate::common::channel::hash_words(&words)
+        };
+        let mut legacy = public_inputs.clone();
+        legacy.new_block_hash_chain = legacy_seal;
+        assert!(
+            CIRCUIT.prove_with_public_inputs(&tree, &legacy).is_err(),
+            "the 68-byte seal without a deployment word is no longer provable"
+        );
     }
 
     // ── NEGATIVES (design §9 Phase 3 acceptance (a)-(h)) ─────────────────────────────────────

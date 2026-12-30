@@ -1,11 +1,15 @@
 //! Native post-close late-deposit workflow. A deposit that reached the rollup but was never
 //! imported into a signed channel state before the close is proved as one ReceiveDeposit step
-//! over the confirmed late cursor; the materializer refunds the depositor on the rollup.
+//! from this holder's own Balance generation of the closed head; the materializer refunds the
+//! depositor on the rollup.
 //!
-//! The cursor is shared with the late-incoming lane (`LateIncomingCheckpoint`): both lanes advance
-//! the materializer's `lateBalanceStateCommitment`. Build with `authenticated-tail-receive`; all
-//! deployed Balance/backing/late verifier keys must come from the same build. A prepared receipt
-//! never advances the confirmed checkpoint.
+//! SECURITY (Immunefi #104912, #104915): there is no late cursor. The start is shared with the
+//! late-incoming lane (`LateIncomingCheckpoint`): any commitment for which
+//! `CloseFundingMaterializer.isLateClaimStart` is true. The step's `next` commitment is ignored
+//! on L1 and is never the start of another claim, so every stranded deposit of one close is
+//! refunded from the SAME start, in any order or concurrently; `lateReceiveNullifierUsed` alone
+//! makes each refund unique. Build with `authenticated-tail-receive`; all deployed
+//! Balance/backing/late verifier keys must come from the same build.
 use crate::{
     circuits::{
         balance::{balance_pis::BalanceFullPublicInputs, balance_processor::BalanceProcessor},
@@ -16,7 +20,6 @@ use crate::{
             block_witness_generator::BlockWitnessGeneratorHandle,
         },
     },
-    ethereum_types::bytes32::Bytes32,
     late_incoming::LateIncomingCheckpoint,
     public_close_prover::wrap_and_export_circuit_mle,
     utils::{conversion::ToU64, mle_prover::export_mle_v2_config_json, wrapper::WrapperCircuit},
@@ -39,13 +42,14 @@ pub struct PreparedLateDeposit {
     pub compact_proof: Vec<u8>,
     pub mle_json: String,
     pub mle_config_json: String,
-    next_checkpoint: LateIncomingCheckpoint,
 }
 
-/// Reuse the ordinary receive-deposit witness and Balance prover from a confirmed late cursor.
+/// Reuse the ordinary receive-deposit witness from a late-claim start (`checkpoint`: a Balance
+/// generation of the closed head that L1 admits, see `LateIncomingCheckpoint::new`).
 /// `extended` must be the canonical producer journal preimage of the new public state
 /// (LiveBlockProducer's matching lookup). The caller persists the returned artifact BEFORE
-/// submission and retains `checkpoint` until finality. The confirmed checkpoint is not advanced.
+/// submission. `checkpoint` is neither consumed nor advanced: every other late claim of this
+/// close starts from the same one.
 pub fn prepare_deposit(
     checkpoint: &LateIncomingCheckpoint,
     balance: &BalanceProcessor<F, C, D>,
@@ -80,7 +84,7 @@ pub fn prepare_deposit(
         full.pis.channel_id == checkpoint.channel_id(),
         "corrupt checkpoint channel"
     );
-    let mut generator = BalanceWitnessGenerator {
+    let generator = BalanceWitnessGenerator {
         channel_id: checkpoint.channel_id(),
         salt: checkpoint.private_state().salt,
         balance_proof: proof,
@@ -100,50 +104,18 @@ pub fn prepare_deposit(
     ensure!(
         statement.previous_balance_commitment == checkpoint.commitment()
             && u64::from(statement.channel_id) == checkpoint.channel_id().as_u64(),
-        "receipt uses another checkpoint"
+        "receipt uses another start"
     );
-    let next_proof = balance.prove_receive_deposit(&witness)?;
-    ensure!(
-        circuit.balance_commitment(&next_proof)? == statement.next_balance_commitment,
-        "continuation proof mismatch"
-    );
-    generator.commit_receive_deposit(&next_proof, &witness)?;
-    let next_checkpoint = LateIncomingCheckpoint::with_balance_vd(
-        &balance_vd,
-        &next_proof,
-        generator.full_private_state,
-        checkpoint.close_intent_digest(),
-        checkpoint.final_balance_state_h1(),
-        statement.next_balance_commitment,
-    )?;
+    // Immunefi #104912, #104915: the Balance state AFTER this step is deliberately neither proved
+    // nor kept. L1 ignores `statement.next_balance_commitment` and it is not an attested backing,
+    // so it can never start another claim.
     let exported = wrap_and_export_circuit_mle(&circuit.data, &late_proof)?;
     Ok(PreparedLateDeposit {
         statement,
         compact_proof: exported.compact_proof,
         mle_json: exported.mle_json,
         mle_config_json: exported.mle_config_json,
-        next_checkpoint,
     })
-}
-
-impl PreparedLateDeposit {
-    /// Promote only after the submission is finalized and the materializer's confirmed checkpoint
-    /// equals this receipt's next commitment. A stale competing branch must be rebuilt instead.
-    pub fn confirmed_checkpoint(
-        &self,
-        confirmed_l1_commitment: Bytes32,
-    ) -> Result<LateIncomingCheckpoint> {
-        ensure!(
-            confirmed_l1_commitment == self.statement.next_balance_commitment
-                && self.next_checkpoint.commitment() == confirmed_l1_commitment,
-            "receipt is not the confirmed L1 continuation"
-        );
-        ensure!(
-            self.next_checkpoint.channel_id().as_u64() == u64::from(self.statement.channel_id),
-            "receipt and checkpoint identify different channels"
-        );
-        Ok(self.next_checkpoint.clone())
-    }
 }
 
 /// Available before the first receipt: deploy this config's pinned adapter before the materializer.

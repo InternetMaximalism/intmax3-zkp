@@ -131,7 +131,7 @@ test('a verified rollup serves the deposit target, and withdrawals once its vali
   assert.ok(r.touched.includes('replica:deposit-info'), 'a peer holds the deposit salt before anyone deposits to it');
   assert.equal(info.status, 200);
   assert.deepEqual(JSON.parse(JSON.stringify(info.body)),
-    { rollup: ROLLUP, rpc: 'https://rpc.example', chainId: 11155111, minConfirmations: 12, depositRecipient: RECIPIENT });
+    { rollup: ROLLUP, chainId: 11155111, minConfirmations: 12, depositRecipient: RECIPIENT });
   let h = r.get('/api/health').body;
   assert.equal(h.capabilities.deposit, true);
   assert.equal(h.capabilities.partialWithdrawal, false, 'not before the validity prover is configured');
@@ -164,7 +164,19 @@ test('the deployment (chain and rollup) is served whatever the deposit capabilit
   r.ctx.checkSettlementReadiness();
   const d = r.get('/api/deployment');
   assert.equal(d.status, 200);
-  assert.deepEqual(JSON.parse(JSON.stringify(d.body)), { rollup: ROLLUP, rpc: 'https://rpc.example', chainId: 11155111, minConfirmations: 12 });
+  // H5-11: off the devnet the relay's own RPC URL (possibly keyed) is never published.
+  assert.deepEqual(JSON.parse(JSON.stringify(d.body)), { rollup: ROLLUP, chainId: 11155111, minConfirmations: 12 });
+  assert.equal(JSON.stringify(d.body).includes('rpc.example'), false);
+});
+
+test('H5-11: the published RPC is PUBLIC_RPC when the operator names one; the devnet serves its local one', async () => {
+  const named = relay({ readiness: () => ({ ok: true, record: { rollup: ROLLUP } }) });
+  named.ctx.process = { env: { PUBLIC_RPC: 'https://public.example' } };
+  named.ctx.checkSettlementReadiness(() => {});
+  assert.equal(named.get('/api/deployment').body.rpc, 'https://public.example');
+  assert.equal((await named.getAsync('/api/deposit-info')).body.rpc, 'https://public.example');
+  const devnet = relay({ devnet: true, readiness: () => assert.fail('devnet is not checked') });
+  assert.equal(devnet.get('/api/deployment').body.rpc, 'https://rpc.example');
 });
 
 test('the local devnet offers deposits without a validity deployment record', async () => {
@@ -225,4 +237,25 @@ test('a rollup whose bond cannot be read offers no withdrawal', async () => {
   assert.equal(result.ok, false);
   assert.match(result.reason, /could not check the operator's funds/);
   assert.equal(r.get('/api/health').body.capabilities.partialWithdrawal, false);
+});
+
+// FIX_SOL item 2: off chain 31337 the rollup refuses every deposit (DepositsNotOpen) until the
+// first settlement manager is registered. The relay's own depositing `setup-backing` is its
+// devnet bootstrap only: on a public chain it provisions nothing and says which order works.
+test('a public-chain relay never runs setup-backing itself; it names the empty-genesis order', async () => {
+  const body = slice('async function bootstrapBacking() {', '\nconst http = require');
+  const ran = [];
+  const ctx = {
+    isDevnet: () => false, relayChainId: () => 11155111, needBacking: [7, 8], CHANNELS: [7, 8], console: { log() {}, error() {} },
+    cli: (...args) => { ran.push(args); }, ensureAnvil: () => ran.push('anvil'), deployRollup: () => ran.push('deploy'),
+    checkSettlementReadiness: () => ran.push('readiness'), require: () => assert.fail('nothing is loaded'),
+  };
+  vm.createContext(ctx);
+  vm.runInContext(body, ctx);
+  await assert.rejects(ctx.bootstrapBacking(), /SETUP_BACKING_EMPTY_GENESIS=1 channel_member setup-backing[\s\S]*DepositsNotOpen[\s\S]*bootstrap-real-chain\.js/);
+  assert.deepEqual(ran, []);
+  // Provisioned channels: only the readiness check, still no setup-backing.
+  ctx.needBacking = [];
+  await ctx.bootstrapBacking();
+  assert.deepEqual(ran, ['readiness']);
 });

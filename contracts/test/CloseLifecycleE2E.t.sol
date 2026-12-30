@@ -9,6 +9,7 @@ import {ChannelSettlementVerifier} from "../src/ChannelSettlementVerifier.sol";
 import {CloseFundingMaterializer} from "../src/CloseFundingMaterializer.sol";
 import {FixtureLib} from "../script/FixtureLib.sol";
 import {TestProofDaVerifier} from "./helpers/ProofDaTestHelper.sol";
+import {PostedHeads} from "./helpers/PostedHeads.sol";
 
 /// @title Full local CLOSE lifecycle e2e (Sepolia-rehearsal).
 /// @notice One EVM run: deploy (CREATE2) -> register -> deposit{value} -> postBlock x3 ->
@@ -277,12 +278,13 @@ contract CloseLifecycleE2ETest is CloseE2EBase {
         // REAL close intent (every field is a proved public input) + canonical compact V2 proof.
         ChannelSettlementManager.CloseIntent memory intent = _closeIntentFromDescriptor(cij);
         bytes memory closeProof = FixtureLib.parseCompactProofV2(_closeMleJson());
-        // Multitoken Phase 5b: the regenerated close fixture carries the 103-limb multi-token PI
-        // vector (tokenFundsDigest at limbs 95..103, §N-6) — anything else is a stale fixture.
+        // The close fixture carries the 111-limb close PI vector (tokenFundsDigest at limbs
+        // 95..103, §N-6; deployment digest at limbs 103..111, hunt-2 T1-7) — anything else is a
+        // stale fixture.
         assertEq(
             vm.parseJsonStringArray(_closeMleJson(), ".proof.publicInputs").length,
-            103,
-            "close fixture must carry the 103-limb multi-token close PI vector (stale fixture -- regenerate)"
+            111,
+            "close fixture must carry the 111-limb close PI vector (stale fixture -- regenerate)"
         );
         manager.submitCloseIntent(intent, closeProof);
         vm.warp(block.timestamp + CHALLENGE_PERIOD + 1);
@@ -506,8 +508,20 @@ contract CloseLifecycleE2ETest is CloseE2EBase {
         // external view call as the pranked call and `postBlockAndSubmit` itself is sent by this
         // test contract, tripping the production block-producer authorization gate.
         bytes32 pendingChains = rollup.pendingChainsPin();
+        PostedHeads.Head memory postHead1 = PostedHeads.read(rollup);
+        // Read before `vm.prank`: the fixture's own head digest for this block (Immunefi #104962).
+        bytes32[] memory postHeads = PostedHeads.fromLifecycle(lcJson, base);
         vm.prank(poster);
-        rollup.postBlockAndSubmit{value: STAKE}(subBlocks, proofHash, proofLength, stateRoot, pendingChains);
+        rollup.postBlockAndSubmitWithHeads{value: STAKE}(
+            subBlocks,
+            postHeads,
+            proofHash,
+            proofLength,
+            stateRoot,
+            pendingChains,
+            postHead1.number,
+            postHead1.chain
+        );
     }
 
     function _parseVpis(string memory lcJson) internal pure returns (IntmaxRollup.ValidityPublicInputs memory v) {

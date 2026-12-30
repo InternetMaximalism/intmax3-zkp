@@ -143,6 +143,14 @@ struct BlockFixture {
     tx_tree_root: String,
     key_ids: Vec<u32>,
     block_number: u64,
+    /// The `headDigests[i]` argument of `IntmaxRollup.postBlockAndSubmitWithHeads` for this
+    /// block: the IMCH digest of the head its members N-of-N signed, zero for a block that
+    /// applies no member signature.
+    ///
+    /// SECURITY (Immunefi #104962): the validity proof sealed the block hash chain of every
+    /// signing block with exactly this digest, so `finalize` accepts the batch only when the
+    /// post hands L1 the same value. Pulled from the generator that built the proof's witness.
+    head_digest: String,
 }
 
 #[derive(Serialize)]
@@ -889,6 +897,10 @@ fn main() -> anyhow::Result<()> {
                 tx_tree_root: block.tx_tree_root.to_string(),
                 key_ids: block.key_ids.clone(),
                 block_number: block_idx,
+                head_digest: guard
+                    .posted_head_digest(block_number)
+                    .unwrap_or_default()
+                    .to_string(),
             });
         }
         v

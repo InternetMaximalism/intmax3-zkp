@@ -2,9 +2,14 @@
 //!
 //! An L1 deposit that was never imported into a signed channel state before the channel closed is
 //! stranded in the rollup. The Balance-state holder proves one ReceiveDeposit step over that
-//! deposit against the finalized close state; the Materializer then refunds `depositor`. L1
-//! serializes the full Balance PI commitment exactly as the late-incoming lane does, so both lanes
-//! advance the same `lateBalanceStateCommitment` cursor.
+//! deposit against the finalized close state; the Materializer then refunds `depositor`.
+//!
+//! There is no late cursor (Immunefi #104912, #104915). `prev` (limbs 1..9, the full Balance PI
+//! commitment) must be an attested CloseAssetBacking commitment of the closed head
+//! (`CloseFundingMaterializer.isLateClaimStart`), exactly as on the late-incoming lane; `next`
+//! (limbs 9..17) is still exposed by this statement but L1 ignores it, and it is never the start
+//! of another claim. Refunds of one close are therefore independent of each other; the deposit
+//! nullifier (limbs 26..34) alone makes each one unique on L1.
 use crate::{
     circuits::{
         balance::{
@@ -196,8 +201,8 @@ where
         Ok(self.data.prove(w)?)
     }
 
-    /// The caller persists the ordinary Balance proof with this commitment to build the next
-    /// late receipt. Identical to the late-incoming cursor computation.
+    /// The L1 identity of an ordinary Balance proof: `prev` of a late receipt is this value for
+    /// the holder's closed-head generation. Identical to the late-incoming commitment computation.
     pub fn balance_commitment(
         &self,
         proof: &ProofWithPublicInputs<F, C, D>,

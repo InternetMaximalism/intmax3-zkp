@@ -3,6 +3,8 @@ const fs = require('fs');
 const { cli, wc, RPC, rollupOf, readJson, chainId, DEVNET_CHAIN_ID } = require('../lib/cli');
 const { withLock } = require('../lib/lock');
 const { findActiveTicket, upsertTicket } = require('../lib/tickets');
+const { closeTimingRefusal } = require('../lib/close-timing');
+const { postedHeadAwaitingFinalization } = require('../lib/posted-head-close');
 
 const router = Router({ mergeParams: true });
 
@@ -36,6 +38,46 @@ function requireManager(req, res, needs) {
   return manager;
 }
 
+// CLOSE / CANCEL TIMING (Immunefi #105667, #104920, #104992): see ../lib/close-timing.js. The
+// routes answer a timing refusal of the Manager with 409 and `{ code, retryAt, observedAt,
+// waitSecs, error }` (plus a Retry-After header when there is a time to come back at).
+//
+// POSTED-HEAD CLOSE (Immunefi #104962): see ../lib/posted-head-close.js. While the rollup block
+// that carries the channel's newest signed head is not finalized, neither that head nor its
+// predecessor is closable; the CLI stops before proving. That is a wait, not a failure: 409
+// `{ code: 'CLOSE_POSTED_HEAD_AWAITING_FINALIZATION', postedBlock, latestFinalizedBlock,
+// retryAfterSecs, error }` plus Retry-After. No L1 time is known for it (the block finalizes, or
+// is rolled back at the rollup's finalize deadline), so the caller polls at `retryAfterSecs`
+// and must not change the head it asks for or cancel anything meanwhile.
+const POSTED_HEAD_RETRY_AFTER_SECS = (() => {
+  const secs = Number.parseInt(process.env.CLOSE_POSTED_HEAD_RETRY_AFTER_SECS || '', 10);
+  return Number.isSafeInteger(secs) && secs > 0 ? secs : 60;
+})();
+// Answer a failed close/cancel CLI call: a timing refusal or a posted head awaiting finalization
+// is a precise 409, anything else the existing 500.
+function sendCloseError(res, e) {
+  const refusal = closeTimingRefusal(e);
+  if (refusal) {
+    if (refusal.waitSecs !== null && typeof res.set === 'function') res.set('Retry-After', String(Math.max(1, refusal.waitSecs)));
+    res.status(409).json(refusal);
+    return;
+  }
+  const waiting = postedHeadAwaitingFinalization(e);
+  if (waiting) {
+    if (typeof res.set === 'function') res.set('Retry-After', String(POSTED_HEAD_RETRY_AFTER_SECS));
+    res.status(409).json({
+      ...waiting,
+      retryAfterSecs: POSTED_HEAD_RETRY_AFTER_SECS,
+      error: `the channel's newest signed head was posted in rollup block ${waiting.postedBlock ?? '(unknown)'}, which is not ` +
+        `finalized yet (latest finalized rollup block ${waiting.latestFinalizedBlock ?? '(unknown)'}); nothing is closable until ` +
+        'it finalizes or is rolled back. Retry the same request later.',
+    });
+    return;
+  }
+  console.error(e.stderr ? String(e.stderr) : (e.message || e));
+  res.status(500).json({ error: String(e.stderr || e.message || e) });
+}
+
 // SECURITY (detached close signing — doc/tasks/close-detached-signing-design.md, Option A).
 // The four heavy routes below (`/submit-intent`, `/challenge`, `/cancel`, and
 // `full-withdrawal.js`'s `/request`) used to drive a CLI that DERIVED every co-signer's Falcon
@@ -59,6 +101,8 @@ function requireManager(req, res, needs) {
 // requestClose-only phase: freeze the channel (ClosePending, start grace) WITHOUT building the
 // (heavy) close proof, so the caller controls timing. Pass { advanceTime } on a dev chain to
 // fast-forward past the grace window via evm_increaseTime.
+// 409 { code: 'ChannelThawing', retryAt } while the thaw that follows a cancel is open: the
+// block producer is posting the block the cancelled freeze withheld; request again at `retryAt`.
 router.post('/request', (req, res) => {
   const ch = Number(req.params.ch);
   withLock(ch, () => {
@@ -69,10 +113,7 @@ router.post('/request', (req, res) => {
     if (req.body && req.body.advanceTime) env.CLOSE_ADVANCE_TIME = String(req.body.advanceTime);
     const out = cli(ch, ['close', manager, RPC], env);
     res.json({ ok: true, log: out });
-  }).catch(e => {
-    console.error(e.stderr ? String(e.stderr) : (e.message || e));
-    res.status(500).json({ error: String(e.stderr || e.message || e) });
-  });
+  }).catch(e => sendCloseError(res, e));
 });
 
 // POST /api/v1/channel/:ch/close/submit-intent (A28)
@@ -97,10 +138,7 @@ router.post('/submit-intent', (req, res) => {
       upsertTicket(ch, ticket);
     }
     res.json({ ok: true, log: out });
-  }).catch(e => {
-    console.error(e.stderr ? String(e.stderr) : (e.message || e));
-    res.status(500).json({ error: String(e.stderr || e.message || e) });
-  });
+  }).catch(e => sendCloseError(res, e));
 });
 
 // POST /api/v1/channel/:ch/close/challenge (A29)
@@ -118,10 +156,7 @@ router.post('/challenge', (req, res) => {
     const sv = (req.body && req.body.verifier) || '';
     const out = cli(ch, ['close', manager, RPC], { CLOSE_SV: sv, CLOSE_SKIP_REQUEST: '1' });
     res.json({ ok: true, log: out });
-  }).catch(e => {
-    console.error(e.stderr ? String(e.stderr) : (e.message || e));
-    res.status(500).json({ error: String(e.stderr || e.message || e) });
-  });
+  }).catch(e => sendCloseError(res, e));
 });
 
 // POST /api/v1/channel/:ch/close/cancel (A30)
@@ -129,6 +164,11 @@ router.post('/challenge', (req, res) => {
 // Heavy (real MLE/WHIR proving). The CLI reconstructs the pending CloseIntent from the persisted
 // close_intent_full.json and proves over the current (revived) head; soundness is in-circuit +
 // on-chain (the manager injects the registered member-set commitment and matches the digest).
+// A cancel is for a newer head that is NOT backable yet (its block was withheld by this freeze);
+// a newer BACKED head replaces the pending close through /challenge instead.
+// 409 { code: 'CancelTooEarly', retryAt }: the proof is saved; call again at `retryAt`.
+// 409 { code: 'CloseAlreadyCancelledOnce', retryAt: null }: never retry; use /challenge.
+// On success the channel is thawed until closeThawUntil; /request answers ChannelThawing until then.
 router.post('/cancel', (req, res) => {
   const ch = Number(req.params.ch);
   withLock(ch, () => {
@@ -138,10 +178,7 @@ router.post('/cancel', (req, res) => {
     const sv = (req.body && req.body.verifier) || '';
     const out = cli(ch, ['cancel-close', manager, RPC], sv ? { CANCEL_SV: sv } : {});
     res.json({ ok: true, log: out });
-  }).catch(e => {
-    console.error(e.stderr ? String(e.stderr) : (e.message || e));
-    res.status(500).json({ error: String(e.stderr || e.message || e) });
-  });
+  }).catch(e => sendCloseError(res, e));
 });
 
 // POST /api/v1/channel/:ch/close/finalize (A31)
@@ -257,3 +294,4 @@ router.post('/post-close-claim', (req, res) => {
 });
 
 module.exports = router;
+module.exports.closeTimingRefusal = closeTimingRefusal;

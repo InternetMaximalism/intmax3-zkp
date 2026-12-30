@@ -316,6 +316,32 @@ fn a_wrong_contracts_dir_is_refused_before_any_state_is_loaded() {
     }
 }
 
+/// Every production source file of the `channel_member` binary: the entry file, then the role
+/// modules under `src/bin/channel_member/` (test modules excluded), in a stable order.
+fn channel_member_sources(root: &std::path::Path) -> Vec<(String, String)> {
+    let mut paths = vec![root.join("src/bin/channel_member.rs")];
+    let mut modules: Vec<_> = std::fs::read_dir(root.join("src/bin/channel_member"))
+        .expect("read channel_member module directory")
+        .map(|entry| entry.expect("module directory entry").path())
+        .filter(|path| {
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("");
+            name.ends_with(".rs") && !name.ends_with("_tests.rs")
+        })
+        .collect();
+    modules.sort();
+    paths.extend(modules);
+    paths
+        .into_iter()
+        .map(|path| {
+            let text = std::fs::read_to_string(&path).expect("read channel_member source");
+            (path.display().to_string(), text)
+        })
+        .collect()
+}
+
 /// **F4, as a source-level lint — and the test that actually catches a reintroduction.**
 ///
 /// VERIFIED BY MUTATION, not assumed: reverting `cmd_close`'s staging dir to
@@ -333,10 +359,12 @@ fn a_wrong_contracts_dir_is_refused_before_any_state_is_loaded() {
 /// `contracts_dir.join(...)` / `current_dir(&contracts_dir)` they feed.
 #[test]
 fn the_cli_never_reaches_contracts_through_the_working_directory() {
-    let src = std::fs::read_to_string(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/bin/channel_member.rs"),
-    )
-    .expect("read channel_member.rs");
+    for (file, src) in channel_member_sources(&PathBuf::from(env!("CARGO_MANIFEST_DIR"))) {
+        lint_contracts_paths(&file, &src);
+    }
+}
+
+fn lint_contracts_paths(file: &str, src: &str) {
     for (line_no, line) in src.lines().enumerate() {
         let code = line.trim_start();
         // Skip doc/comment lines: the fix's own SECURITY notes quote the old broken forms.
@@ -345,13 +373,13 @@ fn the_cli_never_reaches_contracts_through_the_working_directory() {
         }
         assert!(
             !code.contains(r#"current_dir("contracts")"#),
-            "channel_member.rs:{} runs forge with a CWD-RELATIVE `contracts` dir — F4. Use \
+            "{file}:{} runs forge with a CWD-RELATIVE `contracts` dir — F4. Use \
              `require_contracts_dir(cmd, &[script])` and `current_dir(&contracts_dir)`:\n  {line}",
             line_no + 1
         );
         assert!(
             !code.contains(r#"Path::new("contracts"#),
-            "channel_member.rs:{} resolves a CWD-RELATIVE `contracts/...` path — F4. Use \
+            "{file}:{} resolves a CWD-RELATIVE `contracts/...` path — F4. Use \
              `require_contracts_dir(cmd, &[script]).join(\"test/data\")`:\n  {line}",
             line_no + 1
         );
@@ -576,12 +604,15 @@ fn claim_refuses_a_slot_whose_key_this_host_does_not_hold() {
         "the refusal must name WHO CANNOT use this path — the browser delegate whose funds these \
          are — instead of leaving them to guess:\n{out}"
     );
-    // Since 5ba4e3e4 the delegate HAS a path (`wallet_withdrawal_claim` proves inside WASM); the
-    // refusal must name the structural cause (the key never leaves the WASM session) and that path.
+    // The delegate HAS a path: it exports a claim delegation from the WASM session and a native
+    // prover proves it. The refusal must name the structural cause (the browser holds the key) and
+    // that path.
     assert!(
-        out.contains("wallet_keygen") && out.contains("wallet_withdrawal_claim"),
+        out.contains("wallet_keygen")
+            && out.contains("wallet_claim_delegation")
+            && out.contains("prove-claim-delegation"),
         "the refusal must point at the structural cause (the browser holds the key) and at the \
-         WASM claim entry point the delegate must use instead:\n{out}"
+         delegated claim path the delegate must use instead:\n{out}"
     );
     // Refused BEFORE any proving: the claim prover announces itself with "(HEAVY)".
     assert!(

@@ -7,7 +7,9 @@ use crate::{
         validity::block_hash_chain::{
             block_hash_chain_processor::BlockHashChainProcessorWitness,
             channel_state_message::ChannelStateMessageFields,
-            ext_public_state::ExtendedPublicState, update_channel_tree::channel_leaf_member_root,
+            ext_public_state::ExtendedPublicState,
+            posted_head::{PostedHead, posted_block_hash_chain},
+            update_channel_tree::channel_leaf_member_root,
         },
     },
     common::{
@@ -556,6 +558,26 @@ pub struct BlockWitnessGenerator {
     /// recursively verified `FalconAggCircuit` aggregate per signing block) whose commitment must
     /// equal the final `bp_sig_chain` (decision D3, small-block N-of-N Phase 4).
     pub bp_sig_events: Vec<BpSigEvent>,
+    /// The head every signing block authorized: block number => IMCH digest
+    /// (`ChannelState::signing_digest()`) of the channel state its members N-of-N signed, with
+    /// the deployment word of that state (hunt-2 T1-7; the seal covers both). One
+    /// entry per block that transitions a channel leaf; no entry for a block that applies no
+    /// member signature (registration, deposit-only and padding blocks). On a registered channel
+    /// the entry is the digest of that block's `bp_sig_events` entry. The balance-only path of
+    /// an unregistered channel (never provable at the validity level) records the digest of the
+    /// default fields, which is what the circuit's formula recomputes for such a block.
+    ///
+    /// SECURITY (Immunefi #104962): this is the digest that seals the block hash chain
+    /// (`posted_head::posted_block_hash_chain`) and that the block producer MUST post with the
+    /// sub-block through `IntmaxRollup.postBlockAndSubmitWithHeads`. `IntmaxRollup` seals with
+    /// the calldata it is given and the validity circuit with the digest it recomputes, so a
+    /// producer that posts anything but this value gets a batch no validity proof can finalize.
+    ///
+    /// SECURITY (hunt-2 T1-7): the deployment word is NOT posted. `IntmaxRollup` seals with its
+    /// own immutable `deploymentDigest`; the circuit, and this mirror, seal with the word inside
+    /// the signed head. A head signed for another Rollup therefore yields a chain this Rollup
+    /// never reaches, and the block cannot be finalized there.
+    pub posted_heads: HashMap<BlockNumber, PostedHead>,
     /// B-2: the `state_commitment_root` (= post-debit `BalanceState::h1()`, detail2 §C-7) to bind
     /// in the NEXT updating block's IMSB message, so the bp signs the genuine `hash(H1',
     /// tx_tree_root)` channelStateSig (structural atomicity D-3) instead of `hash(H1'=0,
@@ -585,6 +607,19 @@ pub struct BlockWitnessGenerator {
     /// exact block BEFORE it releases its signature. A generator that folded an unsigned event
     /// can never prove a validity span: `build_agg_sig_list_proof` refuses it.
     pub unsigned_staging: bool,
+    /// The deployment word of the head a block is projected to when NO co-signed state was
+    /// staged for it (the pre-Phase-6 projection below, where this generator signs locally
+    /// with the members' keys). Defaults to the local devnet digest, which is what the fixture
+    /// generators and forge tests need; a caller that posts such a block to a Rollup on another
+    /// chain (`wallet_core::build_channel_withdrawal` for the CLI `withdraw`) sets it to that
+    /// Rollup's `deployment_digest(chain id, rollup)`.
+    ///
+    /// SECURITY (hunt-2 T1-7): the validity circuit seals a signing block with this word and
+    /// `IntmaxRollup` seals with its own digest, so a wrong value here cannot be finalized on
+    /// the Rollup (fail closed); it can never make a head of another deployment acceptable.
+    /// A staged co-signed state (`next_channel_cosign`) always supersedes it with the word the
+    /// members actually signed.
+    pub unsigned_projection_deployment: Bytes32,
 }
 
 /// A wallet's co-signed channel state and the N real member cosignatures over its IMCH digest —
@@ -619,9 +654,11 @@ impl BlockWitnessGenerator {
             channel_registrations: Vec::new(),
             block_chain_witness: HashMap::new(),
             bp_sig_events: Vec::new(),
+            posted_heads: HashMap::new(),
             next_imsb_state_commitment_root: None,
             next_channel_cosign: None,
             unsigned_staging: false,
+            unsigned_projection_deployment: crate::common::channel::devnet_deployment(),
         }
     }
 
@@ -1034,7 +1071,9 @@ impl BlockWitnessGenerator {
             .insert(new_block_number, block_witness);
 
         self.channel_reg_hash_chain = new_channel_reg_hash_chain;
-        self.block_hash_chain = block.hash_with_prev_hash(self.block_hash_chain)?;
+        // A registration block is all-padding: it applies no member signature, so its chain value
+        // is the plain block hash (no posted-head seal, Immunefi #104962).
+        self.block_hash_chain = posted_block_hash_chain(&block, self.block_hash_chain, None)?;
         self.blocks.push(block);
         self.block_number = new_block_number;
 
@@ -1464,6 +1503,11 @@ impl BlockWitnessGenerator {
                     ChannelStateMessageFields::from_channel_state(&bundle.state)
                 }
                 // Pre-Phase-6 projection, kept because the checked-in fixture generators drive it.
+                //
+                // hunt-2 T1-7: this projection has no co-signed state to take a deployment from,
+                // so it names `unsigned_projection_deployment`: the local devnet digest unless
+                // the caller configured the Rollup it posts to. With a wrong word the seal
+                // differs from the Rollup's and the block cannot be finalized there.
                 None => ChannelStateMessageFields {
                     epoch: 0,
                     small_block_number: new_block_number.as_u64(),
@@ -1475,6 +1519,7 @@ impl BlockWitnessGenerator {
                     unallocated_confirmed_incoming: U256::default(),
                     prev_digest: Bytes32::default(),
                     state_version: new_block_number.as_u64(),
+                    deployment: self.unsigned_projection_deployment,
                 },
             };
             // `h2_tag` IS this block's tx root (channel.rs: "the own small block's tx_tree_root
@@ -1487,6 +1532,33 @@ impl BlockWitnessGenerator {
         } else {
             (ChannelStateMessageFields::default(), None, None)
         };
+
+        // SECURITY (Immunefi #104962): the digest that seals this block's hash chain value, if
+        // the block is sealed at all. The validity circuit seals exactly when a slot transitions
+        // the channel leaf (its computed `any_sign`), with the IMCH digest it recomputes from the
+        // witnessed `channel_state_fields` and the block's own `channel_id` / `tx_tree_root`;
+        // `IntmaxRollup` seals a sub-block that names a signer with the digest posted for it.
+        // On a registered channel that digest is `signed_digest`, the one the members signed. The
+        // balance-only path of an UNREGISTERED channel (dummy member witnesses, never provable
+        // at the validity level) still transitions the leaf, so the circuit's formula seals it
+        // with the digest of the default fields; mirror that too, so this generator's chain
+        // equals `UpdateUserTree`'s `new_block_hash_chain` for every block it produces.
+        //
+        // hunt-2 T1-7: the seal also carries the deployment word of the SAME fields the digest
+        // was computed from (`UpdateUserTree` and the circuit do exactly this), so the posted
+        // head is the pair.
+        let posted_head: Option<PostedHead> = signed_digest
+            .or_else(|| {
+                let transitions_leaf = channel_opt.is_some_and(|channel| {
+                    account_tree_for_proofs.get_leaf(channel.as_u64()).prev != new_block_number
+                });
+                transitions_leaf
+                    .then(|| channel_state_fields.signing_digest(channel_id, tx_tree_root))
+            })
+            .map(|digest| PostedHead {
+                digest,
+                deployment: channel_state_fields.deployment,
+            });
 
         // Record the statement this block folds. The recorded gadget witnesses are exactly what
         // `FalconAggWitness { message, active }` consumes, so `build_agg_sig_list_proof` builds the
@@ -1758,11 +1830,40 @@ impl BlockWitnessGenerator {
         self.block_chain_witness
             .insert(new_block_number, block_witness);
 
-        self.block_hash_chain = block.hash_with_prev_hash(self.block_hash_chain)?;
+        // SECURITY (Immunefi #104962): the validity circuit seals the chain of every block that
+        // applies a member signature with the IMCH digest it recomputed and saw N-of-N signed
+        // (`update_channel_tree`: `any_sign` selects `keccak(IMPH || block_hash || digest)`), and
+        // `IntmaxRollup` applies the same seal to a sub-block posted with its head digest. This
+        // mirror must take the same step with the same digest, or the generator's extended
+        // state (the anchor of every later span, of the producer journal head and of the
+        // balance provers' public-state updates) would diverge from the proof's and from L1's
+        // after the first signing block. `posted_head` (computed above) is `Some` exactly
+        // when a slot transitions the channel leaf, which is the circuit's `any_sign`.
+        self.block_hash_chain =
+            posted_block_hash_chain(&block, self.block_hash_chain, posted_head)?;
+        if let Some(head) = posted_head {
+            self.posted_heads.insert(new_block_number, head);
+        }
         self.blocks.push(block);
         self.block_number = new_block_number;
 
         Ok(())
+    }
+
+    /// The head digest a block producer must post with block `block_number`
+    /// (`IntmaxRollup.postBlockAndSubmitWithHeads`): `Some(IMCH digest)` for a block that applies
+    /// a member signature, `None` for every other block (posted with a zero digest). See
+    /// [`Self::posted_heads`] (Immunefi #104962).
+    pub fn posted_head_digest(&self, block_number: BlockNumber) -> Option<Bytes32> {
+        self.posted_heads.get(&block_number).map(|head| head.digest)
+    }
+
+    /// The head block `block_number` seals into the block hash chain: the digest of
+    /// [`Self::posted_head_digest`] with the deployment word of the signed head (hunt-2 T1-7).
+    /// A native mirror of the chain passes this to `posted_block_hash_chain`; only the digest
+    /// is posted to L1.
+    pub fn posted_head(&self, block_number: BlockNumber) -> Option<PostedHead> {
+        self.posted_heads.get(&block_number).copied()
     }
 
     pub fn get_send_status(
@@ -2082,375 +2183,237 @@ mod production_boundary_tests {
     }
 }
 
-/// M-2 (detail2 §Q): the member-set-update block must round-trip through the PRODUCTION witness
-/// path — the generator's authoritative channel tree and the circuit's `new_account_tree_root`
-/// agreeing on the SAME advanced member root, and the next ordinary block still opening against
-/// it.
+/// Immunefi #104962: the generator's `block_hash_chain` is a native mirror of the value the
+/// validity circuit proves (`UpdateUserPublicInputs::new_block_hash_chain`) and `IntmaxRollup`
+/// computes at post time. Since the posted-head seal, a block that applies a member signature
+/// hashes as `keccak(IMPH || block_hash || signed_digest)`; these tests pin that the generator
+/// takes the same step with the same digest, and takes no step on a block that does not sign.
 ///
-/// Before the fix these tests could not have been written: `channel_actions` was hard-coded
-/// `None` on every production path, `block_hash_chain_processor` substituted
-/// `ChannelAction::default()` (kind `InterChannelSend`), and `is_member_update` was identically
-/// false — §Q was reachable only from `update_channel_tree`'s own unit tests.
-#[cfg(all(test, feature = "deprecated-msu"))]
-mod member_set_update_production_path_tests {
+/// The reference value is `UpdateUserTree::to_public_inputs` over the EXACT witness the prover
+/// is fed (`BlockHashChainProcessorWitness::to_update_channel_tree`), i.e. the native twin of the
+/// circuit, not a second copy of the formula under test.
+#[cfg(test)]
+mod posted_head_chain_tests {
     use super::*;
     use crate::{
-        circuits::validity::block_hash_chain::update_channel_tree::validate_member_set_delta,
-        common::tx::ChannelActionKind,
-        wallet_core::{
-            canonical_member_set_update_action_index, canonical_member_set_update_block,
+        circuits::validity::block_hash_chain::posted_head::seal_posted_head,
+        common::{
+            transfer::Transfer,
+            trees::{transfer_tree::TransferTree, tx_v2_tree::TxV2Tree},
         },
     };
 
-    const CHANNEL: u32 = 63;
-    /// A second deterministic key set, seeded off a different channel, so its per-slot Falcon and
-    /// BabyBear identities are genuinely distinct from `CHANNEL`'s.
-    const REPLACEMENT_SEED: u32 = CHANNEL + 1_000;
+    const CHANNEL: u32 = 7;
 
-    fn fold(leaves: &[MemberLeaf]) -> PoseidonHashOut {
-        let mut tree = MemberTree::init();
-        for leaf in leaves.iter() {
-            tree.push(leaf.clone());
-        }
-        tree.get_root()
+    fn word(limb: u32) -> Bytes32 {
+        Bytes32::from_u32_slice(&[limb; 8]).unwrap()
     }
 
-    fn registered_leaves(keys: &ChannelMemberKeys) -> Vec<MemberLeaf> {
-        (0..MAX_SIG_CLUSTER)
-            .map(|slot| keys.member_tree.get_leaf(slot as u64))
-            .collect()
-    }
-
-    /// A legal §Q-3 ROTATE: one slot takes a new signing identity, `regev_pk_digest` PRESERVED
-    /// (§Q-6 — Regev rotation is out of scope, balances must stay decryptable).
-    fn rotate(old: &[MemberLeaf], slot: usize, replacement: &ChannelMemberKeys) -> Vec<MemberLeaf> {
-        let incoming = replacement.member_tree.get_leaf(slot as u64);
-        let mut new = old.to_vec();
-        new[slot] = MemberLeaf {
-            pk_g: incoming.pk_g,
-            pk_b: incoming.pk_b,
-            regev_pk_digest: old[slot].regev_pk_digest,
-        };
-        new
-    }
-
-    /// The MSU block exactly as `ProductionBlockProducer::produce_member_set_update_block` builds
-    /// it — same `canonical_member_set_update_block` construction, same action opening.
-    fn msu_witness(
-        channel: ChannelId,
-        num_users: usize,
-        old: &[MemberLeaf],
-        new: &[MemberLeaf],
-    ) -> (BlockTxV2Witness, Bytes32) {
-        let (action, action_tree, tx_v2, tx_v2_tree, tx_tree_root) =
-            canonical_member_set_update_block(channel, fold(old), fold(new));
-        let action_index = canonical_member_set_update_action_index();
-        let mut tx_v2_indices = vec![0u64; num_users];
-        let mut tx_v2s = vec![TxV2::default(); num_users];
-        tx_v2_indices[0] = channel.as_u64();
-        tx_v2s[0] = tx_v2;
-        (
-            BlockTxV2Witness {
-                tx_v2_indices,
-                tx_v2s,
-                tx_v2_merkle_proofs: vec![tx_v2_tree.prove(channel.as_u64()); num_users],
-                new_member_leaves: Some(new.to_vec()),
-                channel_action_indices: Some(vec![action_index; num_users]),
-                channel_actions: Some(vec![action; num_users]),
-                channel_action_merkle_proofs: Some(vec![
-                    action_tree.prove(action_index);
-                    num_users
-                ]),
-            },
-            tx_tree_root,
-        )
-    }
-
-    /// An ORDINARY `TxClass::UserTransfer` block for the same channel — no channel action.
-    fn transfer_witness(channel: ChannelId, num_users: usize) -> (BlockTxV2Witness, Bytes32) {
-        use crate::common::trees::tx_v2_tree::TxV2Tree;
-        let tx_v2 = TxV2 {
-            tx_class: TxClass::UserTransfer,
-            transfer_tree_root: Bytes32::from_u32_slice(&[5; 8])
-                .unwrap()
-                .reduce_to_hash_out(),
-            nonce: 1,
-            channel_action_root: PoseidonHashOut::default(),
-        };
-        let mut tree = TxV2Tree::init();
-        tree.update(channel.as_u64(), tx_v2);
-        let mut tx_v2_indices = vec![0u64; num_users];
-        let mut tx_v2s = vec![TxV2::default(); num_users];
-        tx_v2_indices[0] = channel.as_u64();
-        tx_v2s[0] = tx_v2;
-        (
-            BlockTxV2Witness {
-                tx_v2_indices,
-                tx_v2s,
-                tx_v2_merkle_proofs: vec![tree.prove(channel.as_u64()); num_users],
-                new_member_leaves: None,
-                channel_action_indices: None,
-                channel_actions: None,
-                channel_action_merkle_proofs: None,
-            },
-            Bytes32::from(tree.get_root()),
-        )
-    }
-
-    struct MsuFixture {
-        generator: BlockWitnessGenerator,
-        channel: ChannelId,
-        old_leaves: Vec<MemberLeaf>,
-        new_leaves: Vec<MemberLeaf>,
-        replacement: ChannelMemberKeys,
-        prev_ext: ExtendedPublicState,
-        block_number: BlockNumber,
-    }
-
-    /// Register a channel and post ONE member-set-update block through the production witness API.
-    fn produce_msu_block() -> MsuFixture {
-        let mut generator = BlockWitnessGenerator::new(&[1]);
-        let keys = generator.register_channel(CHANNEL);
-        let channel = ChannelId::new(CHANNEL as u64).unwrap();
-        let old_leaves = registered_leaves(&keys);
-        assert_eq!(
-            generator
-                .channel_tree
-                .get_leaf(channel.as_u64())
-                .member_pubkeys_root,
-            fold(&old_leaves),
-            "registration must commit the registered member root"
-        );
-
-        let replacement = ChannelMemberKeys::deterministic(REPLACEMENT_SEED);
-        let new_leaves = rotate(&old_leaves, 1, &replacement);
-        validate_member_set_delta(&old_leaves, &new_leaves)
-            .expect("a slot-1 rotation with preserved regev is a legal §Q-3 delta");
-
-        let (witness, tx_tree_root) = msu_witness(channel, 1, &old_leaves, &new_leaves);
-        let prev_ext = generator.current_extended_public_state();
-        generator
-            .add_block_with_tx_v2(CHANNEL, &[1], 1, tx_tree_root, Some(witness))
-            .expect("the MSU block must be producible on the production witness path");
+    /// What the circuit's native twin computes for the block the generator just produced.
+    fn circuit_chain_after_last_block(
+        generator: &BlockWitnessGenerator,
+        prev_state: &ExtendedPublicState,
+        strict: bool,
+    ) -> Bytes32 {
         let block_number = generator.block_number;
-
-        MsuFixture {
-            generator,
-            channel,
-            old_leaves,
-            new_leaves,
-            replacement,
-            prev_ext,
-            block_number,
-        }
-    }
-
-    #[test]
-    fn msu_block_advances_generator_and_circuit_to_the_same_member_root() {
-        let f = produce_msu_block();
-        let new_root = fold(&f.new_leaves);
-        assert_ne!(
-            new_root,
-            fold(&f.old_leaves),
-            "the fixture rotation must actually move the member root"
-        );
-
-        // M-2 (1): the channel action really is carried by the production witness. Without this
-        // the processor substitutes `ChannelAction::default()` and §Q silently does nothing.
-        let stored = f
-            .generator
-            .block_chain_witness
-            .get(&f.block_number)
-            .expect("the MSU block's witness must be stored");
-        let actions = stored
-            .channel_actions
-            .as_ref()
-            .expect("M-2: the production path must forward the channel action, not None");
-        assert_eq!(
-            actions[0].kind,
-            ChannelActionKind::MemberSetUpdate,
-            "the forwarded action must be the member-set update, so is_member_update is TRUE"
-        );
-
-        // M-2 (2a): the generator's own authoritative channel tree advanced.
-        assert_eq!(
-            f.generator
-                .channel_tree
-                .get_leaf(f.channel.as_u64())
-                .member_pubkeys_root,
-            new_root,
-            "the daemon's base-state leaf must carry the NEW member root, not a copy of the old one"
-        );
-        // ...and so did the registered set every LATER block is witnessed against.
-        assert_eq!(
-            f.generator.channel_members[&f.channel]
-                .member_tree
-                .get_root(),
-            new_root,
-            "the registered member mirror must advance with the leaf"
-        );
-
-        // M-2 (2b): what the circuit PROVES for this block, resolved through the production
-        // Option-substitution, agrees with what the generator wrote.
-        let pis = stored
-            .to_update_channel_tree(&f.prev_ext, f.block_number)
-            .to_public_inputs()
-            .expect("the strict mirror must accept the production MSU witness");
-        assert_eq!(
-            pis.prev_account_tree_root, f.prev_ext.inner.account_tree_root,
-            "the proof must start from the pre-block account root"
-        );
-        assert_eq!(
-            pis.new_account_tree_root,
-            f.generator.channel_tree.get_root(),
-            "M-2: the proven account root and the daemon's base state must not diverge on an MSU \
-             block"
-        );
-    }
-
-    #[test]
-    fn the_block_after_an_msu_still_opens_against_the_advanced_tree() {
-        let mut f = produce_msu_block();
-
-        // The fixture harness's stale slot-1 key was dropped when the set advanced (fail-closed:
-        // the next block would otherwise be built with a signature over the OLD pk_g and fail
-        // deep in proving). Hand it the rotated member's real key, as a wallet would.
-        assert!(
-            !f.generator.holds_local_signing_keys(f.channel),
-            "a rotation must invalidate the fixture signer list rather than leave it stale"
-        );
-        let registered = ChannelMemberKeys::deterministic(CHANNEL);
-        f.generator.replace_local_test_signers(
-            f.channel,
-            vec![
-                registered.falcon_keys[0].clone(),
-                f.replacement.falcon_keys[1].clone(),
-                registered.falcon_keys[2].clone(),
-            ],
-        );
-
-        let (witness, tx_tree_root) = transfer_witness(f.channel, 1);
-        let prev_ext = f.generator.current_extended_public_state();
-        f.generator
-            .add_block_with_tx_v2(CHANNEL, &[1], 2, tx_tree_root, Some(witness))
-            .expect("an ordinary block must still be producible after a member-set update");
-        let block_number = f.generator.block_number;
-
-        // `check_n_of_n_witness` folds this block's `member_leaves` and requires the result to BE
-        // the channel leaf's committed `member_pubkeys_root`, and the account Merkle proof is
-        // opened against the advanced tree. A generator mirror left on the old set fails here —
-        // this is the "subsequent blocks' Merkle openings break" half of M-2.
-        let pis = f
-            .generator
+        let tree = generator
             .block_chain_witness
             .get(&block_number)
-            .expect("the follow-on block's witness must be stored")
-            .to_update_channel_tree(&prev_ext, block_number)
-            .to_public_inputs()
-            .expect(
-                "the block AFTER an MSU must open against the advanced tree and connect its \
-                 member root to the advanced leaf",
-            );
-        assert_eq!(
-            pis.prev_account_tree_root, prev_ext.inner.account_tree_root,
-            "the follow-on block must chain onto the post-MSU account root"
-        );
-        assert_eq!(
-            pis.new_account_tree_root,
-            f.generator.channel_tree.get_root(),
-            "the follow-on block's proven root must still match the daemon's base state"
-        );
-        // A UserTransfer block must not touch the member root.
-        assert_eq!(
-            f.generator
-                .channel_tree
-                .get_leaf(f.channel.as_u64())
-                .member_pubkeys_root,
-            fold(&f.new_leaves),
-            "an ordinary block must leave the advanced member root alone"
-        );
+            .expect("block witness")
+            .to_update_channel_tree(prev_state, block_number);
+        let pis = if strict {
+            tree.to_public_inputs()
+                .expect("the strict native mirror accepts the generated block")
+        } else {
+            tree.to_public_inputs_unchecked()
+                .expect("native public inputs")
+        };
+        pis.new_block_hash_chain
     }
 
-    #[test]
-    fn a_channel_action_slot_without_its_sub_witness_is_refused() {
-        let mut generator = BlockWitnessGenerator::new(&[1]);
-        let keys = generator.register_channel(CHANNEL);
+    /// A real signing block for `CHANNEL` (one `UserTransfer` TxV2 at the channel's own tx-tree
+    /// index, nonce = the channel leaf's send index).
+    fn add_signing_block(generator: &mut BlockWitnessGenerator, nonce: u32, timestamp: u64) {
         let channel = ChannelId::new(CHANNEL as u64).unwrap();
-        let old_leaves = registered_leaves(&keys);
-        let replacement = ChannelMemberKeys::deterministic(REPLACEMENT_SEED);
-        let new_leaves = rotate(&old_leaves, 1, &replacement);
-
-        // Exactly the shape M-2 reported: a ChannelAction TxV2 with the action dropped. The
-        // processor would substitute `ChannelAction::default()`, `is_member_update` would be
-        // FALSE, and the block would prove a leaf that did NOT advance while the producer's
-        // registry believed it had.
-        let (mut witness, tx_tree_root) = msu_witness(channel, 1, &old_leaves, &new_leaves);
-        witness.channel_action_indices = None;
-        witness.channel_actions = None;
-        witness.channel_action_merkle_proofs = None;
-
-        let before_block = generator.block_number;
-        let before_root = generator.channel_tree.get_root();
-        let err = generator
-            .add_block_with_tx_v2(CHANNEL, &[1], 1, tx_tree_root, Some(witness))
-            .expect_err("a ChannelAction slot with no sub-witness must fail closed");
-        assert!(
-            err.to_string().contains("channel-action sub-witness"),
-            "the refusal must name the missing sub-witness, got: {err}"
-        );
-        assert_eq!(
-            generator.block_number, before_block,
-            "the refused block must not advance the generator"
-        );
-        assert_eq!(
-            generator.channel_tree.get_root(),
-            before_root,
-            "the refused block must not touch the channel tree"
-        );
+        let mut transfer_tree = TransferTree::init();
+        transfer_tree.push(Transfer {
+            recipient: word(0x5000 + nonce),
+            token_index: 0,
+            amount: U256::from(3u32 + nonce),
+            aux_data: Bytes32::default(),
+        });
+        let tx_v2 = TxV2 {
+            tx_class: TxClass::UserTransfer,
+            transfer_tree_root: transfer_tree.get_root(),
+            nonce,
+            channel_action_root: PoseidonHashOut::default(),
+        };
+        let mut tx_v2_tree = TxV2Tree::init();
+        tx_v2_tree.update(channel.as_u64(), tx_v2);
+        let tx_tree_root: Bytes32 = tx_v2_tree.get_root().into();
+        let tx_v2_proof = tx_v2_tree.prove(channel.as_u64());
+        let witness = BlockTxV2Witness {
+            tx_v2_indices: vec![channel.as_u64(), 0],
+            tx_v2s: vec![tx_v2, TxV2::default()],
+            tx_v2_merkle_proofs: vec![tx_v2_proof.clone(), tx_v2_proof],
+            new_member_leaves: None,
+            channel_action_indices: None,
+            channel_actions: None,
+            channel_action_merkle_proofs: None,
+        };
+        generator.next_imsb_state_commitment_root = Some(word(0x4831));
+        generator
+            .add_block_with_tx_v2(CHANNEL, &[1], timestamp, tx_tree_root, Some(witness))
+            .expect("signing block");
     }
 
     #[test]
-    fn a_member_root_the_block_does_not_commit_is_caught() {
-        let f = produce_msu_block();
-        let stored = f
-            .generator
-            .block_chain_witness
-            .get(&f.block_number)
-            .expect("the MSU block's witness must be stored")
-            .clone();
+    fn a_signing_block_seals_the_generator_chain_exactly_as_the_circuit_does() {
+        let mut generator = BlockWitnessGenerator::new(&[2]);
+        generator.register_channel(CHANNEL);
 
-        // The daemon wrote the slot-1 rotation into its channel tree. Hand the circuit a slot-2
-        // rotation instead — structurally a legal delta, but NOT the transition this block's
-        // signed action commits. This is the generator/circuit disagreement M-2 warned about,
-        // injected directly.
-        let divergent = rotate(&f.old_leaves, 2, &f.replacement);
-        assert_ne!(divergent, f.new_leaves);
-        validate_member_set_delta(&f.old_leaves, &divergent).expect(
-            "the divergent set must itself be a structurally legal delta, so the payload binding \
-             is what refuses it — not the delta rule",
+        for (nonce, timestamp) in [(0u32, 11u64), (1, 12)] {
+            let prev_state = generator.current_extended_public_state();
+            add_signing_block(&mut generator, nonce, timestamp);
+            let block_number = generator.block_number;
+            let block = generator.blocks.last().unwrap().clone();
+            let chain = generator.current_extended_public_state().block_hash_chain;
+
+            // The digest sealed is the digest the members signed (the folded statement).
+            let signed_digest = generator.bp_sig_events.last().unwrap().digest;
+            assert_eq!(
+                generator.posted_head_digest(block_number),
+                Some(signed_digest),
+                "the head digest to post is the N-of-N signed digest"
+            );
+
+            let plain = block
+                .hash_with_prev_hash(prev_state.block_hash_chain)
+                .unwrap();
+            assert_ne!(
+                chain, plain,
+                "a signing block must not keep the unsealed hash"
+            );
+            // hunt-2 T1-7: the seal carries the deployment word of the signed fields (the devnet
+            // digest on this fixture path), and the generator reports the pair it sealed with.
+            let deployment = crate::common::channel::devnet_deployment();
+            let head = generator.posted_head(block_number).expect("posted head");
+            assert_eq!(
+                head,
+                PostedHead {
+                    digest: signed_digest,
+                    deployment
+                }
+            );
+            assert_eq!(chain, seal_posted_head(plain, signed_digest, deployment));
+            assert_ne!(
+                chain,
+                seal_posted_head(plain, signed_digest, Bytes32::default()),
+                "another deployment word is another chain value"
+            );
+            assert_eq!(
+                chain,
+                posted_block_hash_chain(&block, prev_state.block_hash_chain, Some(head)).unwrap()
+            );
+            // ... and it is the value the validity circuit proves for this exact witness.
+            assert_eq!(
+                chain,
+                circuit_chain_after_last_block(&generator, &prev_state, true),
+                "generator chain != circuit chain after signing block {block_number:?}"
+            );
+        }
+        assert_eq!(generator.posted_heads.len(), 2);
+    }
+
+    #[test]
+    fn a_non_signing_block_leaves_the_generator_chain_unsealed() {
+        let mut generator = BlockWitnessGenerator::new(&[2]);
+
+        // (1) The registration block (all-padding key ids).
+        let prev_state = generator.current_extended_public_state();
+        generator.register_channel(CHANNEL);
+        let registration_block = generator.blocks.last().unwrap().clone();
+        let chain = generator.current_extended_public_state().block_hash_chain;
+        assert_eq!(
+            chain,
+            registration_block
+                .hash_with_prev_hash(prev_state.block_hash_chain)
+                .unwrap()
+        );
+        assert_eq!(generator.posted_head_digest(generator.block_number), None);
+        assert_eq!(
+            chain,
+            circuit_chain_after_last_block(&generator, &prev_state, true)
         );
 
-        let mut tampered = stored.to_update_channel_tree(&f.prev_ext, f.block_number);
-        tampered.new_member_leaves = divergent.clone();
+        // (2) A deposit-only / padding block.
+        generator
+            .add_deposit(
+                Address::default(),
+                word(9),
+                0,
+                U256::from(5u32),
+                Bytes32::default(),
+            )
+            .expect("queue deposit");
+        let prev_state = generator.current_extended_public_state();
+        generator
+            .add_block(0, &[], 21, Bytes32::default())
+            .expect("deposit-only block");
+        let block = generator.blocks.last().unwrap().clone();
+        let chain = generator.current_extended_public_state().block_hash_chain;
+        assert_eq!(
+            chain,
+            block
+                .hash_with_prev_hash(prev_state.block_hash_chain)
+                .unwrap()
+        );
+        assert_eq!(generator.posted_head_digest(generator.block_number), None);
+        assert_eq!(
+            chain,
+            circuit_chain_after_last_block(&generator, &prev_state, true)
+        );
+        assert!(generator.posted_heads.is_empty());
+    }
 
-        let err = tampered
-            .to_public_inputs()
-            .expect_err("the strict mirror must refuse a member set the block does not commit");
+    /// The balance-only path of an unregistered channel carries dummy member witnesses and is
+    /// not provable at the validity level, but its block still transitions the channel leaf, so
+    /// the circuit's formula seals it. The generator follows the same formula there, so its
+    /// chain never depends on which path produced a block.
+    #[test]
+    fn an_unregistered_channel_block_follows_the_circuit_formula_too() {
+        let mut generator = BlockWitnessGenerator::new(&[2]);
+        let prev_state = generator.current_extended_public_state();
+        let tx_tree_root = word(0x77);
+        generator
+            .add_block(CHANNEL, &[1], 5, tx_tree_root)
+            .expect("balance-only block of an unregistered channel");
+        let block = generator.blocks.last().unwrap().clone();
+        let chain = generator.current_extended_public_state().block_hash_chain;
+        let digest = ChannelStateMessageFields::default().signing_digest(CHANNEL, tx_tree_root);
+        assert_eq!(
+            generator.posted_head_digest(generator.block_number),
+            Some(digest)
+        );
+        // The default fields name no deployment (zero word); the circuit's formula seals with
+        // that same word, and so does the generator.
+        let head = PostedHead {
+            digest,
+            deployment: Bytes32::default(),
+        };
+        assert_eq!(generator.posted_head(generator.block_number), Some(head));
+        assert_eq!(
+            chain,
+            posted_block_hash_chain(&block, prev_state.block_hash_chain, Some(head)).unwrap()
+        );
+        // Not strict: the dummy member witnesses fail the N-of-N restatement by construction.
+        assert_eq!(
+            chain,
+            circuit_chain_after_last_block(&generator, &prev_state, false)
+        );
         assert!(
-            err.to_string().contains("payload_hash"),
-            "the refusal must name the (prev_root, new_root) payload binding, got: {err}"
-        );
-
-        // And the divergence is REAL, not absorbed: the root such a witness would prove differs
-        // from the one the daemon's base state holds.
-        let unchecked = tampered
-            .to_public_inputs_unchecked()
-            .expect("the unchecked mirror still computes public inputs");
-        assert_ne!(
-            unchecked.new_account_tree_root,
-            f.generator.channel_tree.get_root(),
-            "a divergent member root must move the proven account root — otherwise the strict \
-             check above would be testing nothing"
+            generator.bp_sig_events.is_empty(),
+            "nobody signed this block"
         );
     }
 }

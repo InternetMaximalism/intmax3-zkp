@@ -47,6 +47,25 @@ library FixtureLib {
         return vm.envOr("MLE_VERIFIER_CHAIN_ID", uint256(31337));
     }
 
+    /// @notice Default `IntmaxRollup.depositFee` of a public deployment: 0.001 ether per deposit.
+    /// @dev Hunt-2 DUST. One deposit is one recursive deposit-chain proving step in front of
+    ///      every later deposit (measured 2.67 s, `deposit_step_cost.rs`), so the fee prices a
+    ///      second of prover delay at >= 0.001 / 2.67 = 0.000375 ETH (1.35 ETH per hour, 32.4 ETH
+    ///      per 24 h of backlog) on top of gas, which alone was ~0.43 ETH per 24 h at 0.1 gwei.
+    ///      An honest depositor pays it once per deposit.
+    uint256 internal constant DEFAULT_DEPOSIT_FEE_WEI = 0.001 ether;
+
+    /// @notice The deposit fee a deploy script passes to the `IntmaxRollup` constructor.
+    /// @dev `DEPOSIT_FEE_WEI` overrides. Without it: zero on the local chain (31337), so local
+    ///      fixtures, drivers and tests keep depositing `msg.value == amount`; the default above
+    ///      on every other chain, so a public deployment cannot forget it. As in
+    ///      `mleVerifierChainId`, the environment is not read on the local chain: forge runs
+    ///      suites concurrently and another suite's `vm.setEnv` must not leak in.
+    function depositFeeWei() internal view returns (uint256) {
+        if (block.chainid == 31337) return 0;
+        return vm.envOr("DEPOSIT_FEE_WEI", DEFAULT_DEPOSIT_FEE_WEI);
+    }
+
     /// Goldilocks base-field modulus. Circuit-digest limbs are field elements, not arbitrary u64s.
     uint256 internal constant GOLDILOCKS_MODULUS = 0xFFFFFFFF00000001;
 

@@ -28,6 +28,12 @@ contract MockChannelRegistry is IChannelRegistry {
         verifier = verifier_;
     }
 
+    /// @dev Immunefi #104962: this double records no posted heads, so a close in posted-head mode
+    ///      is always refused; the real record is exercised in AuditFixHPostedHead.t.sol.
+    function isFinalizedPostedHead(uint64, bytes32) external pure virtual returns (bool) {
+        return false;
+    }
+
     function isFinalizedStateRoot(bytes32) external pure returns (bool) {
         return true;
     }
@@ -182,6 +188,16 @@ contract MockChannelRegistry is IChannelRegistry {
             delete _testFrozenExitGeneration[channelId];
         }
 
+        /// Hunt-2 T1-1: the Manager asks again at finalization and before a late replacement.
+        function hasSignedHeadBacking(address manager_, uint32 channelId, bytes32, bytes32, bool requireCurrent)
+            external
+            view
+            returns (bool)
+        {
+            return manager_.code.length != 0 && channelId == uint32(CHANNEL_ID) && _testBackingAvailable
+                && (!requireCurrent || _testBackingCurrent);
+        }
+
         function requireSignedHeadBacking(uint32 channelId, bytes32, bytes32) external view {
             bool requireCurrent = ChannelSettlementManager(payable(msg.sender)).channelStatus()
                 != ChannelSettlementManager.ChannelLifecycleStatus.Active;
@@ -266,9 +282,11 @@ contract MockChannelRegistry is IChannelRegistry {
         }
 
         /// @dev Build a cancel-close `MleProof` whose `publicInputs` equal the verifier's expected
-        ///      29-limb vector for `request`. The `memberSetCommitment` limbs use the channel's
+        ///      37-limb vector for `request`. The `memberSetCommitment` limbs use the channel's
         ///      REGISTERED member-set commitment (what `cancelClose` injects — Finding D), so the strict
-        ///      bind passes only when the proof claims the registered set.
+        ///      bind passes only when the proof claims the registered set. The deployment limbs
+        ///      (29..37) use the Manager's own `deploymentDigest()`, which `cancelClose` injects the
+        ///      same way (hunt-2 T1-7).
         function _cancelCloseProof(ChannelSettlementManager.CancelCloseRequest memory request)
             internal
             view
@@ -281,7 +299,8 @@ contract MockChannelRegistry is IChannelRegistry {
                 manager.registeredMemberSetCommitment(),
                 pending.finalStateVersion,
                 request.revivedStateVersion,
-                request.revivedChannelStateDigest
+                request.revivedChannelStateDigest,
+                manager.deploymentDigest()
             );
             return CloseTestLib.proofWithLimbs(limbs);
         }
@@ -297,7 +316,8 @@ contract MockChannelRegistry is IChannelRegistry {
                 m.registeredMemberSetCommitment(),
                 pending.finalStateVersion,
                 request.revivedStateVersion,
-                request.revivedChannelStateDigest
+                request.revivedChannelStateDigest,
+                m.deploymentDigest()
             );
             return CloseTestLib.proofWithLimbs(limbs);
         }
@@ -434,13 +454,15 @@ contract MockChannelRegistry is IChannelRegistry {
         /// counts). With the mock MLE verifier returning `true`, this is an ACCEPTING close proof.
         function _closeProof(ChannelSettlementManager.CloseIntent memory intent) internal view returns (bytes memory) {
             // F4/F7 + delegate account: the close proof binds the channel's registered member-set
-            // commitment (limbs 85..92) AND the packed member/delegate counts (limbs 93,94; 103 limbs
-            // total incl. the multi-token tokenFundsDigest at 95..102).
+            // commitment (limbs 85..92) AND the packed member/delegate counts (limbs 93,94; 111 limbs
+            // total incl. the multi-token tokenFundsDigest at 95..102 and the Manager's deployment
+            // digest at 103..110).
             return this._closeProofCd(
                 intent,
                 manager.registeredMemberSetCommitment(),
                 manager.activeMemberCount(),
-                uint32(manager.activeDelegateCount())
+                uint32(manager.activeDelegateCount()),
+                manager.deploymentDigest()
             );
         }
 
@@ -455,7 +477,11 @@ contract MockChannelRegistry is IChannelRegistry {
             returns (bytes memory)
         {
             return this._closeProofCd(
-                intent, manager.registeredMemberSetCommitment(), manager.activeMemberCount(), delegateCount
+                intent,
+                manager.registeredMemberSetCommitment(),
+                manager.activeMemberCount(),
+                delegateCount,
+                manager.deploymentDigest()
             );
         }
 
@@ -465,11 +491,14 @@ contract MockChannelRegistry is IChannelRegistry {
         /// fixed `CHANNEL_ID`; the member-set commitment and packed member/delegate count vary per
         /// channel, so they are passed in. The proof's `publicInputs` are the verifier's own
         /// `expectedCloseLimbs(fields)` — exactly what `_bindCloseLimbsStrict` requires.
+        /// `deployment` fills limbs 103..111 (hunt-2 T1-7); callers pass the target Manager's own
+        /// `deploymentDigest()`, the value its `_runCloseVerify` injects.
         function _closeProofCd(
             ChannelSettlementManager.CloseIntent calldata intent,
             bytes32 memberSetCommitment,
             uint8 memberCount,
-            uint32 delegateCount
+            uint32 delegateCount,
+            bytes32 deployment
         ) external view returns (bytes memory) {
             uint256[] memory limbs = verifier.expectedCloseLimbs(
                 CloseProofFields({
@@ -494,7 +523,8 @@ contract MockChannelRegistry is IChannelRegistry {
                     memberCount: memberCount,
                     // B-2: `minDelegateCount` feeds only the FLOOR predicate; the limb-94 VALUE written into
                     // the vector is the explicit second argument.
-                    minDelegateCount: delegateCount
+                    minDelegateCount: delegateCount,
+                    deployment: deployment
                 }),
                 delegateCount
             );
@@ -503,6 +533,12 @@ contract MockChannelRegistry is IChannelRegistry {
 
         function _submitClose(ChannelSettlementManager.CloseIntent memory intent) internal {
             manager.submitCloseIntent(intent, _closeProof(intent));
+        }
+
+        /// Immunefi #104920: a pending close can be cancelled only once the era's first intent is
+        /// `min(MIN_CLOSE_RESPONSE_SECS, challengePeriod / 2)` old.
+        function _elapseCancelDelay() internal {
+            vm.warp(vm.getBlockTimestamp() + 3_600);
         }
 
         /// Two-step close preamble: a member freezes the channel and the grace window elapses.
@@ -533,10 +569,14 @@ contract MockChannelRegistry is IChannelRegistry {
 
         function test_hash_helpers_are_stable() external view {
             ChannelSettlementManager.CloseIntent memory intent = _intent(1, 9, 22, 1);
-            // The close proof now carries the 103 raw close limbs as its MLE publicInputs (not a keccak).
+            // The close proof now carries the 111 raw close limbs as its MLE publicInputs (not a keccak).
             bytes memory closeProof = _closeProof(intent);
             uint256[] memory closePublicInputs = abi.decode(closeProof, (uint256[]));
-            assertEq(closePublicInputs.length, 103, "close proof carries 103 raw limbs (Stage 3 + multi-token TFD)");
+            assertEq(
+                closePublicInputs.length,
+                111,
+                "close proof carries 111 raw limbs (Stage 3 + multi-token TFD + deployment)"
+            );
             assertEq(closePublicInputs[0], uint256(uint32(CHANNEL_ID)), "limb[0] == channelId");
 
             assertTrue(
@@ -565,11 +605,17 @@ contract MockChannelRegistry is IChannelRegistry {
 
             assertEq(
                 verifier.expectedCancelCloseLimbs(
-                    CHANNEL_ID, keccak256("close"), keccak256("member_set"), 7, 9, keccak256("revived_state")
+                    CHANNEL_ID,
+                    keccak256("close"),
+                    keccak256("member_set"),
+                    7,
+                    9,
+                    keccak256("revived_state"),
+                    keccak256("deployment")
                 )
                 .length,
-                29,
-                "cancel-close PI is 29 raw limbs"
+                37,
+                "cancel-close PI is 37 raw limbs"
             );
 
             assertEq(
@@ -734,11 +780,13 @@ contract MockChannelRegistry is IChannelRegistry {
                 // B-2: the FLOOR. The laid-out limb-94 value is the explicit argument to
                 // `_expectedCloseLimbsExt` below (here 1, matching the Rust shared vector's
                 // `delegate_count = 1` so the cross-language layout pin is unchanged).
-                minDelegateCount: 1
+                minDelegateCount: 1,
+                // Hunt-2 T1-7: the deployment digest, limbs 103..110 (appended).
+                deployment: _sentinelB32(0xb000)
             });
 
             uint256[] memory v = this._expectedCloseLimbsExt(fields, 1);
-            assertEq(v.length, 103, "103 limbs (Stage 3 accumulator root + multi-token TFD)");
+            assertEq(v.length, 111, "111 limbs (Stage 3 accumulator root + multi-token TFD + deployment)");
             // channelId — limb 0.
             assertEq(v[0], 0x0a0b0c0d);
             // close_nonce — 1..2.
@@ -795,6 +843,8 @@ contract MockChannelRegistry is IChannelRegistry {
             for (uint256 i = 0; i < 8; i++) {
                 assertEq(v[95 + i], (uint256(tfd) >> (32 * (7 - i))) & 0xffffffff, "tfd limb");
             }
+            // Hunt-2 T1-7: deployment 103..110, appended at the very end; no earlier offset moved.
+            _assertSentinelRange(v, 103, 0xb000);
         }
 
         /// @dev external passthroughs so `fields` is read from calldata (the verifier's
@@ -836,7 +886,8 @@ contract MockChannelRegistry is IChannelRegistry {
                 finalSettledTxAccumulatorRoot: keccak256("a"),
                 memberSetCommitment: keccak256("m"),
                 memberCount: 3,
-                minDelegateCount: 1
+                minDelegateCount: 1,
+                deployment: keccak256("dep")
             });
             uint256[] memory v = this._expectedCloseLimbsExt(fields, 7);
             assertEq(v[93], 3, "limb 93 = fields.memberCount (STRICT, A-6)");
@@ -1206,6 +1257,15 @@ contract MockChannelRegistry is IChannelRegistry {
             manager.submitCloseIntent(intent, proof);
         }
 
+        /// Immunefi #108488: after a cancel the channel is Active with no pending close, so an
+        /// in-flight replacement can never be admitted. It must be refused before the proof is
+        /// verified (here the proof bytes are not even a proof).
+        function test_submit_close_intent_from_active_reverts_before_proof_verification() external {
+            ChannelSettlementManager.CloseIntent memory intent = _intent(1, 9, 22, 1);
+            vm.expectRevert(ChannelSettlementManager.CloseNotRequested.selector);
+            manager.submitCloseIntent(intent, hex"00");
+        }
+
         function test_submit_close_intent_grace_period_boundary() external {
             uint64 freezeNonce = manager.currentCloseFreezeNonce();
             uint64 cancellationFloor = manager.highestCancelledRevivedStateVersion();
@@ -1376,7 +1436,7 @@ contract MockChannelRegistry is IChannelRegistry {
         }
 
         /// The public bind-only helper is intentionally non-authoritative: even when an arbitrary
-        /// caller presents a matching 103-limb vector to it, Manager state stays unchanged and a
+        /// caller presents a matching 111-limb vector to it, Manager state stays unchanged and a
         /// subsequent close still MUST pass the immutable adapter's cryptographic verdict.
         function test_bindOnlySuccessCannotBypassManagerAdapterVerification() external {
             CloseProofFields memory fields = this._validCloseFields();
@@ -1423,8 +1483,19 @@ contract MockChannelRegistry is IChannelRegistry {
                 revivedStateVersion: 13,
                 revivedChannelStateDigest: keccak256("revived_state")
             });
-            manager.cancelClose(request, _cancelCloseProof(request));
+            bytes memory cancelProof = _cancelCloseProof(request);
+            // Immunefi #104920: the cancel is refused in the block of the first intent.
+            vm.expectRevert(
+                abi.encodeWithSelector(
+                    ChannelSettlementManager.CancelTooEarly.selector, uint64(vm.getBlockTimestamp() + 3_600)
+                )
+            );
+            manager.cancelClose(request, cancelProof);
+            _elapseCancelDelay();
+            manager.cancelClose(request, cancelProof);
             assertEq(manager.closeRequestedAt(), 0);
+            uint64 thawUntil = manager.closeThawUntil();
+            assertEq(thawUntil, vm.getBlockTimestamp() + manager.CLOSE_THAW_SECS(), "every cancel opens a thaw");
 
             // Re-closing straight away is barred: the channel is Active again.
             //
@@ -1439,16 +1510,26 @@ contract MockChannelRegistry is IChannelRegistry {
             vm.expectRevert(ChannelSettlementManager.CloseNotRequested.selector);
             manager.submitCloseIntent(reclose, recloseProof);
 
-            // A fresh requestClose starts a fresh grace window.
+            // Immunefi #105667: no close can be requested while the channel is thawing.
             uint64 freezeNonce = manager.currentCloseFreezeNonce();
             uint64 cancellationFloor = manager.highestCancelledRevivedStateVersion();
+            vm.prank(bob);
+            vm.expectRevert(abi.encodeWithSelector(ChannelSettlementManager.ChannelThawing.selector, thawUntil));
+            manager.requestClose(freezeNonce, cancellationFloor);
+            vm.warp(thawUntil - 1);
+            vm.prank(bob);
+            vm.expectRevert(abi.encodeWithSelector(ChannelSettlementManager.ChannelThawing.selector, thawUntil));
+            manager.requestClose(freezeNonce, cancellationFloor);
+            vm.warp(thawUntil);
+
+            // A fresh requestClose starts a fresh grace window.
             vm.prank(bob);
             manager.requestClose(freezeNonce, cancellationFloor);
             assertEq(manager.currentCloseFreezeNonce(), 1);
             vm.expectRevert(ChannelSettlementManager.GracePeriodNotElapsed.selector);
             manager.submitCloseIntent(reclose, recloseProof);
 
-            vm.warp(block.timestamp + GRACE);
+            vm.warp(vm.getBlockTimestamp() + GRACE);
             manager.submitCloseIntent(reclose, recloseProof);
             assertEq(
                 uint256(manager.channelStatus()), uint256(ChannelSettlementManager.ChannelLifecycleStatus.ClosePending)
@@ -1545,6 +1626,7 @@ contract MockChannelRegistry is IChannelRegistry {
                 revivedStateVersion: 13,
                 revivedChannelStateDigest: keccak256("guarded-revived-state")
             });
+            _elapseCancelDelay();
             m.cancelClose(cancel, _cancelCloseProofFor(m, cancel));
 
             assertEq(m.currentCloseFreezeNonce(), 0, "cancel deliberately restores the freeze nonce");
@@ -1553,6 +1635,12 @@ contract MockChannelRegistry is IChannelRegistry {
             vm.expectRevert(ChannelSettlementManager.InvalidFreezeNonce.selector);
             m.requestCloseAsParticipant(2, USER_D, daveProof, 0, 0);
 
+            // Immunefi #105667: the participant entry point honours the thaw too.
+            uint64 thawUntil = m.closeThawUntil();
+            vm.prank(dave);
+            vm.expectRevert(abi.encodeWithSelector(ChannelSettlementManager.ChannelThawing.selector, thawUntil));
+            m.requestCloseAsParticipant(2, USER_D, daveProof, 0, 13);
+            vm.warp(thawUntil);
             vm.prank(dave);
             m.requestCloseAsParticipant(2, USER_D, daveProof, 0, 13);
             assertEq(
@@ -1726,6 +1814,7 @@ contract MockChannelRegistry is IChannelRegistry {
                 revivedChannelStateDigest: keccak256("revived_state")
             });
 
+            _elapseCancelDelay();
             manager.cancelClose(request, _cancelCloseProof(request));
 
             assertEq(uint256(manager.channelStatus()), uint256(ChannelSettlementManager.ChannelLifecycleStatus.Active));
@@ -1765,9 +1854,11 @@ contract MockChannelRegistry is IChannelRegistry {
                 keccak256("attacker_member_set"),
                 intent.finalStateVersion,
                 request.revivedStateVersion,
-                request.revivedChannelStateDigest
+                request.revivedChannelStateDigest,
+                manager.deploymentDigest()
             );
             bytes memory forged = CloseTestLib.proofWithLimbs(forgedLimbs);
+            _elapseCancelDelay();
             vm.expectRevert(bytes("claim limb mismatch"));
             manager.cancelClose(request, forged);
 
@@ -1806,6 +1897,7 @@ contract MockChannelRegistry is IChannelRegistry {
             manager.cancelClose(wrong, validProof);
 
             // Crypto-invalid proof (limbs correct, but MLE verdict=false) → InvalidCancelProof.
+            _elapseCancelDelay();
             cancelCloseMle.setVerdict(false);
             vm.expectRevert(MockPinnedMleVerifierV2.MockMleVerificationRejected.selector);
             manager.cancelClose(request, validProof);
@@ -1915,7 +2007,11 @@ contract MockChannelRegistry is IChannelRegistry {
             // `expectedCloseLimbs` (called inside `_closeProofCd`) uses CHANNEL_ID — the same channelId
             // every manager in this suite uses.
             return this._closeProofCd(
-                intent, m.registeredMemberSetCommitment(), m.activeMemberCount(), uint32(m.activeDelegateCount())
+                intent,
+                m.registeredMemberSetCommitment(),
+                m.activeMemberCount(),
+                uint32(m.activeDelegateCount()),
+                m.deploymentDigest()
             );
         }
 
@@ -2094,7 +2190,7 @@ contract MockChannelRegistry is IChannelRegistry {
         // Phase A — direct verifier negative tests (close-verifier-a1-plan §T2)
         //
         // These call `verifier.verifyCloseIntent(fields, proof)` directly (the verifier is mock-MLE-
-        // backed in this suite, so a VALID 103-limb proof passes the crypto step) to isolate the binding
+        // backed in this suite, so a VALID 111-limb proof passes the crypto step) to isolate the binding
         // and VK-management failure modes. The cross-circuit-replay negative (a validity/withdrawal MLE
         // proof rejected by the REAL MleVerifier on circuitDigest / gatesDigest) lives in the real-MLE
         // CloseLifecycleE2E suite, where the genuine verifier runs.
@@ -2124,7 +2220,8 @@ contract MockChannelRegistry is IChannelRegistry {
                 finalSettledTxAccumulatorRoot: keccak256("settled_tx_accumulator_root"),
                 memberSetCommitment: manager.registeredMemberSetCommitment(),
                 memberCount: manager.activeMemberCount(),
-                minDelegateCount: uint32(manager.activeDelegateCount())
+                minDelegateCount: uint32(manager.activeDelegateCount()),
+                deployment: manager.deploymentDigest()
             });
         }
 
@@ -2139,7 +2236,7 @@ contract MockChannelRegistry is IChannelRegistry {
             return CloseTestLib.proofWithLimbs(this._expectedCloseLimbsExt(f, dc));
         }
 
-        /// Positive control: a valid 103-limb proof for valid fields passes (mock verdict = true).
+        /// Positive control: a valid 111-limb proof for valid fields passes (mock verdict = true).
         function test_verifyClose_validProof_passes() external {
             CloseProofFields memory f = this._validCloseFields();
             assertTrue(verifier.verifyCloseIntent(f, _proofForFields(f)));
@@ -2163,12 +2260,36 @@ contract MockChannelRegistry is IChannelRegistry {
             verifier.verifyCloseIntent(f, proof);
         }
 
-        /// publicInputs.length != 103 ⇒ reverts on the length guard.
+        /// publicInputs.length != 111 ⇒ reverts on the length guard.
         function test_verifyClose_wrongLength_reverts() external {
             CloseProofFields memory f = this._validCloseFields();
-            uint256[] memory shortPis = new uint256[](102);
+            uint256[] memory shortPis = new uint256[](110);
             bytes memory proof = CloseTestLib.proofWithLimbs(shortPis);
             vm.expectRevert(bytes("close pi len"));
+            verifier.verifyCloseIntent(f, proof);
+        }
+
+        /// Hunt-2 T1-7: the pre-fix 103-limb statement (a closing head that names no deployment) is
+        /// refused on its length, even when its 103 limbs are exactly the first 103 expected ones.
+        function test_verifyClose_legacy103LimbStatement_reverts() external {
+            CloseProofFields memory f = this._validCloseFields();
+            uint256[] memory full = this._expectedCloseLimbsExt(f, f.minDelegateCount);
+            uint256[] memory legacy = new uint256[](103);
+            for (uint256 i = 0; i < 103; ++i) {
+                legacy[i] = full[i];
+            }
+            bytes memory proof = CloseTestLib.proofWithLimbs(legacy);
+            vm.expectRevert(bytes("close pi len"));
+            verifier.verifyCloseIntent(f, proof);
+        }
+
+        /// Hunt-2 T1-7: a close proof whose deployment limbs (103..110) are another deployment's is
+        /// refused by the strict bind; nothing else in the statement differs.
+        function test_verifyClose_foreignDeployment_reverts() external {
+            CloseProofFields memory f = this._validCloseFields();
+            bytes memory proof = _proofForFields(f); // a head signed for THIS manager's deployment
+            f.deployment = keccak256("another deployment"); // what another Manager would inject
+            vm.expectRevert(bytes("close limb mismatch"));
             verifier.verifyCloseIntent(f, proof);
         }
 
@@ -2182,9 +2303,10 @@ contract MockChannelRegistry is IChannelRegistry {
             verifier.verifyCloseIntent(f, proof);
         }
 
-        /// Property-style regression: every one of the 103 close limbs is mandatory. This covers
-        /// the complete loop, including memberCount (93), delegateCount (94), and all eight
-        /// tokenFundsDigest limbs (95..102), on the new bind-only boundary.
+        /// Property-style regression: every one of the 111 close limbs is mandatory. This covers
+        /// the complete loop, including memberCount (93), delegateCount (94), all eight
+        /// tokenFundsDigest limbs (95..102) and all eight deployment limbs (103..110, hunt-2
+        /// T1-7), on the new bind-only boundary.
         /// Every close limb is strictly bound — except limb 94 (`delegate_count`), which is bound only
         /// as a floor because delegates join after deployment. For limb 94 pin both directions
         /// instead: a larger count is a legitimate later state (accepted), a count below the floor
@@ -2194,6 +2316,7 @@ contract MockChannelRegistry is IChannelRegistry {
             CloseProofFields memory fields = this._validCloseFields();
             fields.minDelegateCount = 2; // a floor with room below it
             uint256[] memory publicInputs = this._expectedCloseLimbsExt(fields, fields.minDelegateCount);
+            assertEq(publicInputs.length, 111, "the loop below must cover the deployment limbs");
             for (uint256 i = 0; i < publicInputs.length; ++i) {
                 uint256 original = publicInputs[i];
                 if (i == delegateCountLimb) {
@@ -2361,10 +2484,12 @@ contract MockChannelRegistry is IChannelRegistry {
             ChannelSettlementManager.CloseIntent memory intent = _intent(1, 9, 22, 1);
 
             // Builders first (external calls; `vm.expectRevert` binds to the NEXT call).
-            bytes memory excludesDelegate =
-                this._closeProofCd(intent, m.registeredMemberSetCommitment(), m.activeMemberCount(), 0);
-            bytes memory withJoiner =
-                this._closeProofCd(intent, m.registeredMemberSetCommitment(), m.activeMemberCount(), 2);
+            bytes memory excludesDelegate = this._closeProofCd(
+                intent, m.registeredMemberSetCommitment(), m.activeMemberCount(), 0, m.deploymentDigest()
+            );
+            bytes memory withJoiner = this._closeProofCd(
+                intent, m.registeredMemberSetCommitment(), m.activeMemberCount(), 2, m.deploymentDigest()
+            );
 
             // A close carrying delegate_count = 0 would EXCLUDE the registered delegate ⇒ refused.
             // The floor error propagates as a revert out of the manager's `_checkCloseProof`.
@@ -2465,8 +2590,8 @@ contract MockChannelRegistry is IChannelRegistry {
         // Phase C1 — cancel-close REAL verification (verifier-level)
         // =====================================================================
 
-        /// @dev Build the 29-limb cancel vector + an accepting MleProof for the given args (member-set
-        ///      commitment = the channel's registered set).
+        /// @dev Build the 37-limb cancel vector + an accepting MleProof for the given args (member-set
+        ///      commitment = the channel's registered set, deployment = the manager's own digest).
         function _cancelLimbs(bytes32 closeIntentDigest, uint64 revivedStateVersion, bytes32 revivedChannelStateDigest)
             internal
             view
@@ -2478,15 +2603,16 @@ contract MockChannelRegistry is IChannelRegistry {
                 manager.registeredMemberSetCommitment(),
                 12,
                 revivedStateVersion,
-                revivedChannelStateDigest
+                revivedChannelStateDigest,
+                manager.deploymentDigest()
             );
         }
 
-        /// GOLDEN- vector length + accepting proof: a proof whose publicInputs == expected 29 limbs
+        /// GOLDEN- vector length + accepting proof: a proof whose publicInputs == expected 37 limbs
         /// passes verifyCancelClose (mock verdict=true).
         function test_verifyCancelClose_validProof_passes() external view {
             uint256[] memory pis = _cancelLimbs(keccak256("close"), 13, keccak256("revived"));
-            assertEq(pis.length, 29, "cancel PI is 29 raw limbs");
+            assertEq(pis.length, 37, "cancel PI is 37 raw limbs");
             bytes memory proof = CloseTestLib.proofWithLimbs(pis);
             assertTrue(
                 verifier.verifyCancelClose(
@@ -2496,48 +2622,88 @@ contract MockChannelRegistry is IChannelRegistry {
                     12,
                     13,
                     keccak256("revived"),
+                    manager.deploymentDigest(),
                     proof
                 )
             );
         }
 
+        /// Hunt-2 T1-7: a cancel proof whose deployment limbs (29..36) are another deployment's is
+        /// refused by the strict bind; every other limb is the expected one.
+        function test_verifyCancelClose_foreignDeployment_reverts() external {
+            bytes32 msc = manager.registeredMemberSetCommitment();
+            // A head signed for THIS manager's deployment ...
+            bytes memory proof = CloseTestLib.proofWithLimbs(_cancelLimbs(keccak256("close"), 13, keccak256("revived")));
+            // ... checked against the digest another Manager would inject.
+            bytes32 other = keccak256("another deployment");
+            vm.expectRevert(bytes("claim limb mismatch"));
+            verifier.verifyCancelClose(CHANNEL_ID, keccak256("close"), msc, 12, 13, keccak256("revived"), other, proof);
+        }
+
+        /// Hunt-2 T1-7: the pre-fix 29-limb cancel statement (a revived head that names no
+        /// deployment) is refused on its length even when its limbs are the first 29 expected ones.
+        function test_verifyCancelClose_legacy29LimbStatement_reverts() external {
+            bytes32 msc = manager.registeredMemberSetCommitment();
+            bytes32 dep = manager.deploymentDigest();
+            uint256[] memory full = _cancelLimbs(keccak256("close"), 13, keccak256("revived"));
+            uint256[] memory legacy = new uint256[](29);
+            for (uint256 i = 0; i < 29; ++i) {
+                legacy[i] = full[i];
+            }
+            bytes memory proof = CloseTestLib.proofWithLimbs(legacy);
+            vm.expectRevert(bytes("claim pi len"));
+            verifier.verifyCancelClose(CHANNEL_ID, keccak256("close"), msc, 12, 13, keccak256("revived"), dep, proof);
+        }
+
         /// A tampered limb (wrong revivedChannelStateDigest in the proof vs the expected) ⇒ reverts.
         function test_verifyCancelClose_tamperedLimb_reverts() external {
             bytes32 msc = manager.registeredMemberSetCommitment();
+            bytes32 dep = manager.deploymentDigest();
             uint256[] memory pis = _cancelLimbs(keccak256("close"), 13, keccak256("revived"));
             bytes memory proof = CloseTestLib.proofWithLimbs(pis);
             // Expected vector uses a DIFFERENT revived digest than the proof's limbs.
             vm.expectRevert(bytes("claim limb mismatch"));
-            verifier.verifyCancelClose(CHANNEL_ID, keccak256("close"), msc, 12, 13, keccak256("OTHER_revived"), proof);
+            verifier.verifyCancelClose(
+                CHANNEL_ID, keccak256("close"), msc, 12, 13, keccak256("OTHER_revived"), dep, proof
+            );
         }
 
         /// The closing-version operand is L1-injected and strict-bound; a prover cannot lower it to
         /// make an otherwise stale revived state satisfy the circuit comparison.
         function test_verifyCancelClose_tamperedCloseFinalVersion_reverts() external {
             bytes32 msc = manager.registeredMemberSetCommitment();
+            bytes32 dep = manager.deploymentDigest();
             uint256[] memory pis = _cancelLimbs(keccak256("close"), 13, keccak256("revived"));
             bytes memory proof = CloseTestLib.proofWithLimbs(pis);
             vm.expectRevert(bytes("claim limb mismatch"));
-            verifier.verifyCancelClose(CHANNEL_ID, keccak256("close"), msc, 11, 13, keccak256("revived"), proof);
+            verifier.verifyCancelClose(
+                CHANNEL_ID, keccak256("close"), msc, 11, 13, keccak256("revived"), dep, proof
+            );
         }
 
-        /// publicInputs.length != 29 ⇒ reverts on the length guard.
+        /// publicInputs.length != 37 ⇒ reverts on the length guard.
         function test_verifyCancelClose_wrongLength_reverts() external {
             bytes32 msc = manager.registeredMemberSetCommitment();
-            uint256[] memory shortPis = new uint256[](28);
+            bytes32 dep = manager.deploymentDigest();
+            uint256[] memory shortPis = new uint256[](36);
             bytes memory proof = CloseTestLib.proofWithLimbs(shortPis);
             vm.expectRevert(bytes("claim pi len"));
-            verifier.verifyCancelClose(CHANNEL_ID, keccak256("close"), msc, 12, 13, keccak256("revived"), proof);
+            verifier.verifyCancelClose(
+                CHANNEL_ID, keccak256("close"), msc, 12, 13, keccak256("revived"), dep, proof
+            );
         }
 
         /// A limb >= 2**32 ⇒ reverts on the canonical-range guard.
         function test_verifyCancelClose_nonCanonicalLimb_reverts() external {
             bytes32 msc = manager.registeredMemberSetCommitment();
+            bytes32 dep = manager.deploymentDigest();
             uint256[] memory pis = _cancelLimbs(keccak256("close"), 13, keccak256("revived"));
             pis[0] = uint256(1) << 32; // 2**32, smallest non-canonical u32
             bytes memory proof = CloseTestLib.proofWithLimbs(pis);
             vm.expectRevert(bytes("claim limb range"));
-            verifier.verifyCancelClose(CHANNEL_ID, keccak256("close"), msc, 12, 13, keccak256("revived"), proof);
+            verifier.verifyCancelClose(
+                CHANNEL_ID, keccak256("close"), msc, 12, 13, keccak256("revived"), dep, proof
+            );
         }
 
         /// The cancel adapter independently rejects a crypto-invalid proof.
@@ -2545,10 +2711,11 @@ contract MockChannelRegistry is IChannelRegistry {
             uint256[] memory pis = _cancelLimbs(keccak256("close"), 13, keccak256("revived"));
             bytes memory proof = CloseTestLib.proofWithLimbs(pis);
             bytes32 memberSetCommitment = manager.registeredMemberSetCommitment();
+            bytes32 deployment = manager.deploymentDigest();
             cancelCloseMle.setVerdict(false);
             vm.expectRevert(MockPinnedMleVerifierV2.MockMleVerificationRejected.selector);
             verifier.verifyCancelClose(
-                CHANNEL_ID, keccak256("close"), memberSetCommitment, 12, 13, keccak256("revived"), proof
+                CHANNEL_ID, keccak256("close"), memberSetCommitment, 12, 13, keccak256("revived"), deployment, proof
             );
             cancelCloseMle.setVerdict(true);
         }
@@ -2642,12 +2809,12 @@ contract MockChannelRegistry is IChannelRegistry {
             assertEq(v[57], 2); // unapplied-entitlement statement
         }
 
-        /// GOLDEN VECTOR mirror for cancel-close (29 limbs). The Rust side asserts the SAME constant in
+        /// GOLDEN VECTOR mirror for cancel-close (37 limbs). The Rust side asserts the SAME constant in
         /// src/circuits/channel/cancel_close_pis.rs
         /// (`cancel_close_public_inputs_match_solidity_shared_vector`). Same sentinels.
         /// Layout: channelId(1) | closeIntentDigest(8) | memberSetCommitment(8) |
         /// closeFinalStateVersion(2 hi,lo) | revivedStateVersion(2 hi,lo) |
-        /// revivedChannelStateDigest(8).
+        /// revivedChannelStateDigest(8) | deployment(8; hunt-2 T1-7, appended).
         function test_expectedCancelCloseLimbs_goldenVector() external view {
             uint256[] memory v = verifier.expectedCancelCloseLimbs(
                 hex"0a0b0c0d",
@@ -2655,9 +2822,10 @@ contract MockChannelRegistry is IChannelRegistry {
                 _b32(0x2000), // memberSetCommitment
                 0x0000003300000044, // closeFinalStateVersion (hi=0x33, lo=0x44)
                 0x0000001100000022, // revivedStateVersion (hi=0x11, lo=0x22)
-                _b32(0x3000) // revivedChannelStateDigest
+                _b32(0x3000), // revivedChannelStateDigest
+                _b32(0x4000) // deployment
             );
-            assertEq(v.length, 29);
+            assertEq(v.length, 37);
             assertEq(v[0], 0x0a0b0c0d); // channel_id
             _assertB32(v, 1, 0x1000); // close_intent_digest
             _assertB32(v, 9, 0x2000); // member_set_commitment
@@ -2666,6 +2834,7 @@ contract MockChannelRegistry is IChannelRegistry {
             assertEq(v[19], 0x11); // revived_state_version hi
             assertEq(v[20], 0x22); // revived_state_version lo
             _assertB32(v, 21, 0x3000); // revived_channel_state_digest
+            _assertB32(v, 29, 0x4000); // deployment (appended; no earlier offset moved)
         }
 
         function _b32(uint32 tag) internal pure returns (bytes32) {

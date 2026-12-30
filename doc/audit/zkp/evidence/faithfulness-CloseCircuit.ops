@@ -8,6 +8,7 @@ allocateCheckedInsertionPath4[0..8)	width	ok
 authenticatedUnallocated8	connect	ok
 build	no-gate	trivial
 checkedFundU256[0..10)	range	ok
+checkedPostedHeadKey[0..8)	range	ok
 checkedPrivateField h2	range	ok
 checkedPrivateField previousDigest	range	ok
 checkedPrivateField sharedNullifierRoot	range	ok
@@ -19,6 +20,7 @@ checkedPublicField channelId	range	ok
 checkedPublicField closeId	range	ok
 checkedPublicField closeNonce	range	ok
 checkedPublicField delegateCount	range	ok
+checkedPublicField deployment	range	ok
 checkedPublicField finalEpoch	range	ok
 checkedPublicField finalSmallBlock	range	ok
 checkedPublicField freezeNonce	range	ok
@@ -38,8 +40,9 @@ checkedTokenCount	range	ok
 computeMemberSetAndConnect	connect	ok
 computeMemberSetAndConnect	gadget	not-static
 conditionalIndexedInsert[0..8)	gadget	not-static
-connectAggregateCount	connect	ok
-connectAggregateMessage	connect	ok
+connectAggregateCount	arith	not-static
+connectAggregateMessage	aliasing	ok
+connectAggregateMessage	arith	not-static
 connectBalanceChannel	connect	ok
 connectBalanceEmbeddedCyclicKey	gadget	not-static
 connectBalanceSettledChain	connect	ok
@@ -50,8 +53,11 @@ connectMemberSum	connect	ok
 connectTokenSum	connect	ok
 constantEmptyDistinctRoot	constant	ok
 constantInsertionValueOne	constant	ok
+deploymentIsImchTail8	connect	ok
 memberMonotone[0..7)	arith	not-static
 noDuplicateActiveToken[45 pairs]	arith	not-static
+postedHeadSelector2	arith	not-static
+postedHeadSelector2	constant	ok
 rawSlotRoot4	range	ok
 recomputeH1AndConnect	connect	ok
 recomputeH1AndConnect	gadget	not-static
@@ -63,7 +69,7 @@ recomputeImcsAndConnect	connect	ok
 recomputeImcsAndConnect	gadget	not-static
 recomputeTokenFundsAndConnect	connect	ok
 recomputeTokenFundsAndConnect	gadget	not-static
-registerPublicInputs103	public-inputs	ok
+registerPublicInputs111	public-inputs	ok
 requireAggregateWidth73	public-inputs	ok
 requireMemberFlag 0	constant	ok
 requireMemberFlag 1	constant	ok
@@ -72,10 +78,10 @@ safeMemberBoolean[0..8)	arith	not-static
 safeTokenBoolean[0..10)	arith	not-static
 selectImcmKeyWords[0..8)	arith	not-static
 selectImcmKeyWords[0..8)	preimage	ok
+selectMemberKeyByMode[0..8)	arith	not-static
 sliceAggregateKey[0..8)	aliasing	ok
 standardRecursionZkConfig	config	ok
 tokenMonotone[0..9)	arith	not-static
 verifyAggregateAtConstantKey	gadget	not-static
 verifyBalanceAtConstantKey	gadget	not-static
 zeroBurnHash8	constant	ok
-zeroSnapshot2	constant	ok

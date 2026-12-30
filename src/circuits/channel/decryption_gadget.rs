@@ -893,6 +893,261 @@ pub fn fill_decryption_core<F: RichField + Extendable<D>, const D: usize, W>(
     let _ = targets.expose_amount;
 }
 
+// ---------------------------------------------------------------------------
+// Key binding alone: the late-incoming recipient binding (Immunefi #104981)
+// ---------------------------------------------------------------------------
+//
+// SECURITY (Immunefi #104981): the late-incoming lane must not decrypt. A payment first received
+// after the close was never seen by a co-signer of the receiving channel, so nobody verified the
+// E-2 well-formedness proof of its receiver delta: `(c1, c2)` is whatever the sender chose. Run
+// through `decryption_core`, such a delta makes "does a proof exist for the public base amount"
+// a predicate on the receiver's secret key (`c1 = 2·x^m`, `c2[0] = Δ/2 ± 1` reads one coefficient
+// of `s` per transfer), and L1 publishes the outcome as `LateIncomingClaimed`. The late binding
+// therefore proves relation (1) of the module docs ONLY — "the claimant knows a ternary `s` and a
+// CBD(2)-ranged `e_pk` with `b = a·s + e_pk`" — over the key the opened slot leaf commits, and no
+// relation over the delta at all: the amount is the public amount of the finalized base transfer,
+// bound by `LateIncomingCircuit`. The secret key meets no sender-chosen value.
+//
+// The constraints below are relation (1) of `decryption_core`, kept as a SEPARATE copy on purpose:
+// factoring them out of `decryption_core` would reorder its gates and change the digest of every
+// circuit built on it (withdrawal claim, residual post-close claim) and their checked-in fixtures.
+// `key_binding_witness_matches_the_decryption_core_columns` pins the two witness builders to each
+// other.
+
+/// Prove-side witness of [`key_binding_core`]: the relation-(1) columns of
+/// [`DecryptionCoreWitness`]. It is a function of the key pair alone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyBindingWitness {
+    /// Secret key, ternary `{-1,0,1}` per coefficient.
+    pub s: Vec<i8>,
+    /// `e_pk = e_pk_u − e_pk_v`, halves in `{0,1,2}`.
+    pub epk_u: Vec<u8>,
+    pub epk_v: Vec<u8>,
+    /// `(a·s)_lo` remainder, canonical `< q`.
+    pub as_rem: Vec<u32>,
+    /// `(a·s)_lo` integer quotient `κ ∈ [−n, n]`.
+    pub as_kappa: Vec<i64>,
+    /// Boundary wrap `w ∈ {−1,0,1}`: `b − e_pk − as_rem = w·q`.
+    pub as_wrap: Vec<i64>,
+}
+
+/// Witness handles returned by [`key_binding_core`], filled by [`fill_key_binding`].
+pub struct KeyBindingTargets {
+    s: Vec<Target>,
+    epk_u: Vec<Target>,
+    epk_v: Vec<Target>,
+    as_rem: Vec<Target>,
+    as_kappa: Vec<Target>,
+    as_wrap: Vec<Target>,
+}
+
+/// Relation (1) alone: the prover knows a ternary `s` and `e_pk ∈ [−2, 2]^n` with
+/// `b = a·s + e_pk` in `Z_q[x]/(x^n + 1)`, for the witnessed key `(a, b)` (both pinned canonical
+/// `< q` here, `a != 0`). The caller binds `(a, b)` to a committed digest by feeding the SAME
+/// targets to [`regev_pk_poseidon_digest_gadget`].
+///
+/// SECURITY: no ciphertext enters this gadget, so a proof exists for a key pair or it does not,
+/// whatever a counterparty sent (Immunefi #104981).
+pub fn key_binding_core<F: RichField + Extendable<D>, const D: usize>(
+    builder: &mut CircuitBuilder<F, D>,
+    a: &[Target],
+    b: &[Target],
+) -> KeyBindingTargets {
+    assert_eq!(a.len(), REGEV_N);
+    assert_eq!(b.len(), REGEV_N);
+    key_binding_core_sized(builder, a, b)
+}
+
+/// [`key_binding_core`] over a ring dimension taken from the inputs. Production calls it with
+/// `REGEV_N` only; the unit tests also build it over a small ring, where a real proof is cheap.
+fn key_binding_core_sized<F: RichField + Extendable<D>, const D: usize>(
+    builder: &mut CircuitBuilder<F, D>,
+    a: &[Target],
+    b: &[Target],
+) -> KeyBindingTargets {
+    let n = a.len();
+    assert!(n > 0);
+    assert_eq!(b.len(), n);
+    // `ceil(log2(2n + 1))`, the width `decryption_core` derives as `KAPPA_BITS` for `REGEV_N`.
+    let kappa_bits = (usize::BITS - (2 * n).leading_zeros()) as usize;
+    assert!((1usize << kappa_bits) > 2 * n && (1usize << (kappa_bits - 1)) <= 2 * n);
+
+    let q = builder.constant(F::from_canonical_u64(Q_U64));
+    let zero = builder.zero();
+
+    // Canonical key polynomials (strict < q): the Poseidon digest gadget that binds them to the
+    // slot leaf does not range-check, and the ring arithmetic below needs canonical
+    // representatives (MUST-FIX #2 at the inputs).
+    for poly in [a, b] {
+        for &c in poly {
+            assert_lt_q(builder, c);
+        }
+    }
+    // MUST-FIX #3: with `a == 0` the identity `b = e_pk` holds for every `s`.
+    assert_poly_nonzero(builder, a);
+
+    let mut alloc = || -> Vec<Target> { (0..n).map(|_| builder.add_virtual_target()).collect() };
+    let s = alloc();
+    let epk_u = alloc();
+    let epk_v = alloc();
+    let as_rem = alloc();
+    let as_kappa = alloc();
+    let as_wrap = alloc();
+
+    // s ternary {−1,0,1}: s(s−1)(s+1) = 0.
+    for &si in &s {
+        let s_m1 = builder.add_const(si, F::NEG_ONE);
+        let s_p1 = builder.add_const(si, F::ONE);
+        let prod = builder.mul(s_m1, s_p1);
+        let z = builder.mul(si, prod);
+        builder.connect(z, zero);
+    }
+    // e_pk halves ∈ {0,1,2}: x(x−1)(x−2) = 0.
+    for col in [&epk_u, &epk_v] {
+        for &x in col {
+            let x_m1 = builder.add_const(x, F::NEG_ONE);
+            let x_m2 = builder.add_const(x, F::from_canonical_u64(F::ORDER - 2));
+            let p = builder.mul(x_m1, x_m2);
+            let z = builder.mul(x, p);
+            builder.connect(z, zero);
+        }
+    }
+
+    let kappa_shift = builder.constant(F::from_canonical_usize(n));
+    let two_n = builder.constant(F::from_canonical_usize(2 * n));
+    for i in 0..n {
+        // (a·s)_lo[i] as the exact integer in (−n·q, n·q), reduced by the witnessed quotient:
+        // as_lo − as_rem − κ·q = 0 with κ ∈ [−n, n] and as_rem strictly < q, so as_rem is THE
+        // canonical representative of (a·s)[i].
+        let as_lo_i = negacyclic_coeff(builder, a, &s, i);
+        let shifted = builder.add(as_kappa[i], kappa_shift);
+        builder.range_check(shifted, kappa_bits); // 0 ≤ κ + n < 2^kappa_bits
+        let comp = builder.sub(two_n, shifted);
+        builder.range_check(comp, kappa_bits); // κ + n ≤ 2n
+        let kq = builder.mul(as_kappa[i], q);
+        let diff = builder.sub(as_lo_i, as_rem[i]);
+        let diff = builder.sub(diff, kq);
+        builder.connect(diff, zero);
+        assert_lt_q(builder, as_rem[i]);
+
+        // b[i] − e_pk[i] − as_rem[i] − w·q = 0 with w ∈ {−1,0,1}: b, as_rem ∈ [0, q) and
+        // e_pk ∈ [−2, 2] leave exactly one modular wrap, so this is b ≡ a·s + e_pk (mod q).
+        let w_m1 = builder.add_const(as_wrap[i], F::NEG_ONE);
+        let w_p1 = builder.add_const(as_wrap[i], F::ONE);
+        let w_sq_m1 = builder.mul(w_m1, w_p1);
+        let w_tern = builder.mul(as_wrap[i], w_sq_m1);
+        builder.connect(w_tern, zero);
+        let epk_i = builder.sub(epk_u[i], epk_v[i]);
+        let wq = builder.mul(as_wrap[i], q);
+        let kb = builder.sub(b[i], epk_i);
+        let kb = builder.sub(kb, as_rem[i]);
+        let kb = builder.sub(kb, wq);
+        builder.connect(kb, zero);
+    }
+
+    KeyBindingTargets {
+        s,
+        epk_u,
+        epk_v,
+        as_rem,
+        as_kappa,
+        as_wrap,
+    }
+}
+
+/// Build the [`key_binding_core`] witness natively from the key pair. `Err(())` when the pair is
+/// not a key pair: wrong lengths, `s` not ternary, `a == 0`, a non-canonical coefficient, or
+/// `b − a·s` outside `[−2, 2]`. No ciphertext is an input, so the outcome cannot depend on one.
+pub fn build_key_binding_witness(a: &[u32], b: &[u32], s: &[i8]) -> Result<KeyBindingWitness, ()> {
+    if a.len() != REGEV_N {
+        return Err(());
+    }
+    build_key_binding_witness_sized(a, b, s)
+}
+
+fn build_key_binding_witness_sized(
+    a: &[u32],
+    b: &[u32],
+    s: &[i8],
+) -> Result<KeyBindingWitness, ()> {
+    let n = a.len();
+    if n == 0 || b.len() != n || s.len() != n {
+        return Err(());
+    }
+    if s.iter().any(|&x| !(-1..=1).contains(&x)) {
+        return Err(());
+    }
+    if a.iter().all(|&c| c == 0) {
+        return Err(());
+    }
+    if a.iter().chain(b).any(|&c| c >= REGEV_Q) {
+        return Err(());
+    }
+    let q_i64 = REGEV_Q as i64;
+    let mut w = KeyBindingWitness {
+        s: s.to_vec(),
+        epk_u: Vec::with_capacity(n),
+        epk_v: Vec::with_capacity(n),
+        as_rem: Vec::with_capacity(n),
+        as_kappa: Vec::with_capacity(n),
+        as_wrap: Vec::with_capacity(n),
+    };
+    for (i, &lo) in native_negacyclic_unreduced(a, s).iter().enumerate() {
+        let (rem, kappa) = reduce_with_quotient(lo);
+        let e = centered_diff(b[i], rem);
+        if !(-2..=2).contains(&e) {
+            return Err(());
+        }
+        let wnum = b[i] as i64 - e - rem as i64;
+        debug_assert_eq!(wnum % q_i64, 0, "key-binding wrap does not divide by q");
+        w.as_rem.push(rem);
+        w.as_kappa.push(kappa);
+        w.as_wrap.push(wnum / q_i64);
+        w.epk_u.push(e.max(0) as u8);
+        w.epk_v.push((-e).max(0) as u8);
+    }
+    Ok(w)
+}
+
+/// Fill the witness targets returned by [`key_binding_core`] from a native [`KeyBindingWitness`].
+pub fn fill_key_binding<F: RichField + Extendable<D>, const D: usize, W>(
+    witness: &mut W,
+    targets: &KeyBindingTargets,
+    w: &KeyBindingWitness,
+) where
+    F: Field,
+    W: plonky2::iop::witness::WitnessWrite<F>,
+{
+    let f_i64 = |x: i64| -> F {
+        if x >= 0 {
+            F::from_canonical_u64(x as u64)
+        } else {
+            F::ZERO - F::from_canonical_u64((-x) as u64)
+        }
+    };
+    assert_eq!(targets.s.len(), w.s.len());
+    for i in 0..targets.s.len() {
+        witness
+            .set_target(targets.s[i], f_i64(w.s[i] as i64))
+            .unwrap();
+        witness
+            .set_target(targets.epk_u[i], F::from_canonical_u8(w.epk_u[i]))
+            .unwrap();
+        witness
+            .set_target(targets.epk_v[i], F::from_canonical_u8(w.epk_v[i]))
+            .unwrap();
+        witness
+            .set_target(targets.as_rem[i], F::from_canonical_u32(w.as_rem[i]))
+            .unwrap();
+        witness
+            .set_target(targets.as_kappa[i], f_i64(w.as_kappa[i]))
+            .unwrap();
+        witness
+            .set_target(targets.as_wrap[i], f_i64(w.as_wrap[i]))
+            .unwrap();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use plonky2::{
@@ -1112,5 +1367,167 @@ mod tests {
         set_poly(&mut pw, &b, &pk.b);
         expected.set_witness(&mut pw, native);
         data.verify(data.prove(pw).unwrap()).unwrap();
+    }
+
+    // ── Key binding alone (Immunefi #104981) ────────────────────────────────────────────────
+
+    /// The standalone key-binding witness is the relation-(1) part of the decryption-core
+    /// witness, column for column, for a real key.
+    #[test]
+    fn key_binding_witness_matches_the_decryption_core_columns() {
+        let mut rng = SmallRng::seed_from_u64(0xDEC0_DE20);
+        for _ in 0..4 {
+            let (pk, sk) = channel_keygen(&mut rng);
+            let (ct, _) = encrypt_amount(&mut rng, &pk, 7).unwrap();
+            let core = build_decryption_core_witness(&pk.a, &pk.b, &ct.c1, &ct.c2, &sk.s).unwrap();
+            let kb = build_key_binding_witness(&pk.a, &pk.b, &sk.s).unwrap();
+            assert_eq!(kb.s, core.s);
+            assert_eq!(kb.epk_u, core.epk_u);
+            assert_eq!(kb.epk_v, core.epk_v);
+            assert_eq!(kb.as_rem, core.as_rem);
+            assert_eq!(kb.as_kappa, core.as_kappa);
+            assert_eq!(kb.as_wrap, core.as_wrap);
+        }
+    }
+
+    /// The witness builder refuses everything that is not a key pair, and takes no ciphertext.
+    #[test]
+    fn key_binding_witness_refuses_what_is_not_a_key_pair() {
+        let mut rng = SmallRng::seed_from_u64(0xDEC0_DE21);
+        let (pk, sk) = channel_keygen(&mut rng);
+        let (_, other) = channel_keygen(&mut rng);
+        assert!(build_key_binding_witness(&pk.a, &pk.b, &sk.s).is_ok());
+        assert!(build_key_binding_witness(&pk.a, &pk.b, &other.s).is_err());
+        let zero = vec![0u32; REGEV_N];
+        assert!(build_key_binding_witness(&zero, &pk.b, &sk.s).is_err());
+        let mut bad_b = pk.b.clone();
+        bad_b[0] = REGEV_Q;
+        assert!(build_key_binding_witness(&pk.a, &bad_b, &sk.s).is_err());
+        let mut bad_s = sk.s.clone();
+        bad_s[0] = 2;
+        assert!(build_key_binding_witness(&pk.a, &pk.b, &bad_s).is_err());
+        assert!(build_key_binding_witness(&pk.a[1..], &pk.b[1..], &sk.s[1..]).is_err());
+    }
+
+    /// A key pair over a small ring: `b = a·s + e`, `s` ternary, `e ∈ [−2, 2]`.
+    fn small_ring_key(rng: &mut SmallRng, n: usize) -> (Vec<u32>, Vec<u32>, Vec<i8>) {
+        let a: Vec<u32> = (0..n).map(|_| rng.random_range(0..REGEV_Q)).collect();
+        let s: Vec<i8> = (0..n).map(|_| rng.random_range(-1..=1)).collect();
+        let q = REGEV_Q as i64;
+        let b: Vec<u32> = schoolbook_lo_i64(&a, &s)
+            .iter()
+            .map(|&lo| (lo + rng.random_range(-2i64..=2)).rem_euclid(q) as u32)
+            .collect();
+        (a, b, s)
+    }
+
+    /// The real constraints, proven over a small ring (the gadget is the same code for every
+    /// dimension): the key pair proves; a secret that is not the key, a zero `a`, a non-ternary
+    /// `s`, an out-of-range `e_pk` and a non-canonical `b` do not.
+    #[test]
+    fn key_binding_core_accepts_the_key_pair_and_nothing_else() {
+        const N: usize = 32;
+        let mut rng = SmallRng::seed_from_u64(0xDEC0_DE22);
+        let mut builder = CircuitBuilder::<F, D>::new(CircuitConfig::standard_recursion_config());
+        let a_t: Vec<Target> = (0..N).map(|_| builder.add_virtual_target()).collect();
+        let b_t: Vec<Target> = (0..N).map(|_| builder.add_virtual_target()).collect();
+        let tg = key_binding_core_sized(&mut builder, &a_t, &b_t);
+        let data = builder.build::<C>();
+
+        // An unsatisfiable plonky2 witness surfaces as an `Err` or as a panic inside proving.
+        let proves = |a: &[u32], b: &[u32], w: &KeyBindingWitness| -> bool {
+            let mut pw = PartialWitness::<F>::new();
+            set_poly(&mut pw, &a_t, a);
+            set_poly(&mut pw, &b_t, b);
+            fill_key_binding::<F, D, _>(&mut pw, &tg, w);
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| data.prove(pw)))
+                .ok()
+                .and_then(|r| r.ok())
+                .is_some_and(|proof| data.verify(proof).is_ok())
+        };
+
+        for _ in 0..8 {
+            let (a, b, s) = small_ring_key(&mut rng, N);
+            let w = build_key_binding_witness_sized(&a, &b, &s).unwrap();
+            assert!(proves(&a, &b, &w), "the key pair must prove");
+        }
+
+        let (a, b, s) = small_ring_key(&mut rng, N);
+        let honest = build_key_binding_witness_sized(&a, &b, &s).unwrap();
+
+        // Another secret: the native builder refuses, and the honest columns with one coefficient
+        // of `s` changed do not satisfy the product identity.
+        let (_, _, other) = small_ring_key(&mut rng, N);
+        assert!(build_key_binding_witness_sized(&a, &b, &other).is_err());
+        let mut flipped = honest.clone();
+        flipped.s[3] = if honest.s[3] == 1 { 0 } else { 1 };
+        assert!(!proves(&a, &b, &flipped), "a different s must not prove");
+
+        // Non-ternary s (2 at a coefficient where the honest key has 1, or anywhere).
+        let mut wide = honest.clone();
+        wide.s[5] = 2;
+        assert!(
+            !proves(&a, &b, &wide),
+            "s outside {{-1,0,1}} must not prove"
+        );
+
+        // e_pk outside [−2, 2]: move b by 3 and put the whole difference into e_pk_u.
+        let j = (0..N)
+            .find(|&j| honest.epk_v[j] == 0 && b[j] < REGEV_Q - 3)
+            .unwrap();
+        let mut b_far = b.clone();
+        b_far[j] += 3;
+        let mut far = honest.clone();
+        far.epk_u[j] += 3;
+        assert!(build_key_binding_witness_sized(&a, &b_far, &s).is_err());
+        assert!(
+            !proves(&a, &b_far, &far),
+            "e_pk outside CBD(2) must not prove"
+        );
+
+        // a == 0: b = e_pk would hold for every s.
+        let zero = vec![0u32; N];
+        let tiny_b: Vec<u32> = (0..N as u32).map(|i| i % 3).collect();
+        let degenerate = KeyBindingWitness {
+            s: s.clone(),
+            epk_u: tiny_b.iter().map(|&x| x as u8).collect(),
+            epk_v: vec![0; N],
+            as_rem: vec![0; N],
+            as_kappa: vec![0; N],
+            as_wrap: vec![0; N],
+        };
+        assert!(build_key_binding_witness_sized(&zero, &tiny_b, &s).is_err());
+        assert!(
+            !proves(&zero, &tiny_b, &degenerate),
+            "a == 0 must not prove"
+        );
+
+        // Non-canonical b: b + q aliases b in the wrap identity (w = 1) but is not < q.
+        let k = (0..N).find(|&k| honest.as_wrap[k] == 0).unwrap();
+        let mut b_alias = b.clone();
+        b_alias[k] += REGEV_Q;
+        let mut alias = honest.clone();
+        alias.as_wrap[k] = 1;
+        assert!(!proves(&a, &b_alias, &alias), "b >= q must not prove");
+    }
+
+    /// The production-size gadget proves for a real key. HEAVY (one 2048² ring product).
+    #[cfg_attr(debug_assertions, ignore = "run with --release")]
+    #[test]
+    fn key_binding_core_proves_for_a_real_key() {
+        let mut rng = SmallRng::seed_from_u64(0xDEC0_DE23);
+        let mut builder = CircuitBuilder::<F, D>::new(CircuitConfig::standard_recursion_config());
+        let a: Vec<Target> = (0..REGEV_N).map(|_| builder.add_virtual_target()).collect();
+        let b: Vec<Target> = (0..REGEV_N).map(|_| builder.add_virtual_target()).collect();
+        let tg = key_binding_core(&mut builder, &a, &b);
+        let data = builder.build::<C>();
+        let (pk, sk) = channel_keygen(&mut rng);
+        let w = build_key_binding_witness(&pk.a, &pk.b, &sk.s).unwrap();
+        let mut pw = PartialWitness::<F>::new();
+        set_poly(&mut pw, &a, &pk.a);
+        set_poly(&mut pw, &b, &pk.b);
+        fill_key_binding::<F, D, _>(&mut pw, &tg, &w);
+        data.verify(data.prove(pw).expect("a real key pair must prove"))
+            .unwrap();
     }
 }

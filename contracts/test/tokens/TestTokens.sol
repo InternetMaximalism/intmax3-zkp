@@ -86,6 +86,28 @@ contract SenderFeeERC20 is SimpleERC20 {
     }
 }
 
+/// @notice Sender-surcharge token: the recipient receives exactly `amount`, and the configured
+/// sender is debited `amount + fee`. A recipient-side balance delta cannot see the surcharge.
+contract SenderSurchargeERC20 is SimpleERC20 {
+    address public chargedSender;
+    uint256 public immutable feeBps;
+
+    constructor(uint256 feeBps_) SimpleERC20("SenderSurcharge") {
+        feeBps = feeBps_;
+    }
+
+    function setChargedSender(address sender) external {
+        chargedSender = sender;
+    }
+
+    function _move(address from, address to, uint256 amount) internal override {
+        uint256 fee = from == chargedSender ? (amount * feeBps) / 10_000 : 0;
+        require(balanceOf[from] >= amount + fee, "balance");
+        balanceOf[from] -= amount + fee; // the surcharge is burned
+        balanceOf[to] += amount;
+    }
+}
+
 /// @notice ERC-20 that returns `false` instead of reverting (SafeERC20Lib must treat it as
 /// failure).
 contract FalseReturnERC20 is SimpleERC20 {

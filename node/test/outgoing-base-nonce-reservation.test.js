@@ -167,3 +167,35 @@ test('an ambiguous child failure keeps the nonce fenced after invocation starts'
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// hunt-3 H4-05: the CLI's own "refused before signature release" (no pre-sign exit kit) proves no
+// signature exists; fencing the base nonce for it stopped every later debit of the channel.
+for (const [name, handler] of [['inter-channel', handleInterChannel], ['burn', require('../cosigner/branches/cosign').handleCosignBurn]]) {
+  test(`${name}: a refusal before signature release frees the nonce; any other child failure still fences it`, async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'intmax-nonce-presign-refusal-'));
+    try {
+      const store = new Store(path.join(dir, 'state.json'));
+      let failure = null, runs = 0;
+      const ctx = {
+        store, ch: { id: 7, workDir: dir }, api: { getBaseHead: async () => ({ nonce: 12 }) }, log: { warn() {}, info() {}, debug() {} },
+        cli: { writeJson() {}, async run() { runs += 1; throw failure; }, readJson() { return {}; } },
+      };
+      const event = hash => ({ body: { debitPayload: { hash }, transferDescriptor: { txHash: hash } } });
+      const kitRefusal = (code) => Object.assign(new Error('x'), { code,
+        stderr: 'error: SIGNER-INDEPENDENT EXIT REQUIRED: refusing InterChannelDebit before signature release; no verified pre-sign exit kit is durable for successor 0xab' });
+      failure = kitRefusal(1);
+      assert.equal((await handler(event('0x' + 'aa'.repeat(32)), ctx)).status, 500);
+      assert.equal(store.get('outgoingBaseNonceReservation'), undefined, 'the reservation is released');
+      // The same request and a different one both reach the CLI again (no 409, no dedup).
+      assert.equal((await handler(event('0x' + 'aa'.repeat(32)), ctx)).status, 500);
+      assert.equal((await handler(event('0x' + 'bb'.repeat(32)), ctx)).status, 500);
+      assert.equal(runs, 3);
+      // The same text from a child that was KILLED (no exit status) proves nothing: fenced.
+      failure = kitRefusal(null);
+      assert.equal((await handler(event('0x' + 'cc'.repeat(32)), ctx)).status, 500);
+      assert.equal(store.get('outgoingBaseNonceReservation').nonce, 12);
+      assert.equal((await handler(event('0x' + 'dd'.repeat(32)), ctx)).status, 409);
+      assert.equal(runs, 4);
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+}

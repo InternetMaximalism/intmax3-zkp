@@ -54,6 +54,21 @@ contract DeployCloseCli is Script {
         return vm.readFile(string.concat(vm.projectRoot(), "/test/data/", f));
     }
 
+    function _requirePublicInputCount(string memory config, uint256 expected, string memory role) internal pure {
+        require(
+            vm.parseJsonUint(config, ".verificationConfig.circuit.numPublicInputs") == expected,
+            string.concat(role, " config has another public-input count than this build's statement")
+        );
+    }
+
+    /// @dev The late adapters are deployed by their own scripts and reach this one as addresses; the
+    ///      config each was built from is the file the driver names (`channel_member` pins the
+    ///      adapter to that same file before it runs this script). Checked whenever it is named.
+    function _requireLatePublicInputCount(string memory pathEnv, uint256 expected, string memory role) internal view {
+        string memory configPath = vm.envOr(pathEnv, string(""));
+        if (bytes(configPath).length != 0) _requirePublicInputCount(vm.readFile(configPath), expected, role);
+    }
+
     /// @dev The ONLY two env inputs that select the attach branch (`EXISTING_ROLLUP`,
     ///      `EXPECTED_BROADCASTER`). `virtual` for the same reason as `_read`: `vm.setEnv` is
     ///      PROCESS-global and forge runs the test functions of one contract in parallel, so a
@@ -212,6 +227,18 @@ contract DeployCloseCli is Script {
         string memory wcJson = _read("withdrawal_claim_mle_config.json");
         string memory pcJson = _read("post_close_claim_mle_config.json");
         string memory ccJson = _read("cancel_close_mle_config.json");
+        // hunt-3 H5-08: a config of ANOTHER build must not deploy green. Every adapter is pinned to
+        // its config for good, and ChannelSettlementVerifier / CloseFundingMaterializer accept exactly
+        // one statement size per role (CLOSE_PI_LEN 111, WITHDRAWAL_CLAIM_PI_LEN 50,
+        // POST_CLOSE_CLAIM_PI_LEN 58, CANCEL_CLOSE_PI_LEN 37; late-incoming v3 75, late deposit 49):
+        // a config with another public-input count yields a channel that takes deposits and can
+        // never close, cancel or claim. Before `startBroadcast`, so nothing is sent.
+        _requirePublicInputCount(cJson, 111, "close-intent");
+        _requirePublicInputCount(wcJson, 50, "withdrawal-claim");
+        _requirePublicInputCount(pcJson, 58, "post-close-claim");
+        _requirePublicInputCount(ccJson, 37, "cancel-close");
+        _requireLatePublicInputCount("LATE_MLE_CONFIG_PATH", 75, "late-incoming");
+        _requireLatePublicInputCount("LATE_DEPOSIT_MLE_CONFIG_PATH", 49, "late-deposit");
         // Staged into test/data/ by the driver. Parsed through the SHARED reader, which is the one
         // place that decides which delegate count reaches `registerChannel` (a constant zero) and
         // which reaches the manager (the record's live `active_delegate_count`).
@@ -275,7 +302,8 @@ contract DeployCloseCli is Script {
                 IPinnedMleVerifierV2(address(withdrawalVerifier)),
                 genesis,
                 0.1 ether,
-                0.001 ether
+                0.001 ether,
+                FixtureLib.depositFeeWei()
             );
             // Pin the KZG blob-binding satellite (EIP-170 relief; fraudProof binding is fail-closed until set).
             rollup.setKzgVerifier(new BlobKZGVerifierExt());

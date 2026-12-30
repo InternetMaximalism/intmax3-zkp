@@ -59,6 +59,14 @@ where
     let common = &prover_data.common;
     let lookup_gadget = EvalGadget::new();
 
+    // VENDOR EDIT (Immunefi #105020): mirrors `verify_batch`, which refuses preprocessed
+    // columns under a hiding PCS (their round carries no random codewords and the PCS verifier
+    // pins the codeword count of every round).
+    assert!(
+        !(SC::Pcs::ZK && common.preprocessed.is_some()),
+        "preprocessed columns are not supported under a hiding PCS"
+    );
+
     let pcs = config.pcs();
     let mut challenger = config.initialise_challenger();
 

@@ -109,7 +109,7 @@ impl IndexedMerkleTree {
             .ok_or_else(|| IndexedMerkleTreeError::KeyDoesNotExist(key.to_string()))?;
         let mut leaf = self.0.get_leaf(index);
         leaf.value = value;
-        self.0.update(index, leaf);
+        self.0.update(index, leaf)?;
         Ok(())
     }
 

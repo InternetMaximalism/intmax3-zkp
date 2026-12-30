@@ -152,8 +152,10 @@ test('distinct transactions replaying one stale local digest each trigger a defe
     ['close', '0xmanager', 'http://rpc.invalid'],
   ]);
   assert.deepEqual(h.runs.map((run) => run[3]), [
-    { CLOSE_SV: '0xverifier', CLOSE_SKIP_REQUEST: '1' },
-    { CLOSE_SV: '0xverifier', CLOSE_SKIP_REQUEST: '1' },
+    // CLOSE_REQUIRE_LATEST_HEAD (hunt-2 T1-2): replace with the newest head or not at all; an
+    // unbackable newest head is answered with a cancel instead of an older predecessor.
+    { CLOSE_SV: '0xverifier', CLOSE_SKIP_REQUEST: '1', CLOSE_REQUIRE_LATEST_HEAD: '1' },
+    { CLOSE_SV: '0xverifier', CLOSE_SKIP_REQUEST: '1', CLOSE_REQUIRE_LATEST_HEAD: '1' },
   ]);
   assert.notEqual(h.claimed[0], h.claimed[1]);
   assert.deepEqual(h.alerts.map((args) => args[2]), [

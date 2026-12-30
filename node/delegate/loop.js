@@ -29,6 +29,7 @@ function makeRuntime(account, deps) {
     backingVault = null,
     backingVerifier = null,
     publicClosePublisher = null,
+    cancelSender = null,
     readDurableCloseState = null,
     isChainReady = () => true,
   } = deps;
@@ -46,6 +47,7 @@ function makeRuntime(account, deps) {
     backingVault,
     backingVerifier,
     publicClosePublisher,
+    cancelSender,
     readDurableCloseState,
     // Lets own-tx branches inject a hard signal that re-enters dispatch.
     raiseSignal: (sig) => {

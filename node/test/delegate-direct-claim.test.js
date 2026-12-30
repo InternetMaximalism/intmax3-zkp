@@ -251,13 +251,21 @@ test('credit receipt must bind exact manager, transaction, nullifier, recipient,
   );
 });
 
-test('Wallet wrapper calls only the secret-preserving WASM claim export', () => {
-  const wallet = new Wallet({ pkgDir: '/unused' });
+test('Wallet wrapper proves a claim through the delegation export and a local native prover', () => {
   const calls = [];
+  const proved = [];
+  const wallet = new Wallet({
+    pkgDir: '/unused',
+    claimProver(delegation) {
+      proved.push(delegation);
+      return { claim: { amount: '9007199254740993' }, mleProof: {} };
+    },
+  });
   wallet._load = () => ({
-    wallet_withdrawal_claim(context, tokenSlot) {
+    wallet_withdrawal_claim() { throw new Error('the claim circuit does not fit WASM'); },
+    wallet_claim_delegation(context, tokenSlot) {
       calls.push({ context: JSON.parse(context), tokenSlot });
-      return JSON.stringify({ claim: { amount: '9007199254740993' }, mleProof: {} });
+      return JSON.stringify({ format: 1, regevSk: [1, -1], tokenSlot });
     },
   });
   const context = {
@@ -267,6 +275,7 @@ test('Wallet wrapper calls only the secret-preserving WASM claim export', () => 
   };
   const artifact = wallet.withdrawalClaim(context, 2);
   assert.deepEqual(calls, [{ context, tokenSlot: 2 }]);
+  assert.deepEqual(proved, [{ format: 1, regevSk: [1, -1], tokenSlot: 2 }]);
   assert.equal(artifact.claim.amount, '9007199254740993');
   assert.equal('regevSk' in artifact, false);
 });

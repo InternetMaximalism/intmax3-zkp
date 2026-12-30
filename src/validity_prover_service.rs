@@ -32,11 +32,14 @@ use crate::{
     block_producer_service::{
         BlockProducerAnchor, BlockProducerReceipt, BlockProducerService, BlockProducerServiceError,
     },
-    circuits::validity::block_hash_chain::{
-        block_chain_pis::BlockChainPublicInputs,
-        block_hash_chain_processor::BlockHashChainProcessor,
-        ext_public_state::ExtendedPublicState,
-        validity_circuit::{ValidityCircuit, ValidityPublicInputs},
+    circuits::{
+        validity::block_hash_chain::{
+            block_chain_pis::BlockChainPublicInputs,
+            block_hash_chain_processor::BlockHashChainProcessor,
+            ext_public_state::ExtendedPublicState,
+            validity_circuit::{ValidityCircuit, ValidityPublicInputs},
+        },
+        witness::block_witness_generator::BpSigEvent,
     },
     common::u63::BlockNumber,
     ethereum_types::{
@@ -279,6 +282,15 @@ pub struct ValidityPostingSubBlock {
     pub key_ids: Vec<u32>,
     pub deposit_hash_chain: Bytes32,
     pub channel_reg_hash_chain: Bytes32,
+    /// The `headDigests[i]` argument of `IntmaxRollup.postBlockAndSubmitWithHeads` for this
+    /// sub-block: the IMCH digest (`ChannelState::signing_digest()`) of the channel state its
+    /// members N-of-N signed, or zero for a sub-block that names no signer.
+    ///
+    /// SECURITY (Immunefi #104962): the validity proof of this candidate sealed the block hash
+    /// chain of every signing block with exactly this digest, so the batch finalizes only if the
+    /// poster hands L1 the same value. It is taken from the producer's replayed witness, never
+    /// from a caller.
+    pub head_digest: Bytes32,
 }
 
 /// Candidate-bound material needed to construct the L1 `SubBlock[]` argument. The proof payload
@@ -387,8 +399,78 @@ struct ResidentCircuits {
     fingerprint: Bytes32,
 }
 
+/// Upper bound of producer blocks in one candidate under [`CandidateSpanPolicy::EndAtSignedBlock`].
+///
+/// SECURITY (hunt-2 E6-2): the posting driver sends one L1 transaction per producer block and
+/// waits for L1 finality after each, while `IntmaxRollup` lets anyone remove a submission that is
+/// not finalized 3,600 L1 blocks (about 12 h) after its first round. A candidate that is fixed
+/// once proved and longer than that many rounds can therefore never be finalized, and a run of
+/// keyless deposit blocks (one per deposit a channel imports) could build one. Sixteen rounds stay
+/// far inside the deadline; the root after any block is a valid span end, so cutting a candidate
+/// there costs one more finalization and nothing else.
+pub const MAX_CANDIDATE_BLOCKS: u64 = 16;
+
+/// Where a new validity candidate ends.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CandidateSpanPolicy {
+    /// End at the first block after the finalized cursor that applied a channel's N-of-N
+    /// signature or that a live channel's exit kit is anchored at, or at the journal head when
+    /// no such block is pending, and in either case no later than [`MAX_CANDIDATE_BLOCKS`]
+    /// blocks after the cursor. Default.
+    ///
+    /// SECURITY (hunt-2 T1-6, S2 section X): L1 attests a signed-head backing only against a
+    /// root that ends a finalized batch (`isFinalizedStateRoot`), and a debit head's pre-sign
+    /// exit kit is anchored exactly after its own block. A candidate that runs past that block
+    /// finalizes only its end root; the debit raises `lastPostedBlock`, so every older head stops
+    /// being current while the debit head's kit can never be attested: the channel has no
+    /// closable head until whoever holds its private Balance state re-proves the kit. Ending the
+    /// candidate at every signed block makes the kit's own root the finalized one. The price is
+    /// one L1 finalization per signed block.
+    #[default]
+    EndAtSignedBlock,
+    /// The pre-hunt-2 behaviour: always prove through the journal head. Only for an operator
+    /// who re-anchors exit kits by other means; it reopens the case above.
+    JournalHead,
+}
+
+/// The committed block a new candidate ends at under [`CandidateSpanPolicy::EndAtSignedBlock`]:
+/// the nearest of the first signed block, the first block an exit kit is anchored at
+/// (`exit_kit_anchors`, extended-state commitments) and the length cap; `None` when the journal
+/// head is nearer than all three.
+///
+/// SECURITY: L1 attests a signed-head backing only against a root that ENDS a finalized batch.
+/// A debit head's kit is anchored after its own signed block, but the kit of a head that only
+/// received (an L1 deposit import, an inter-channel credit) is anchored at the keyless or foreign
+/// block that was the producer head when the receive was proved. A candidate that runs past that
+/// block leaves the head, and every in-channel head that reuses its kit, with no closable
+/// backing, so an older head's close would win. Any depositor can create such a head, hence the
+/// cut is taken at every anchor the co-resident live balances report.
+pub fn candidate_span_end(
+    producer: &BlockProducerService,
+    finalized: &BlockProducerAnchor,
+    exit_kit_anchors: &[Bytes32],
+) -> Result<Option<BlockProducerAnchor>, ValidityProverServiceError> {
+    let signed = producer.first_signed_block_anchor_after(finalized.generation)?;
+    let anchored =
+        producer.first_anchor_with_extended_state_after(finalized.generation, exit_kit_anchors)?;
+    // The length cap (hunt-2 E6-2): the first generation that reaches the last admissible
+    // block. `None` when the journal head is nearer than the cap.
+    let capped = match finalized.block_number.checked_add(MAX_CANDIDATE_BLOCKS) {
+        Some(block) => producer.first_anchor_at_block_after(finalized.generation, block)?,
+        None => None,
+    };
+    Ok([signed, anchored, capped]
+        .into_iter()
+        .flatten()
+        .min_by_key(|anchor| anchor.generation))
+}
+
 /// One process owns one snapshot lock and one resident circuit set.
 pub struct ValidityProverService {
+    span_policy: CandidateSpanPolicy,
+    /// Extended-state commitments the live channels' exit kits are anchored at
+    /// ([`candidate_span_end`]). Process-local, refreshed by the daemon before it proves.
+    exit_kit_anchors: Vec<Bytes32>,
     snapshot_path: PathBuf,
     _snapshot_lock: SnapshotLock,
     disk: ValidityProverSnapshot,
@@ -461,6 +543,8 @@ impl ValidityProverService {
             circuit_build_elapsed_ms,
             circuit_build_peak_rss_bytes,
             poisoned: false,
+            span_policy: CandidateSpanPolicy::default(),
+            exit_kit_anchors: Vec::new(),
         })
     }
 
@@ -505,7 +589,25 @@ impl ValidityProverService {
             circuit_build_elapsed_ms,
             circuit_build_peak_rss_bytes,
             poisoned: false,
+            span_policy: CandidateSpanPolicy::default(),
+            exit_kit_anchors: Vec::new(),
         })
+    }
+
+    /// Choose where new candidates end. Process-local: a pending candidate is never re-cut.
+    pub fn set_candidate_span_policy(&mut self, policy: CandidateSpanPolicy) {
+        self.span_policy = policy;
+    }
+
+    pub fn candidate_span_policy(&self) -> CandidateSpanPolicy {
+        self.span_policy
+    }
+
+    /// Name the producer states the live channels' exit kits are anchored at; the next new
+    /// candidate ends at the first of them (see [`candidate_span_end`]). A pending candidate is
+    /// never re-cut.
+    pub fn set_exit_kit_anchors(&mut self, anchors: Vec<Bytes32>) {
+        self.exit_kit_anchors = anchors;
     }
 
     pub fn status(&self) -> Result<ValidityProverStatus, ValidityProverServiceError> {
@@ -545,6 +647,31 @@ impl ValidityProverService {
     /// old local snapshot must not become the fund-state authority when L1 finalized a different
     /// state, and a stored receipt must not survive an RPC-side canonical replacement.
     pub fn bind_or_revalidate_l1_authority(
+        &mut self,
+        l1: &L1FinalizationRpcConfig,
+    ) -> Result<(), ValidityProverServiceError> {
+        // The binding reads several values at one finalized L1 block and is refused as transient
+        // when that block advances between the first and the last read. Nothing is persisted
+        // before the reads agree, so a clean re-read is the whole retry.
+        const STABLE_HEAD_ATTEMPTS: usize = 5;
+        let mut attempt = 1;
+        loop {
+            match self.bind_or_revalidate_l1_authority_once(l1) {
+                Err(error)
+                    if attempt < STABLE_HEAD_ATTEMPTS
+                        && error.to_string().contains(STABLE_HEAD_RETRY) =>
+                {
+                    attempt += 1;
+                    // An immediate re-read meets the same disagreement when the members of an
+                    // RPC pool report different finalized heads; give them time to converge.
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                }
+                result => return result,
+            }
+        }
+    }
+
+    fn bind_or_revalidate_l1_authority_once(
         &mut self,
         l1: &L1FinalizationRpcConfig,
     ) -> Result<(), ValidityProverServiceError> {
@@ -645,9 +772,12 @@ impl ValidityProverService {
         Ok(())
     }
 
-    /// Prove every producer block after the L1-finalized cursor up to the current journal head.
-    /// Retrying the same request id returns the already durable candidate without rebuilding or
-    /// reproving anything.
+    /// Prove the producer blocks after the L1-finalized cursor up to the span end chosen by
+    /// [`CandidateSpanPolicy`]: by default the first block that applied a channel signature, else
+    /// the journal head. A journal that holds more than one such block is therefore proved by
+    /// several successive candidates; the caller repeats prove / publish / acknowledge until the
+    /// finalized cursor is the journal head. Retrying the same request id returns the already
+    /// durable candidate without rebuilding or reproving anything.
     pub fn prove_candidate(
         &mut self,
         request_id: String,
@@ -670,9 +800,17 @@ impl ValidityProverService {
         // A terminal close is first persisted as a non-authoritative producer candidate. Prove
         // that exact frozen candidate; never silently fall back to the older authoritative head.
         // Ordinary non-terminal validity batches continue to target the committed head.
-        let (target_anchor, target_producer) = producer_proof_target(producer)?;
+        let (target_anchor, target_producer, final_state) = match self.signed_span_end(producer)? {
+            // A committed signed block ends the span. It is part of the authoritative journal, so
+            // it precedes any staged (prepared) entry and is proved from the committed producer.
+            Some((anchor, state)) => (anchor, producer.producer()?, state),
+            None => {
+                let (anchor, target) = producer_proof_target(producer)?;
+                let state = target.current_extended_public_state();
+                (anchor, target, state)
+            }
+        };
         let initial_state = decode_extended_state(&self.disk.finalized.extended_state)?;
-        let final_state = target_producer.current_extended_public_state();
         if final_state.commitment() != target_anchor.extended_state_commitment
             || final_state.inner.block_number.as_u64() != target_anchor.block_number
             || final_state.bp_sig_chain != target_anchor.bp_sig_chain
@@ -754,8 +892,15 @@ impl ValidityProverService {
             &self.circuits.aggregate_list.verifier_data(),
             "finalized aggregate-list proof",
         )?;
+        // The span may end before the journal head: take exactly the signature events its final
+        // state commits to, never the whole producer history.
+        let event_end = signature_event_count_at(
+            events,
+            self.disk.finalized.signature_event_count,
+            final_state.bp_sig_chain,
+        )?;
         let mut running_chain = initial_state.bp_sig_chain;
-        for event in &events[self.disk.finalized.signature_event_count..] {
+        for event in &events[self.disk.finalized.signature_event_count..event_end] {
             let aggregate_proof = self
                 .circuits
                 .aggregate
@@ -832,8 +977,7 @@ impl ValidityProverService {
         let validity_proof_bytes = validity_proof.to_bytes();
         let metrics = ValidityProofMetrics {
             block_count: final_block - initial_block,
-            appended_signature_event_count: events.len()
-                - self.disk.finalized.signature_event_count,
+            appended_signature_event_count: event_end - self.disk.finalized.signature_event_count,
             block_chain_elapsed_ms,
             aggregate_list_elapsed_ms,
             validity_elapsed_ms,
@@ -857,7 +1001,7 @@ impl ValidityProverService {
                 final_block_number: final_block,
                 initial_extended_state_commitment: initial_state.commitment(),
                 final_extended_state_commitment: final_state.commitment(),
-                signature_event_count: events.len(),
+                signature_event_count: event_end,
                 metrics,
             },
             initial_extended_state: initial_state.to_u64_vec(),
@@ -876,6 +1020,36 @@ impl ValidityProverService {
         }
         self.disk = next_disk;
         Ok(candidate.receipt)
+    }
+
+    /// The committed block a new candidate must end at ([`candidate_span_end`]), with the
+    /// extended state the journal recorded there; `None` when the policy names none or the
+    /// journal head is nearer.
+    fn signed_span_end(
+        &self,
+        producer: &BlockProducerService,
+    ) -> Result<Option<(BlockProducerAnchor, ExtendedPublicState)>, ValidityProverServiceError>
+    {
+        if self.span_policy != CandidateSpanPolicy::EndAtSignedBlock {
+            return Ok(None);
+        }
+        let Some(anchor) = candidate_span_end(
+            producer,
+            &self.disk.finalized.anchor,
+            &self.exit_kit_anchors,
+        )?
+        else {
+            return Ok(None);
+        };
+        let state = producer
+            .extended_public_state_at_generation(anchor.generation)?
+            .ok_or_else(|| {
+                ValidityProverServiceError::ProducerReconciliation(format!(
+                    "producer journal has no extended state at generation {}",
+                    anchor.generation
+                ))
+            })?;
+        Ok(Some((anchor, state)))
     }
 
     pub fn candidate_artifact(
@@ -955,6 +1129,22 @@ impl ValidityProverService {
                     block.num_users
                 )));
             }
+            // Immunefi #104962: a sub-block names a signer exactly when the producer sealed its
+            // chain value with a head digest. Refuse to export a span where the two disagree: L1
+            // would revert the post (`HeadDigestMismatch`) or seal a chain the proof never reached.
+            let head_digest = candidate_producer.posted_head_digest(block_number);
+            let names_signer = block.key_ids.iter().any(|&key_id| key_id != 0);
+            if names_signer != head_digest.is_some() {
+                return Err(ValidityProverServiceError::ProducerReconciliation(format!(
+                    "producer block {raw} names a signer = {names_signer} but its posted head \
+                     digest is {}",
+                    if head_digest.is_some() {
+                        "present"
+                    } else {
+                        "absent"
+                    }
+                )));
+            }
             sub_blocks.push(ValidityPostingSubBlock {
                 channel_id: block.channel_id,
                 timestamp: block.timestamp,
@@ -963,6 +1153,7 @@ impl ValidityProverService {
                 key_ids: block.key_ids,
                 deposit_hash_chain: block.deposit_hash_chain,
                 channel_reg_hash_chain: block.channel_reg_hash_chain,
+                head_digest: head_digest.unwrap_or_default(),
             });
         }
         if sub_blocks.len() != capacity {
@@ -1135,15 +1326,15 @@ impl ValidityProverService {
         validate_stored_l1_checkpoint(l1, stored_authority, &acknowledgement.finalized_checkpoint)?;
         validate_checkpoint_progression(stored_authority, &acknowledgement.finalized_checkpoint)?;
 
-        // The close entry remains non-authoritative until this exact L1 result is canonical and
-        // finalized. Commit by the proof-bound journal anchor only after every L1 check above.
-        // If a crash happened after producer persistence but before the validity snapshot rename,
-        // the committed-anchor lookup makes this retry converge without reapplying the close.
+        // Only a committed producer entry can be acknowledged. A candidate proved over a staged
+        // (prepared) entry is exit-kit material and never becomes authoritative through L1.
         if producer
             .committed_receipt_at_anchor(&candidate.receipt.producer_anchor)?
             .is_none()
         {
-            producer.commit_prepared_close_funding_at_anchor(&candidate.receipt.producer_anchor)?;
+            return Err(ValidityProverServiceError::ProducerReconciliation(
+                "acknowledged candidate anchor is not a committed producer journal entry".into(),
+            ));
         }
         self.acknowledge_candidate_unchecked_for_test(
             request_id,
@@ -1305,7 +1496,9 @@ struct ParsedReceipt {
     status: u64,
     block_number: u64,
     block_hash: Bytes32,
-    to: Address,
+    /// State roots of the `Finalized` logs emitted BY THE CONFIGURED ROLLUP in this transaction.
+    /// The receipt's outer `to` is deliberately not kept: see
+    /// `validate_l1_finalization_evidence_at_position`.
     finalized_roots: Vec<Bytes32>,
 }
 
@@ -1751,12 +1944,19 @@ fn validate_l1_finalization_evidence_at_position(
             "transaction receipt changed during read-back (possible reorg)",
         ));
     }
-    if receipt.transaction_hash != transaction_hash
-        || receipt.status != 1
-        || receipt.to != config.rollup
-    {
+    // SECURITY: the outer destination of the transaction is NOT authority. `IntmaxRollup.finalize`
+    // is permissionless and the proof bytes are public once posted, so anyone can finalize the
+    // candidate through a contract, a multicall, a 4337 account or a constructor (`to` absent).
+    // Requiring `receipt.to == rollup` let one such outsider transaction leave the candidate
+    // unacknowledgeable for ever: the producer's own call then emits nothing (already finalized)
+    // and no later candidate could be proved. What identifies the finalization is the `Finalized`
+    // log emitted by the configured rollup (`parse_receipt` keeps only that address's logs), the
+    // rollup's pinned runtime-code hash, and the getters read at the same durable head below
+    // (`isFinalizedStateRoot`, latest finalized block and root). The public validity publisher
+    // already treats the outer fields this way.
+    if receipt.transaction_hash != transaction_hash || receipt.status != 1 {
         return Err(l1_rejected(
-            "receipt hash/status/destination does not identify a successful direct rollup finalization",
+            "receipt hash/status does not identify a successful finalization transaction",
         ));
     }
     if !receipt
@@ -2044,12 +2244,6 @@ fn parse_receipt(json: &str, rollup: Address) -> Result<ParsedReceipt, ValidityP
     let status = parse_quantity_field(object, "status")?;
     let block_number = parse_quantity_field(object, "blockNumber")?;
     let block_hash = parse_bytes32_field(object, "blockHash")?;
-    let to = object
-        .get("to")
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| l1_rejected("receipt has no direct destination address"))?
-        .parse::<Address>()
-        .map_err(|e| l1_rejected(&format!("parse receipt destination: {e}")))?;
     let logs = object
         .get("logs")
         .and_then(serde_json::Value::as_array)
@@ -2100,7 +2294,6 @@ fn parse_receipt(json: &str, rollup: Address) -> Result<ParsedReceipt, ValidityP
         status,
         block_number,
         block_hash,
-        to,
         finalized_roots,
     })
 }
@@ -2677,6 +2870,28 @@ fn verify_event_prefix_core(
     Ok(())
 }
 
+/// The number of leading signature events whose aggregate-list commitment is `chain`, searched
+/// from `from` (the finalized cursor) on. Fails closed when no prefix commits to it.
+fn signature_event_count_at(
+    events: &[BpSigEvent],
+    from: usize,
+    chain: Bytes32,
+) -> Result<usize, ValidityProverServiceError> {
+    if from > events.len() {
+        return Err(ValidityProverServiceError::ProducerReconciliation(
+            "finalized signature cursor is ahead of producer history".into(),
+        ));
+    }
+    let entries: Vec<_> = events.iter().map(|event| event.entry()).collect();
+    (from..=events.len())
+        .find(|&count| agg_list_commitment(&entries[..count]) == chain)
+        .ok_or_else(|| {
+            ValidityProverServiceError::ProducerReconciliation(format!(
+                "no signature-event prefix from {from} commits to the span's final chain {chain}"
+            ))
+        })
+}
+
 fn verify_aggregate_list_checkpoint(
     proof_bytes: Option<&[u8]>,
     expected_chain: Bytes32,
@@ -3128,374 +3343,4 @@ impl Drop for SnapshotLock {
 }
 
 #[cfg(test)]
-mod l1_evidence_tests {
-    use super::*;
-
-    fn word(tag: u32) -> Bytes32 {
-        Bytes32::from_u32_slice(&[tag; 8]).expect("bytes32")
-    }
-
-    fn rollup() -> Address {
-        Address::from_u32_slice(&[0x1234_5678; 5]).expect("address")
-    }
-
-    fn config() -> L1FinalizationRpcConfig {
-        L1FinalizationRpcConfig {
-            rpc_url: "http://127.0.0.1:8545".into(),
-            expected_chain_id: 11_155_111,
-            rollup: rollup(),
-            expected_rollup_runtime_code_hash: word(0x44),
-            minimum_confirmations: 3,
-            allow_unfinalized_devnet: false,
-        }
-    }
-
-    fn evidence(root: Bytes32, tx: Bytes32) -> L1FinalizationEvidence {
-        let receipt = ParsedReceipt {
-            transaction_hash: tx,
-            status: 1,
-            block_number: 100,
-            block_hash: word(100),
-            to: rollup(),
-            finalized_roots: vec![root],
-        };
-        L1FinalizationEvidence {
-            chain_id: 11_155_111,
-            first_receipt: receipt.clone(),
-            second_receipt: receipt,
-            head_before: ParsedBlock {
-                number: 102,
-                hash: word(102),
-                parent_hash: word(101),
-            },
-            head_after: ParsedBlock {
-                number: 102,
-                hash: word(102),
-                parent_hash: word(101),
-            },
-            canonical_head_before: ParsedBlock {
-                number: 102,
-                hash: word(102),
-                parent_hash: word(101),
-            },
-            canonical_receipt_block: ParsedBlock {
-                number: 100,
-                hash: word(100),
-                parent_hash: word(99),
-            },
-            rollup_runtime_code_hash: word(0x44),
-            root_membership: true,
-            latest_finalized_root: root,
-            latest_finalized_block_number: 7,
-        }
-    }
-
-    fn authority_evidence(root: Bytes32, intmax_block: u64) -> L1StateAuthorityEvidence {
-        let head = ParsedBlock {
-            number: 102,
-            hash: word(102),
-            parent_hash: word(101),
-        };
-        L1StateAuthorityEvidence {
-            chain_id: 11_155_111,
-            source: L1FinalitySource::RpcFinalized,
-            head_before: head.clone(),
-            canonical_head_before: head.clone(),
-            head_after: head,
-            rollup_runtime_code_hash: word(0x44),
-            root_membership: true,
-            latest_finalized_root: root,
-            latest_finalized_block_number: intmax_block,
-        }
-    }
-
-    #[test]
-    fn canonical_finalization_evidence_is_accepted() {
-        let root = word(7);
-        let tx = word(9);
-        validate_l1_finalization_evidence(&evidence(root, tx), &config(), tx, root, 7)
-            .expect("complete evidence");
-    }
-
-    #[test]
-    fn substituted_rollup_runtime_code_is_rejected() {
-        let root = word(7);
-        let tx = word(9);
-        let mut substituted = evidence(root, tx);
-        substituted.rollup_runtime_code_hash = word(0x45);
-        assert!(validate_l1_finalization_evidence(&substituted, &config(), tx, root, 7).is_err());
-
-        let mut substituted_authority = authority_evidence(root, 7);
-        substituted_authority.rollup_runtime_code_hash = word(0x45);
-        assert!(
-            validate_l1_state_authority_evidence(&substituted_authority, &config(), root, 7, None,)
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn runtime_code_hash_rejects_empty_or_malformed_code() {
-        assert_eq!(
-            runtime_code_hash("0x6000", "rollup").expect("valid runtime code"),
-            Bytes32::from_bytes_be(&keccak_hash::keccak([0x60, 0x00]).0).expect("bytes32")
-        );
-        assert!(runtime_code_hash("0x", "rollup").is_err());
-        assert!(runtime_code_hash("6000", "rollup").is_err());
-        assert!(runtime_code_hash("0x0", "rollup").is_err());
-        assert!(runtime_code_hash("0xgg", "rollup").is_err());
-    }
-
-    #[test]
-    fn fresh_snapshot_is_bound_to_current_rollup_state_without_an_acknowledgement() {
-        let root = word(7);
-        validate_l1_state_authority_evidence(
-            &authority_evidence(root, 7),
-            &config(),
-            root,
-            7,
-            None,
-        )
-        .expect("fresh snapshot matches current finalized rollup state");
-
-        // This is the attack path that receipt-only restart validation missed: local disk still
-        // contains genesis/old state while another prover has advanced the rollup.
-        let mut stale = authority_evidence(word(8), 8);
-        assert!(validate_l1_state_authority_evidence(&stale, &config(), root, 7, None).is_err());
-
-        stale.latest_finalized_root = root;
-        stale.latest_finalized_block_number = 7;
-        stale.root_membership = false;
-        assert!(validate_l1_state_authority_evidence(&stale, &config(), root, 7, None).is_err());
-    }
-
-    #[test]
-    fn startup_allows_only_the_exact_pending_candidate_without_promoting_it() {
-        let local_root = word(7);
-        let candidate_root = word(8);
-        let pending = PendingL1Candidate {
-            root: candidate_root,
-            intmax_block: 8,
-        };
-        validate_l1_state_authority_evidence(
-            &authority_evidence(candidate_root, 8),
-            &config(),
-            local_root,
-            7,
-            Some(pending),
-        )
-        .expect("exact durable pending candidate is a recoverable pre-ACK state");
-
-        assert!(
-            validate_l1_state_authority_evidence(
-                &authority_evidence(word(9), 8),
-                &config(),
-                local_root,
-                7,
-                Some(pending),
-            )
-            .is_err(),
-            "a sibling root at the candidate height must fail closed"
-        );
-        assert!(
-            validate_l1_state_authority_evidence(
-                &authority_evidence(candidate_root, 9),
-                &config(),
-                local_root,
-                7,
-                Some(pending),
-            )
-            .is_err(),
-            "a later untracked state must fail closed"
-        );
-        let mut missing_local_history = authority_evidence(candidate_root, 8);
-        missing_local_history.root_membership = false;
-        assert!(
-            validate_l1_state_authority_evidence(
-                &missing_local_history,
-                &config(),
-                local_root,
-                7,
-                Some(pending),
-            )
-            .is_err(),
-            "the predecessor must remain in the finalized-root set"
-        );
-    }
-
-    #[test]
-    fn state_binding_rejects_head_change_after_pinned_rollup_reads() {
-        let root = word(7);
-        let mut moved = authority_evidence(root, 7);
-        moved.head_after = ParsedBlock {
-            number: 103,
-            hash: word(103),
-            parent_hash: word(102),
-        };
-        assert!(validate_l1_state_authority_evidence(&moved, &config(), root, 7, None).is_err());
-    }
-
-    #[test]
-    fn acknowledgement_cannot_regress_or_replace_startup_authority() {
-        let earlier = L1FinalizedCheckpoint {
-            chain_id: 11_155_111,
-            block_number: 102,
-            block_hash: word(102),
-            parent_hash: word(101),
-            source: L1FinalitySource::RpcFinalized,
-        };
-        let mut later = earlier;
-        later.block_hash = word(999);
-        assert!(validate_checkpoint_progression(&earlier, &later).is_err());
-
-        later = earlier;
-        later.block_number = 101;
-        later.block_hash = word(101);
-        later.parent_hash = word(100);
-        assert!(validate_checkpoint_progression(&earlier, &later).is_err());
-
-        later.block_number = 103;
-        later.block_hash = word(103);
-        later.parent_hash = word(102);
-        validate_checkpoint_progression(&earlier, &later).expect("monotonic durable authority");
-    }
-
-    #[test]
-    fn replayed_acknowledgement_must_match_its_exact_canonical_receipt() {
-        let stored = L1ValidityAcknowledgement {
-            chain_id: 11_155_111,
-            transaction_hash: word(9),
-            block_hash: word(100),
-            block_number: 100,
-            final_extended_state_commitment: word(7),
-            finalized_checkpoint: L1FinalizedCheckpoint {
-                chain_id: 11_155_111,
-                block_number: 102,
-                block_hash: word(102),
-                parent_hash: word(101),
-                source: L1FinalitySource::RpcFinalized,
-            },
-        };
-        validate_replayed_acknowledgement(&stored, &stored).expect("exact receipt replay");
-
-        let mut orphaned = stored.clone();
-        orphaned.block_hash = word(999);
-        assert!(validate_replayed_acknowledgement(&stored, &orphaned).is_err());
-
-        let mut substituted = stored.clone();
-        substituted.transaction_hash = word(10);
-        assert!(validate_replayed_acknowledgement(&stored, &substituted).is_err());
-    }
-
-    #[test]
-    fn historical_ack_replay_allows_later_roots_but_not_orphaned_membership_or_regression() {
-        let root = word(7);
-        let tx = word(9);
-        let mut historical = evidence(root, tx);
-        historical.latest_finalized_block_number = 8;
-        historical.latest_finalized_root = word(8);
-        assert!(
-            validate_l1_finalization_evidence(&historical, &config(), tx, root, 7).is_err(),
-            "a new acknowledgement must still be the latest rollup state"
-        );
-        validate_l1_finalization_evidence_at_position(
-            &historical,
-            &config(),
-            tx,
-            root,
-            7,
-            FinalizationPosition::Historical,
-        )
-        .expect("a canonical historical receipt remains replayable after later finalization");
-
-        historical.root_membership = false;
-        assert!(
-            validate_l1_finalization_evidence_at_position(
-                &historical,
-                &config(),
-                tx,
-                root,
-                7,
-                FinalizationPosition::Historical,
-            )
-            .is_err()
-        );
-        historical.root_membership = true;
-        historical.latest_finalized_block_number = 6;
-        assert!(
-            validate_l1_finalization_evidence_at_position(
-                &historical,
-                &config(),
-                tx,
-                root,
-                7,
-                FinalizationPosition::Historical,
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn forged_ack_without_event_or_membership_is_rejected() {
-        let root = word(7);
-        let tx = word(9);
-        let mut forged = evidence(root, tx);
-        forged.first_receipt.finalized_roots.clear();
-        forged.second_receipt.finalized_roots.clear();
-        assert!(validate_l1_finalization_evidence(&forged, &config(), tx, root, 7).is_err());
-
-        let mut forged = evidence(root, tx);
-        forged.root_membership = false;
-        assert!(validate_l1_finalization_evidence(&forged, &config(), tx, root, 7).is_err());
-
-        let mut reverted = evidence(root, tx);
-        reverted.first_receipt.status = 0;
-        reverted.second_receipt.status = 0;
-        assert!(validate_l1_finalization_evidence(&reverted, &config(), tx, root, 7).is_err());
-
-        let mut wrong_chain = evidence(root, tx);
-        wrong_chain.chain_id = 1;
-        assert!(validate_l1_finalization_evidence(&wrong_chain, &config(), tx, root, 7).is_err());
-    }
-
-    #[test]
-    fn reorged_or_not_yet_finalized_receipt_is_rejected() {
-        let root = word(7);
-        let tx = word(9);
-        let mut reorged = evidence(root, tx);
-        reorged.canonical_receipt_block.hash = word(101);
-        assert!(validate_l1_finalization_evidence(&reorged, &config(), tx, root, 7).is_err());
-
-        let mut above_finalized = evidence(root, tx);
-        above_finalized.head_before.number = 99;
-        above_finalized.head_before.hash = word(99);
-        above_finalized.head_before.parent_hash = word(98);
-        above_finalized.canonical_head_before = above_finalized.head_before.clone();
-        assert!(
-            validate_l1_finalization_evidence(&above_finalized, &config(), tx, root, 7).is_err()
-        );
-    }
-
-    #[test]
-    fn same_height_finalized_replacement_and_stale_local_snapshot_are_rejected() {
-        let root = word(7);
-        let tx = word(9);
-        let mut replacement = evidence(root, tx);
-        replacement.canonical_head_before.hash = word(999);
-        assert!(validate_l1_finalization_evidence(&replacement, &config(), tx, root, 7).is_err());
-
-        let mut stale = evidence(root, tx);
-        stale.latest_finalized_block_number = 8;
-        stale.latest_finalized_root = word(8);
-        assert!(validate_l1_finalization_evidence(&stale, &config(), tx, root, 7).is_err());
-    }
-
-    #[test]
-    fn unfinalized_escape_is_restricted_to_anvil() {
-        let mut public = config();
-        public.allow_unfinalized_devnet = true;
-        assert!(public.validate().is_err());
-
-        public.expected_chain_id = ANVIL_CHAIN_ID;
-        assert!(public.validate().is_ok());
-    }
-}
+mod l1_evidence_tests;

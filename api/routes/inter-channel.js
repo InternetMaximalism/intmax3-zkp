@@ -1,8 +1,20 @@
 const { Router } = require('express');
 const { withLocks } = require('../lib/lock');
-const { interChannelSend } = require('../lib/inter-channel-send');
+const { interChannelSend, completePendingInterCredits, pendingInterCredits } = require('../lib/inter-channel-send');
 
 const router = Router({ mergeParams: true });
+
+// Phase 2 of an inter-channel transfer: the DESTINATION imports its pending credits. Takes the
+// destination's lock only and never waits for L1 (a credit whose source block is not posted yet
+// is reported `awaiting_post` and retried by the next call).
+function importPendingCredits(destination) {
+  return withLocks([destination], () => completePendingInterCredits(destination));
+}
+
+// What a client may know about a pending credit: no payload, no amount.
+function publicPendingCredit({ txHash, sourceChannelId, recipientSlot, status, createdAt }) {
+  return { txHash, sourceChannelId, recipientSlot, status, createdAt };
+}
 
 // POST /api/v1/channel/:ch/inter-channel/send (A16/W4)
 // body: { debitPayload, transferDescriptor, tokenIndex? } — the moved BASE token rides INSIDE
@@ -16,9 +28,12 @@ router.post('/send', (req, res) => {
   const lockSet = Number.isSafeInteger(destination) ? [ch, destination] : [ch];
   withLocks(lockSet, async () => {
     const { debitPayload, transferDescriptor, tokenIndex } = req.body || {};
-    // The full crash-recoverable debit+credit sequence lives in the shared module so the legacy
-    // browser relay drives the identical flow.
-    const { status, body } = await interChannelSend(ch, { debitPayload, transferDescriptor, tokenIndex });
+    // The crash-recoverable sequence lives in the shared module so the legacy browser relay
+    // drives the identical flow. This returns once the SOURCE debit is durable and its block is
+    // admitted (`credit.status: 'pending'`); the destination imports after the block is posted
+    // on L1 (the hook below as soon as the publication ran, POST /receive at any time).
+    const { status, body } = await interChannelSend(ch, { debitPayload, transferDescriptor, tokenIndex },
+      { onSourceBlockPublished: importPendingCredits });
     res.status(status).json(body);
   }).catch(e => {
     console.error(e.stderr ? String(e.stderr) : (e.message || e));
@@ -42,11 +57,22 @@ router.post('/send-bulk', (req, res) => {
 });
 
 // POST /api/v1/channel/:ch/inter-channel/receive (A17)
-// Currently handled implicitly inside cosignInterTransfer. Future: separate endpoint for multi-co-signer.
+// `:ch` is the DESTINATION. Imports every pending credit whose source block the destination's
+// own signer reads as posted on L1 (`cosign-inter-credit`), finishes the live receive and the
+// credited head's exit kit, and reports what is still pending. Idempotent; safe to call on a
+// timer. The body is ignored: nothing a caller sends is an input of the credit gate.
 router.post('/receive', (req, res) => {
-  res.status(501).json({
-    error: 'standalone inter-channel receive not yet implemented',
-    detail: 'Currently handled implicitly inside cosign-inter-transfer. For multi-co-signer architecture.',
+  const ch = Number(req.params.ch);
+  importPendingCredits(ch).then((results) => {
+    res.status(200).json({
+      channel: ch,
+      results,
+      pending: pendingInterCredits(ch).map(publicPendingCredit),
+    });
+  }).catch(e => {
+    console.error(e.stderr ? String(e.stderr) : (e.message || e));
+    res.status(Number.isInteger(e && e.status) && e.status >= 400 && e.status <= 599 ? e.status : 500)
+      .json({ error: String(e.stderr || e.message || e), pending: pendingInterCredits(ch).map(publicPendingCredit) });
   });
 });
 

@@ -15,6 +15,7 @@ use plonky2::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    circuits::validity::block_hash_chain::posted_head::{PostedHead, posted_block_hash_chain},
     common::{
         block::{Block, BlockError},
         channel_id::{ChannelId, ChannelIdError as UserIdError},
@@ -403,6 +404,16 @@ pub enum FullPublicStateError {
 
     #[error("Block error: {0}")]
     BlockError(#[from] BlockError),
+
+    /// Immunefi #104962: a block that names a signer is sealed with the digest of the head its
+    /// members signed, and a block that names none is not sealed.
+    #[error(
+        "signed head digest mismatch: block names a signer = {names_signer}, digest supplied = {digest_supplied}"
+    )]
+    SignedHeadDigestMismatch {
+        names_signer: bool,
+        digest_supplied: bool,
+    },
 }
 
 pub struct FullPublicState {
@@ -464,16 +475,32 @@ impl FullPublicState {
         key_ids: &[u32],
         timestamp: u64,
         tx_tree_root: Bytes32,
+        signed_head: Option<PostedHead>,
     ) -> Result<(), FullPublicStateError> {
-        self.add_block_with_channel(channel_id, key_ids, timestamp, tx_tree_root)
+        self.add_block_with_channel(channel_id, key_ids, timestamp, tx_tree_root, signed_head)
     }
 
+    /// Append one block.
+    ///
+    /// `signed_head` is the IMCH digest (`ChannelState::signing_digest()`) of the head the
+    /// block's channel members N-of-N signed, with that head's deployment word
+    /// (`posted_head::PostedHead`, hunt-2 T1-7): `Some` exactly when the block names a signer
+    /// (a nonzero key id), `None` otherwise.
+    ///
+    /// SECURITY (Immunefi #104962): the validity circuit and `IntmaxRollup` seal the block hash
+    /// chain of every block that applies a member signature with that digest
+    /// (`posted_head::posted_block_hash_chain`). This helper holds no channel state, so it cannot
+    /// derive the digest and takes it from the caller; it refuses a signing block without one
+    /// (and a digest on a block nobody signed) instead of producing a chain value that neither
+    /// the circuit nor L1 can reach. This is the same two-way rule
+    /// `IntmaxRollup.postBlockAndSubmitWithHeads` applies (`HeadDigestMismatch`).
     pub fn add_block_with_channel(
         &mut self,
         channel_id: u32,
         key_ids: &[u32],
         timestamp: u64,
         tx_tree_root: Bytes32,
+        signed_head: Option<PostedHead>,
     ) -> Result<(), FullPublicStateError> {
         let num_users = get_num_users(key_ids.len(), &self.supported_user_counts)
             .ok_or(FullPublicStateError::TooManyKeyIds(key_ids.len()))?;
@@ -495,12 +522,21 @@ impl FullPublicState {
         let block_number = self.block_number.as_u64() + 1;
         let next_block_number =
             BlockNumber::new(block_number).expect("block number should fit within 63 bits");
-        if key_ids.iter().any(|&key_id| key_id != 0) {
+        // A block names a signer exactly when it carries a nonzero key id; its channel leaf was
+        // last written by an earlier block, so the first such slot always applies a signature
+        // (the circuit's `any_sign`, `IntmaxRollup._hasSigner`).
+        let names_signer = key_ids.iter().any(|&key_id| key_id != 0);
+        if names_signer {
             ChannelId::new(channel_id as u64)?;
         }
-        let next_block_hash_chain = block
-            .hash_with_prev_hash(self.block_hash_chain)
-            .expect("hashing should not fail");
+        if names_signer != signed_head.is_some() {
+            return Err(FullPublicStateError::SignedHeadDigestMismatch {
+                names_signer,
+                digest_supplied: signed_head.is_some(),
+            });
+        }
+        let next_block_hash_chain =
+            posted_block_hash_chain(&block, self.block_hash_chain, signed_head)?;
 
         // update public state tree
         let prev_public_state = self.to_public_state();
@@ -590,8 +626,15 @@ impl FullPublicState {
         key_ids: &[u32],
         timestamp: u64,
         tx_tree_root: PoseidonHashOut,
+        signed_head: Option<PostedHead>,
     ) -> Result<(), FullPublicStateError> {
-        self.add_block_with_channel(channel_id, key_ids, timestamp, tx_tree_root.into())
+        self.add_block_with_channel(
+            channel_id,
+            key_ids,
+            timestamp,
+            tx_tree_root.into(),
+            signed_head,
+        )
     }
 
     pub fn add_block_with_tx_v2s(
@@ -600,8 +643,15 @@ impl FullPublicState {
         key_ids: &[u32],
         timestamp: u64,
         txs: &[TxV2],
+        signed_head: Option<PostedHead>,
     ) -> Result<(), FullPublicStateError> {
-        self.add_block_with_tx_tree_root_v2(channel_id, key_ids, timestamp, compute_tx_v2_root(txs))
+        self.add_block_with_tx_tree_root_v2(
+            channel_id,
+            key_ids,
+            timestamp,
+            compute_tx_v2_root(txs),
+            signed_head,
+        )
     }
 
     pub fn add_channel_close_block(
@@ -612,9 +662,10 @@ impl FullPublicState {
         channel_message: &ChannelMessage,
         seal: Bytes32,
         nonce: u32,
+        signed_head: Option<PostedHead>,
     ) -> Result<(), FullPublicStateError> {
         let close_tx = channel_message.to_channel_close_tx_v2(seal, nonce);
-        self.add_block_with_tx_v2s(channel_id, key_ids, timestamp, &[close_tx])
+        self.add_block_with_tx_v2s(channel_id, key_ids, timestamp, &[close_tx], signed_head)
     }
 
     pub fn add_deposit(
@@ -683,7 +734,13 @@ mod tests {
             ]),
         };
 
-        state.add_block_with_tx_v2s(1, &[10], 123, &[tx]).unwrap();
+        let head = PostedHead {
+            digest: Bytes32::from_u32_slice(&[0x1d; 8]).unwrap(),
+            deployment: crate::common::channel::devnet_deployment(),
+        };
+        state
+            .add_block_with_tx_v2s(1, &[10], 123, &[tx], Some(head))
+            .unwrap();
 
         let block = state.blocks.last().unwrap();
         assert_eq!(block.channel_id(), 1);
@@ -702,8 +759,12 @@ mod tests {
         };
         let seal = Bytes32::from_u32_slice(&[9, 8, 7, 6, 5, 4, 3, 2]).unwrap();
 
+        let head = PostedHead {
+            digest: Bytes32::from_u32_slice(&[0x2d; 8]).unwrap(),
+            deployment: crate::common::channel::devnet_deployment(),
+        };
         state
-            .add_channel_close_block(7, &[77], 456, &message, seal, 12)
+            .add_channel_close_block(7, &[77], 456, &message, seal, 12, Some(head))
             .unwrap();
 
         let expected_tx = message.to_channel_close_tx_v2(seal, 12);
@@ -711,6 +772,93 @@ mod tests {
         assert_eq!(
             block.tx_tree_root,
             compute_tx_v2_root(&[expected_tx]).into()
+        );
+    }
+
+    /// Immunefi #104962: a signing block's chain value is the block hash sealed with the signed
+    /// head digest, exactly `posted_block_hash_chain`; a non-signing block's is the plain hash.
+    #[test]
+    fn block_hash_chain_follows_the_posted_head_seal() {
+        use crate::circuits::validity::block_hash_chain::posted_head::seal_posted_head;
+
+        let mut state = FullPublicState::new(&[2]);
+
+        // Non-signing (all-padding) block: unchanged formula.
+        let prev = state.block_hash_chain;
+        state
+            .add_block(0, &[], 1, Bytes32::default(), None)
+            .unwrap();
+        let plain = state
+            .blocks
+            .last()
+            .unwrap()
+            .hash_with_prev_hash(prev)
+            .unwrap();
+        assert_eq!(state.block_hash_chain, plain);
+
+        // Signing block: sealed with the digest and its deployment word, and only with those.
+        let digest = Bytes32::from_u32_slice(&[0xd1; 8]).unwrap();
+        let deployment = crate::common::channel::devnet_deployment();
+        let head = PostedHead { digest, deployment };
+        let tx_tree_root = Bytes32::from_u32_slice(&[5; 8]).unwrap();
+        let prev = state.block_hash_chain;
+        state
+            .add_block(3, &[1], 2, tx_tree_root, Some(head))
+            .unwrap();
+        let block = state.blocks.last().unwrap().clone();
+        let plain = block.hash_with_prev_hash(prev).unwrap();
+        assert_ne!(state.block_hash_chain, plain);
+        assert_eq!(
+            state.block_hash_chain,
+            seal_posted_head(plain, digest, deployment)
+        );
+        assert_ne!(
+            state.block_hash_chain,
+            seal_posted_head(plain, digest, Bytes32::default()),
+            "the seal depends on the deployment word (hunt-2 T1-7)"
+        );
+        assert_eq!(
+            state.block_hash_chain,
+            posted_block_hash_chain(&block, prev, Some(head)).unwrap()
+        );
+    }
+
+    /// The two-way rule: no signing block without its head digest, no digest on a block nobody
+    /// signed. A refusal leaves the state untouched (COMMON-07).
+    #[test]
+    fn a_block_and_its_head_digest_must_agree() {
+        let mut state = FullPublicState::new(&[2]);
+        let head = PostedHead {
+            digest: Bytes32::from_u32_slice(&[0xd2; 8]).unwrap(),
+            deployment: crate::common::channel::devnet_deployment(),
+        };
+        let before = (
+            state.block_number,
+            state.blocks.len(),
+            state.block_hash_chain,
+        );
+
+        assert!(matches!(
+            state.add_block(3, &[1], 1, Bytes32::default(), None),
+            Err(FullPublicStateError::SignedHeadDigestMismatch {
+                names_signer: true,
+                digest_supplied: false
+            })
+        ));
+        assert!(matches!(
+            state.add_block(0, &[], 1, Bytes32::default(), Some(head)),
+            Err(FullPublicStateError::SignedHeadDigestMismatch {
+                names_signer: false,
+                digest_supplied: true
+            })
+        ));
+        assert_eq!(
+            before,
+            (
+                state.block_number,
+                state.blocks.len(),
+                state.block_hash_chain
+            )
         );
     }
 }

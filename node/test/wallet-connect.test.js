@@ -32,6 +32,8 @@ function harness({ seed = 'test-existing-key', saved = 8, failure, metadataFailu
       return JSON.stringify({ slot: 3, balance: '123', stateVersion: 4 });
     },
     myPkG: null,
+    // The key seed is derived per (deployment, channel) from the saved seed.
+    channelKeySeed: async (savedSeed, channel) => `${savedSeed}@${channel}`,
     api: async (url) => { throw new Error('connect must not call ' + url); },
     fetchMyView: async (channel) => {
       events.push(['api', '/api/view', channel]);
@@ -55,7 +57,7 @@ test('Connect opens the selected channel with the saved key, without init or a d
   assert.equal(await h.context.connectExistingChannel(), true);
   assert.equal(h.context.activeCh, 10);
   assert.equal(h.context.mySlot, 3);
-  assert.equal(h.events.find(e => e[0] === 'keygenSeeded')[1].seed, 'test-existing-key');
+  assert.equal(h.events.find(e => e[0] === 'keygenSeeded')[1].seed, 'test-existing-key@10');
   assert.ok(h.events.some(e => e[0] === 'showJoined'));
   assert.ok(h.events.some(e => e[0] === 'saveChannel' && e[1] === 10));
   assert.deepEqual(h.events.filter(e => e[0] === 'api').map(e => e[1]), ['/api/view']);

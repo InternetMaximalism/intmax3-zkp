@@ -17,7 +17,6 @@ use crate::{
             ChannelCosignBundle,
         },
     },
-    close_funding::{CloseFundingPlan, verify_close_funding_proposal},
     common::{
         channel::{ChannelRecord, ChannelState, InterChannelTx},
         channel_id::ChannelId,
@@ -36,8 +35,6 @@ use crate::{
         verify_inter_channel_descriptor_matches_debit, verify_snapshot,
     },
 };
-#[cfg(feature = "deprecated-msu")]
-use crate::{common::trees::key_tree::MemberTree, wallet_core::registered_cosigner_leaves};
 use plonky2::plonk::proof::ProofWithPublicInputs;
 
 #[derive(Debug, thiserror::Error)]
@@ -195,9 +192,6 @@ pub struct ProductionBlockProducer {
     /// Last admitted base-account send nonce per source channel. Channel transition counters are
     /// independent, so descriptor admission tracks this explicit IMI3 field separately.
     accepted_base_nonces: HashMap<ChannelId, u32>,
-    /// Channels whose complete base collateral has been spent to their N-of-N-authorized
-    /// settlement manager. These are terminal: no later head or outgoing transaction is legal.
-    terminal_close_funding: HashSet<ChannelId>,
 }
 
 /// Secret-free channel head exposed by the service status command.
@@ -264,6 +258,12 @@ pub(crate) fn verify_delegates_appended(
     Ok(())
 }
 
+/// Upper bound of L1 deposits one keyless deposit block may fold
+/// ([`ProductionBlockProducer::produce_deposit_batch_block`]). The validity prover spends one
+/// recursive deposit step per leaf, so this bounds the proving time one block can add to a
+/// candidate; it is not a circuit or L1 limit.
+pub const MAX_DEPOSITS_PER_BLOCK: usize = 128;
+
 /// Public fields copied from one canonical L1 `Deposited` event. The producer assigns the
 /// monotone deposit index and containing block number itself; accepting either from a caller would
 /// let an API request fork the deposit hash chain from the journaled head.
@@ -299,7 +299,6 @@ impl ProductionBlockProducer {
             channel_heads: HashMap::new(),
             accepted_inter_channel_txs: HashSet::new(),
             accepted_base_nonces: HashMap::new(),
-            terminal_close_funding: HashSet::new(),
         }
     }
 
@@ -435,6 +434,112 @@ impl ProductionBlockProducer {
         Ok(deposit)
     }
 
+    /// Seal several consecutive L1 deposits in ONE dedicated, keyless block.
+    ///
+    /// SECURITY (hunt-2 T1-1 variant B / E6-2, "dust"): `IntmaxRollup.deposit` is permissionless
+    /// and accepts 1 wei, and [`Self::produce_deposit_block`] spends one producer block, hence one
+    /// L1 posting round, per deposit. K dust deposits therefore put K rounds in front of the next
+    /// channel sub-block. Folding a run of deposits into one block makes that cost one round per
+    /// run. Nothing about a single deposit is relaxed: every request must carry the producer's
+    /// next index, and after EACH leaf the Rust chain must equal the `depositHashChain` the same
+    /// L1 receipt emitted, so the block ends exactly at an L1 pending-chain checkpoint
+    /// (`IntmaxRollup` records one per deposit). All leaves get this block's number, which is the
+    /// value a later Balance receive uses, exactly as for a one-deposit block. The whole batch is
+    /// applied to a scratch copy and installed only if every request reconciles.
+    pub fn produce_deposit_batch_block(
+        &mut self,
+        requests: &[ProductionDepositRequest],
+        timestamp: u64,
+    ) -> Result<Vec<Deposit>, ProductionBlockProducerError> {
+        if requests.is_empty() || requests.len() > MAX_DEPOSITS_PER_BLOCK {
+            return Err(ProductionBlockProducerError::InvalidRegistration(format!(
+                "a deposit batch block carries 1..={MAX_DEPOSITS_PER_BLOCK} deposits, got {}",
+                requests.len()
+            )));
+        }
+        if timestamp <= self.last_timestamp() {
+            return Err(ProductionBlockProducerError::WalletAuthorization(format!(
+                "deposit block timestamp {timestamp} must be greater than the committed timestamp {}",
+                self.last_timestamp()
+            )));
+        }
+
+        let mut candidate = self.clone();
+        for request in requests {
+            if request.recipient == Bytes32::default() {
+                return Err(ProductionBlockProducerError::InvalidRegistration(
+                    "deposit recipient must be non-zero".to_string(),
+                ));
+            }
+            if request.deposit_index != candidate.witness.deposit_counts {
+                return Err(ProductionBlockProducerError::WalletAuthorization(format!(
+                    "L1 deposit index {} is stale or skipped; producer expects {}",
+                    request.deposit_index, candidate.witness.deposit_counts
+                )));
+            }
+            candidate.witness.add_deposit(
+                request.depositor,
+                request.recipient,
+                request.token_index,
+                request.amount,
+                request.aux_data,
+            )?;
+        }
+        let first_leaf = candidate.witness.deposit_tree.len();
+        let mut running_chain = candidate.witness.deposit_hash_chain;
+        candidate
+            .witness
+            .add_block(0, &[], timestamp, Bytes32::default())?;
+        let leaves = candidate.witness.deposit_tree.leaves();
+        let sealed = leaves.get(first_leaf..).unwrap_or_default().to_vec();
+        if sealed.len() != requests.len() {
+            return Err(ProductionBlockProducerError::Witness(
+                BlockWitnessGeneratorError::InvalidRequest(format!(
+                    "deposit batch block committed {} leaves for {} requests",
+                    sealed.len(),
+                    requests.len()
+                )),
+            ));
+        }
+        for (deposit, request) in sealed.iter().zip(requests) {
+            if deposit.depositor != request.depositor
+                || deposit.recipient != request.recipient
+                || deposit.deposit_index.as_u64() != request.deposit_index
+                || deposit.token_index != request.token_index
+                || deposit.amount != request.amount
+                || deposit.aux_data != request.aux_data
+                || deposit.block_number.as_u64() != candidate.block_number()
+            {
+                return Err(ProductionBlockProducerError::Witness(
+                    BlockWitnessGeneratorError::InvalidRequest(
+                        "sealed deposit differs from the canonical request".to_string(),
+                    ),
+                ));
+            }
+            running_chain = deposit.hash_with_prev_hash(running_chain);
+            if running_chain != request.expected_deposit_hash_chain {
+                return Err(ProductionBlockProducerError::WalletAuthorization(format!(
+                    "L1 depositHashChain {} of deposit {} does not match the Rust block's {}",
+                    request.expected_deposit_hash_chain, request.deposit_index, running_chain
+                )));
+            }
+        }
+        if candidate.witness.deposit_hash_chain != running_chain {
+            return Err(ProductionBlockProducerError::Witness(
+                BlockWitnessGeneratorError::InvalidRequest(
+                    "deposit batch block sealed a different deposit hash chain".to_string(),
+                ),
+            ));
+        }
+        if candidate.holds_any_local_signing_keys() {
+            return Err(ProductionBlockProducerError::InvalidRegistration(
+                "deposit production unexpectedly retained a local signing key".to_string(),
+            ));
+        }
+        *self = candidate;
+        Ok(sealed)
+    }
+
     /// Verify the wallet's real N-of-N signatures, attach them to the transfer descriptor, and
     /// build the corresponding updating block. No signing API or secret key is reachable here.
     #[allow(clippy::too_many_arguments)]
@@ -516,143 +621,6 @@ impl ProductionBlockProducer {
         Err(ProductionBlockProducerError::MemberSetUpdateRetired)
     }
 
-    /// Deprecated historical implementation of the MEMBER-SET-UPDATE transition, retained only
-    /// behind `deprecated-msu` for audit archaeology. It must never be linked into a release.
-    /// It was originally retained for the point where a
-    /// cross-layer atomic settlement/validity anchor exists. It is unreachable from production.
-    /// detail2 §Q-3: admit one MEMBER-SET-UPDATE block — the single transition that may advance a
-    /// channel's registered co-signer root in the validity chain. Server-derived like the
-    /// descriptor path: one active key slot, the action/TxV2/tree built HERE from the two member
-    /// sets, and the signed state pinned to the derived root.
-    ///
-    /// The caller supplies the OLD and NEW member lists plus the NEW record (the wallet layer's
-    /// `verify_member_set_update` output). This function re-derives everything it signs off on:
-    ///   * the old leaves must fold to the producer's REGISTERED record for the channel;
-    ///   * the (old → new) delta must satisfy `validate_member_set_delta` (one slot; rotate
-    ///     preserves regev; add at the boundary) — the same rule the circuit enforces;
-    ///   * `new_record` must carry version + 1 and member_count consistent with the delta;
-    ///   * the signed state's `h2_tag` must equal the derived tx-tree root, so the OLD set's N-of-N
-    ///     (verified by `produce_cosigned_block` against the still-registered old record)
-    ///     authorizes exactly this transition.
-    /// On success the producer's channel registry ADVANCES to `new_record` — every later block for
-    /// this channel verifies against the new set.
-    #[cfg(feature = "deprecated-msu")]
-    #[allow(dead_code, deprecated)]
-    fn produce_member_set_update_block_future(
-        &mut self,
-        signed_state: &ChannelState,
-        old_members: &[MemberInfo],
-        new_record: &ChannelRecord,
-        new_members: &[MemberInfo],
-        timestamp: u64,
-    ) -> Result<Bytes32, ProductionBlockProducerError> {
-        let channel = signed_state.channel_id;
-        let auth = |m: String| ProductionBlockProducerError::WalletAuthorization(m);
-        let old_record = self
-            .channel_records
-            .get(&channel)
-            .ok_or_else(|| {
-                auth(format!(
-                    "channel {} is not registered in this producer",
-                    channel.as_u64()
-                ))
-            })?
-            .clone();
-        if new_record.channel_id != channel {
-            return Err(auth("new record is for a different channel".to_string()));
-        }
-        if new_record.set_version != old_record.set_version + 1 {
-            return Err(auth(format!(
-                "member-set update must advance set_version by one (old {}, new {})",
-                old_record.set_version, new_record.set_version
-            )));
-        }
-        let old_leaves = registered_cosigner_leaves(&old_record, old_members).map_err(|e| {
-            auth(format!(
-                "old member list does not match the registered record: {e}"
-            ))
-        })?;
-        let new_leaves = registered_cosigner_leaves(new_record, new_members).map_err(|e| {
-            auth(format!(
-                "new member list does not match the new record: {e}"
-            ))
-        })?;
-        crate::circuits::validity::block_hash_chain::update_channel_tree::validate_member_set_delta(
-            &old_leaves,
-            &new_leaves,
-        )
-        .map_err(|e| auth(format!("member-set delta refused: {e}")))?;
-
-        let fold = |leaves: &[crate::common::trees::key_tree::MemberLeaf]| {
-            let mut t = MemberTree::init();
-            for l in leaves.iter() {
-                t.push(l.clone());
-            }
-            t.get_root()
-        };
-        let prev_root = fold(&old_leaves);
-        let new_root = fold(&new_leaves);
-
-        // The ONE canonical construction (wallet_core::canonical_member_set_update_block) — the
-        // same objects the CLI derived to compute the h2 the members signed.
-        let (action, action_tree, tx_v2, tx_v2_tree, tx_tree_root) =
-            crate::wallet_core::canonical_member_set_update_block(channel, prev_root, new_root);
-        let tx_v2_proof = tx_v2_tree.prove(channel.as_u64());
-        // SECURITY (M-2): the action and its opening against `tx_v2.channel_action_root` travel
-        // WITH the block. Dropping them (the old `let (_action, ..)`) left the validity witness to
-        // substitute `ChannelAction::default()` — kind `InterChannelSend` — so
-        // `is_member_update` was false and this block proved a leaf that did NOT advance the
-        // member root, while the producer's registry below advanced anyway. §Q existed only in
-        // unit tests until this line.
-        let action_index = crate::wallet_core::canonical_member_set_update_action_index();
-        let action_proof = action_tree.prove(action_index);
-
-        if signed_state.h2_tag != tx_tree_root {
-            return Err(auth(format!(
-                "signed state h2_tag {} does not commit the member-set update block root {tx_tree_root}",
-                signed_state.h2_tag
-            )));
-        }
-
-        let num_users = get_num_users(1, &self.witness.supported_user_counts).ok_or_else(|| {
-            auth("producer supports no circuit arity capable of one active channel".to_string())
-        })? as usize;
-        let mut tx_v2_indices = vec![0u64; num_users];
-        let mut tx_v2s = vec![TxV2::default(); num_users];
-        let tx_v2_merkle_proofs = vec![tx_v2_proof; num_users];
-        tx_v2_indices[0] = channel.as_u64();
-        tx_v2s[0] = tx_v2;
-        // Slot 0 is the single active (posting) slot — `key_ids = &[1]` below. Padding slots keep
-        // the same dummy values `update_channel_tree` skips.
-        let channel_action_indices = vec![action_index; num_users];
-        let channel_actions = vec![action; num_users];
-        let channel_action_merkle_proofs = vec![action_proof; num_users];
-
-        let mut candidate = self.clone();
-        candidate.produce_cosigned_block(
-            signed_state,
-            &[1],
-            timestamp,
-            tx_tree_root,
-            BlockTxV2Witness {
-                tx_v2_indices,
-                tx_v2s,
-                tx_v2_merkle_proofs,
-                new_member_leaves: Some(new_leaves),
-                channel_action_indices: Some(channel_action_indices),
-                channel_actions: Some(channel_actions),
-                channel_action_merkle_proofs: Some(channel_action_merkle_proofs),
-            },
-        )?;
-        // The block is in: the producer's registry advances — every later block for this channel
-        // verifies its N-of-N against the NEW set (ChannelSafetyQ.rotate_sets_new_key's effect).
-        candidate
-            .channel_records
-            .insert(channel, new_record.clone());
-        *self = candidate;
-        Ok(tx_tree_root)
-    }
-
     /// Admit one canonical inter-channel descriptor. All server-controlled block fields are
     /// derived here: one active key slot, deterministic padding, the descriptor's proved TxV2
     /// opening, and the already selected service timestamp. Caller-supplied key-id arrays are not
@@ -699,14 +667,6 @@ impl ProductionBlockProducer {
         timestamp: u64,
         mode: CosignMode,
     ) -> Result<InterChannelTx, ProductionBlockProducerError> {
-        if self
-            .terminal_close_funding
-            .contains(&descriptor.source_channel_id)
-        {
-            return Err(ProductionBlockProducerError::WalletAuthorization(
-                "source channel is terminal after close funding".into(),
-            ));
-        }
         verify_inter_channel_descriptor_matches_debit(debit_payload, descriptor).map_err(|e| {
             ProductionBlockProducerError::WalletAuthorization(format!(
                 "descriptor/debit canonical binding failed: {e}"
@@ -819,82 +779,6 @@ impl ProductionBlockProducer {
         Ok(attached_tx)
     }
 
-    /// Admit the canonical N-of-N terminal child whose existing UserTransfer transaction pays
-    /// the complete fund vector to the Manager. No circuit or proof shape is added: this builds
-    /// the same one-active-channel TxV2 witness as an ordinary send.
-    pub fn produce_close_funding_block(
-        &mut self,
-        signed_state: &ChannelState,
-        plan: &CloseFundingPlan,
-        timestamp: u64,
-    ) -> Result<(), ProductionBlockProducerError> {
-        let channel = plan.source_channel_id;
-        if self.terminal_close_funding.contains(&channel) {
-            return Err(ProductionBlockProducerError::WalletAuthorization(
-                "channel already committed terminal close funding".into(),
-            ));
-        }
-        let previous = self.channel_heads.get(&channel).ok_or_else(|| {
-            ProductionBlockProducerError::WalletAuthorization(format!(
-                "channel {} has no registered replay-fence head",
-                channel.as_u64()
-            ))
-        })?;
-        verify_close_funding_proposal(previous, signed_state, plan).map_err(|e| {
-            ProductionBlockProducerError::WalletAuthorization(format!(
-                "close-funding proposal is not canonical: {e}"
-            ))
-        })?;
-        let expected_nonce = match self.accepted_base_nonces.get(&channel) {
-            Some(previous_nonce) => previous_nonce.checked_add(1).ok_or_else(|| {
-                ProductionBlockProducerError::WalletAuthorization(
-                    "base-account send nonce overflow".into(),
-                )
-            })?,
-            None => 0,
-        };
-        if plan.base_nonce != expected_nonce {
-            return Err(ProductionBlockProducerError::WalletAuthorization(format!(
-                "close-funding base nonce is stale or skipped: got {}, expected {expected_nonce}",
-                plan.base_nonce
-            )));
-        }
-        let num_users = get_num_users(1, &self.witness.supported_user_counts).ok_or_else(|| {
-            ProductionBlockProducerError::WalletAuthorization(
-                "producer supports no circuit arity capable of one active channel".into(),
-            )
-        })? as usize;
-        let mut tx_v2_indices = vec![0u64; num_users];
-        let mut tx_v2s = vec![TxV2::default(); num_users];
-        let mut tx_v2_merkle_proofs = vec![plan.tx_v2_merkle_proof.clone(); num_users];
-        tx_v2_indices[0] = channel.as_u64();
-        tx_v2s[0] = plan.tx_v2;
-        tx_v2_merkle_proofs[0] = plan.tx_v2_merkle_proof.clone();
-
-        let mut candidate = self.clone();
-        candidate.produce_cosigned_block(
-            signed_state,
-            &[1],
-            timestamp,
-            plan.tx_tree_root,
-            BlockTxV2Witness {
-                tx_v2_indices,
-                tx_v2s,
-                tx_v2_merkle_proofs,
-                new_member_leaves: None,
-                channel_action_indices: None,
-                channel_actions: None,
-                channel_action_merkle_proofs: None,
-            },
-        )?;
-        candidate
-            .accepted_base_nonces
-            .insert(channel, plan.base_nonce);
-        candidate.terminal_close_funding.insert(channel);
-        *self = candidate;
-        Ok(())
-    }
-
     /// Advance the producer's replay fence across N-of-N authorized channel transitions that do
     /// not create a base-layer block (in-channel sends, refreshes, token registration, and the
     /// two receive/import accounting steps). Without this explicit journaled bridge, the next
@@ -914,11 +798,6 @@ impl ProductionBlockProducer {
             )
         })?;
         let channel = first.channel_id;
-        if self.terminal_close_funding.contains(&channel) {
-            return Err(ProductionBlockProducerError::WalletAuthorization(
-                "channel is terminal after close funding".into(),
-            ));
-        }
         let record = self.channel_records.get(&channel).ok_or_else(|| {
             ProductionBlockProducerError::WalletAuthorization(format!(
                 "channel {} is not registered in this producer",
@@ -954,6 +833,16 @@ impl ProductionBlockProducer {
             if state.prev_digest != previous.digest {
                 return Err(ProductionBlockProducerError::WalletAuthorization(format!(
                     "off-chain state {offset} does not extend the committed head"
+                )));
+            }
+            // SECURITY: the replay-fence head decides which deployment word this channel's next
+            // signing block may seal the chain with (`produce_cosigned_block_with`). A successor
+            // that names another deployment would move that word away from the Rollup's and stall
+            // every later block of every channel.
+            if state.deployment != previous.deployment {
+                return Err(ProductionBlockProducerError::WalletAuthorization(format!(
+                    "off-chain state {offset} names deployment {}, its committed head names {}",
+                    state.deployment, previous.deployment
                 )));
             }
             let expected_epoch = previous.epoch.checked_add(1).ok_or_else(|| {
@@ -1054,11 +943,6 @@ impl ProductionBlockProducer {
         }
 
         let channel = signed_state.channel_id;
-        if self.terminal_close_funding.contains(&channel) {
-            return Err(ProductionBlockProducerError::WalletAuthorization(
-                "channel is terminal after close funding".into(),
-            ));
-        }
         let record = self.channel_records.get(&channel).ok_or_else(|| {
             ProductionBlockProducerError::WalletAuthorization(format!(
                 "channel {} is not registered in this producer",
@@ -1100,6 +984,27 @@ impl ProductionBlockProducer {
             return Err(ProductionBlockProducerError::WalletAuthorization(
                 "co-signed state's balance_state belongs to a different channel".to_string(),
             ));
+        }
+        // SECURITY (hunt-2 T1-7): this block seals the chain with the head's deployment word,
+        // and `IntmaxRollup` seals with its own. A head that names no deployment, or another
+        // one than this channel's committed head, yields a block no validity proof can finalize
+        // on the Rollup this producer serves; journaling it would stall every later block.
+        // (The producer core does not know its Rollup; `BlockProducerService::pin_deployment`
+        // adds the comparison with the configured one.)
+        if signed_state.deployment == Bytes32::default() {
+            return Err(ProductionBlockProducerError::WalletAuthorization(
+                "co-signed state names no deployment".to_string(),
+            ));
+        }
+        if let Some(previous) = self.channel_heads.get(&channel) {
+            if signed_state.deployment != previous.deployment {
+                return Err(ProductionBlockProducerError::WalletAuthorization(format!(
+                    "channel {} state names deployment {}, its committed head names {}",
+                    channel.as_u64(),
+                    signed_state.deployment,
+                    previous.deployment
+                )));
+            }
         }
         if timestamp <= self.last_timestamp() {
             return Err(ProductionBlockProducerError::WalletAuthorization(format!(
@@ -1256,6 +1161,18 @@ impl ProductionBlockProducer {
         Ok(())
     }
 
+    /// The deployment word of every committed channel head (hunt-2 T1-7), for the service's
+    /// startup check that a replayed journal belongs to the Rollup it is now configured for.
+    pub fn channel_head_deployments(&self) -> Vec<(ChannelId, Bytes32)> {
+        let mut heads: Vec<_> = self
+            .channel_heads
+            .iter()
+            .map(|(&channel_id, state)| (channel_id, state.deployment))
+            .collect();
+        heads.sort_by_key(|(channel_id, _)| channel_id.as_u64());
+        heads
+    }
+
     pub fn channel_heads(&self) -> Vec<ProductionChannelHead> {
         let mut heads: Vec<_> = self
             .channel_heads
@@ -1310,6 +1227,24 @@ impl ProductionBlockProducer {
         (index != 0)
             .then(|| self.witness.blocks.get(index).cloned())
             .flatten()
+    }
+
+    /// The head digest that must be posted with block `block_number`
+    /// (`IntmaxRollup.postBlockAndSubmitWithHeads`): `Some(IMCH digest)` of the channel state the
+    /// block's members N-of-N signed for a block that applies a member signature, `None` for a
+    /// block that applies none (it is posted with a zero digest).
+    ///
+    /// SECURITY (Immunefi #104962): the validity circuit seals the chain value of every signing
+    /// block with this digest and `IntmaxRollup` with the digest it is given, so this value, and
+    /// only this value, makes the posted batch finalizable. It is public: it is the keccak of the
+    /// co-signed channel state, never a key or a signature. Once the block is finalized L1
+    /// exposes it through `isFinalizedPostedHead`, which is what lets any member close on this
+    /// head without holding every co-signer's signature.
+    pub fn posted_head_digest(
+        &self,
+        block_number: crate::common::u63::BlockNumber,
+    ) -> Option<crate::ethereum_types::bytes32::Bytes32> {
+        self.witness.posted_head_digest(block_number)
     }
 
     /// Clone the fully replayed public witness history for a wallet-owned balance prover. This is

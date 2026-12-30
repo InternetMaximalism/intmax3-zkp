@@ -83,6 +83,9 @@ pub struct CancelClosePublicInputsTarget {
     pub close_final_state_version: U64Target,
     pub revived_state_version: U64Target,
     pub revived_channel_state_digest: Bytes32Target,
+    /// hunt-2 T1-7: the revived state's deployment word (limbs 29..37). These wires are both
+    /// public inputs and the tail of the revived IMCH preimage.
+    pub deployment: Bytes32Target,
 }
 
 impl CancelClosePublicInputsTarget {
@@ -101,6 +104,7 @@ impl CancelClosePublicInputsTarget {
             close_final_state_version: U64Target::new(builder, true),
             revived_state_version: U64Target::new(builder, true),
             revived_channel_state_digest: Bytes32Target::new(builder, true),
+            deployment: Bytes32Target::new(builder, true),
         }
     }
 
@@ -112,6 +116,7 @@ impl CancelClosePublicInputsTarget {
             self.close_final_state_version.to_vec(),
             self.revived_state_version.to_vec(),
             self.revived_channel_state_digest.to_vec(),
+            self.deployment.to_vec(),
         ]
         .concat();
         debug_assert_eq!(v.len(), CANCEL_CLOSE_PUBLIC_INPUTS_LEN);
@@ -139,6 +144,7 @@ impl CancelClosePublicInputsTarget {
             .set_witness(witness, U64::from(value.revived_state_version));
         self.revived_channel_state_digest
             .set_witness(witness, value.revived_channel_state_digest);
+        self.deployment.set_witness(witness, value.deployment);
     }
 }
 
@@ -364,6 +370,12 @@ where
         //
         // Multi-token (TM-11): the fund segment is the FULL 80-limb `amounts[0..10]` vector,
         // element-identical to the widened native `ChannelState::signing_digest`.
+        //
+        // SECURITY (hunt-2 T1-7): the preimage ends in the deployment word, fed from the
+        // `deployment` PUBLIC-INPUT wires, so the aggregation proof below shows the members
+        // signed a head that names exactly the exposed deployment. L1 compares that word with
+        // its own digest: the cancel that the PoC replayed on a second Rollup has no proof whose
+        // public inputs that Rollup's Manager accepts. Still five keccak blocks (588 bytes).
         let revived_fund_amounts_flat: Vec<Target> = revived_channel_fund_amounts
             .iter()
             .flat_map(|amount| amount.to_vec())
@@ -383,6 +395,7 @@ where
             revived_prev_digest.to_vec(),
             revived_h2_tag.to_vec(),
             public_inputs.revived_state_version.to_vec(),
+            public_inputs.deployment.to_vec(),
         ]
         .concat();
         let revived_state_digest =
@@ -898,6 +911,7 @@ pub mod test_fixture {
             shared_native_nullifier_root: Bytes32::default(),
             unallocated_confirmed_incoming: U256::zero(),
             prev_digest: Bytes32::default(),
+            deployment: crate::common::channel::devnet_deployment(),
             digest: Bytes32::default(),
             member_signatures: vec![MemberSignature {
                 member_slot: 0,
@@ -1009,6 +1023,14 @@ mod tests {
         );
         // member_set_commitment is non-default (filled from member_auth).
         assert_ne!(pis.member_set_commitment, Bytes32::default());
+        // hunt-2 T1-7: the statement names the revived head's deployment in limbs 29..37.
+        assert_eq!(limbs.len(), 37);
+        assert_eq!(pis.deployment, witness.cancel.revived_state.deployment);
+        assert_eq!(pis.deployment, crate::common::channel::devnet_deployment());
+        assert_eq!(
+            &limbs[29..37],
+            &witness.cancel.revived_state.deployment.to_u64_vec()[..]
+        );
     }
 
     #[cfg_attr(debug_assertions, ignore = "run with --release")]
@@ -1076,6 +1098,7 @@ mod tests {
             close_final_state_version: close.final_state_version,
             revived_state_version: revived.balance_state.state_version,
             revived_channel_state_digest: revived.signing_digest(),
+            deployment: revived.deployment,
         };
         let pw = fx.cancel_circuit.fill_witness(&pis, &witness);
         let proof = pw.and_then(|w| {
@@ -1089,6 +1112,51 @@ mod tests {
             "in-circuit era fence (revived.close_freeze_nonce + 1 == close.close_freeze_nonce) \
              must reject a cross-era revived state"
         );
+    }
+
+    /// hunt-2 T1-7: the `deployment` public input is the tail of the revived IMCH preimage. A
+    /// prover that keeps the members' signed head (and their aggregation proof) but exposes
+    /// ANOTHER deployment word — what it would need for the statement to pass on a second
+    /// Rollup — changes the recomputed digest, which then is neither the exposed digest nor
+    /// the aggregation's message. Exposing no word (zero) fails the same way.
+    #[cfg_attr(debug_assertions, ignore = "run with --release")]
+    #[test]
+    fn cancel_close_circuit_rejects_a_deployment_the_members_did_not_sign() {
+        let fx = fixture();
+        let witness = build_full_witness();
+        let mut honest = witness.cancel.to_public_inputs().unwrap();
+        honest.member_set_commitment = super::member_set_commitment_for_auth(&witness.member_auth);
+        assert_eq!(
+            honest.deployment,
+            crate::common::channel::devnet_deployment(),
+            "the fixture head names the devnet deployment"
+        );
+        assert_eq!(honest.deployment, witness.cancel.revived_state.deployment);
+        let other = crate::common::channel::deployment_digest(
+            1,
+            crate::ethereum_types::address::Address::from_u32_slice(&[0x1111_1111; 5]).unwrap(),
+        );
+        for foreign in [other, Bytes32::default()] {
+            let pis = CancelClosePublicInputs {
+                deployment: foreign,
+                ..honest.clone()
+            };
+            let proof = fx
+                .cancel_circuit
+                .fill_witness(&pis, &witness)
+                .and_then(|w| {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        fx.cancel_circuit.data.prove(w)
+                    }))
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("witness generation panicked")))
+                    .map_err(|e| super::CancelCloseCircuitError::FailedToProve(e.to_string()))
+                });
+            assert!(
+                proof.is_err(),
+                "a cancel statement must not name deployment {foreign} for a head signed for {}",
+                honest.deployment
+            );
+        }
     }
 
     #[cfg_attr(debug_assertions, ignore = "run with --release")]
