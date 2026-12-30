@@ -332,8 +332,7 @@ pub(crate) fn decode_signed_transaction(
 
 pub(crate) fn same_hex(left: &str, right: &str) -> bool {
     left.trim_start_matches("0x")
-        .trim_start_matches("0X")
-        .eq_ignore_ascii_case(right.trim_start_matches("0x").trim_start_matches("0X"))
+        .eq_ignore_ascii_case(right.trim_start_matches("0x"))
 }
 
 pub(crate) fn selector(signature: &str) -> String {
@@ -1352,9 +1351,11 @@ pub(crate) fn value_uint256(value: &Value, what: &str) -> std::result::Result<Bi
     Ok(quantity)
 }
 
-/// Creates `path` if needed, requires a directory, repairs group/other permission bits to 0700
-/// and returns the canonical path. With `resolve_symlink` a symlinked `path` is resolved first and
-/// the checks apply to its target; without it a symlinked `path` is refused.
+/// Creates `path` if needed, requires a directory, sets its permissions to 0700 and returns the
+/// canonical path. The chmod is unconditional: it fails on a directory another user owns, so a
+/// foreign-owned directory is refused even when its mode already hides it from group and other.
+/// With `resolve_symlink` a symlinked `path` is resolved first and the checks apply to its target;
+/// without it a symlinked `path` is refused.
 pub(crate) fn ensure_private_directory(path: &Path, resolve_symlink: bool) -> Result<PathBuf> {
     fs::create_dir_all(path)
         .map_err(|error| L1ToolError::Journal(format!("create {}: {error}", path.display())))?;
@@ -1372,14 +1373,12 @@ pub(crate) fn ensure_private_directory(path: &Path, resolve_symlink: bool) -> Re
         )));
     }
     #[cfg(unix)]
-    if metadata.permissions().mode() & 0o077 != 0 {
-        fs::set_permissions(&canonical, fs::Permissions::from_mode(0o700)).map_err(|error| {
-            L1ToolError::Journal(format!(
-                "repair {} permissions to 0700: {error}",
-                canonical.display()
-            ))
-        })?;
-    }
+    fs::set_permissions(&canonical, fs::Permissions::from_mode(0o700)).map_err(|error| {
+        L1ToolError::Journal(format!(
+            "set {} permissions to 0700: {error}",
+            canonical.display()
+        ))
+    })?;
     Ok(canonical)
 }
 

@@ -174,6 +174,18 @@ jobs:
           done
           echo "preflight ok"
 
+      # A step that dies with exit code 143 and no test output leaves no evidence of why. Sample
+      # the machine's memory for the whole job so the final step can say whether a kill was the
+      # runner running out of memory (the suites below peak well above 16 GB RSS on a 48 GB host).
+      - name: Start the memory sampler
+        run: |
+          nohup bash -c 'while true; do
+            printf "%s " "$(date -u +%H:%M:%S)"
+            free -m | awk "/^Mem:/{printf \"used=%d avail=%d \", \$3, \$7} /^Swap:/{printf \"swap=%d \", \$3}"
+            ps -eo rss=,comm= --sort=-rss | head -1 | awk "{printf \"top=%s:%dMiB\\n\", \$2, \$1/1024}"
+            sleep 15
+          done' > "$RUNNER_TEMP/memory.log" 2>&1 &
+
       - name: Build the heavy suites
         run: |
           cargo test --release --locked --no-run \
@@ -278,6 +290,16 @@ jobs:
       - name: cargo test --lib (opt-in; runtime unmeasured)
         if: ${{ github.event.inputs.include_lib_suite == 'true' }}
         run: .github/ci/rust-test-guard.sh 400 0 -- cargo test --release --locked --lib
+
+      - name: Memory report (always)
+        if: always()
+        run: |
+          log="$RUNNER_TEMP/memory.log"
+          test -s "$log" || { echo "no memory samples"; exit 0; }
+          echo "samples: $(wc -l < "$log")"
+          echo "lowest available memory:"; sort -t= -k3 -n "$log" | head -3
+          echo "last samples:"; tail -5 "$log"
+          echo "kernel OOM lines:"; sudo dmesg 2>/dev/null | grep -iE 'out of memory|oom-kill|killed process' | tail -10 || true
 
       - name: Assert the run did not modify the tree
         # The CLI E2Es stage fixtures into contracts/test/data/ and are expected to restore them
