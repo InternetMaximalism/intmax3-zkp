@@ -126,7 +126,9 @@ jobs:
       - name: Preflight — tools, fixtures, ports
         run: |
           set -euo pipefail
-          for t in anvil forge cast; do
+          # node: close_lifecycle_cli_e2e and itx_faucet_cli_e2e drive the resident block producer
+          # through tests/*_stack/*.js (Node built-ins only, no npm install).
+          for t in anvil forge cast node; do
             command -v "$t" >/dev/null || { echo "::error::$t not on PATH — every heavy test would self-skip and pass"; exit 1; }
           done
           # Full proofs whose absence makes close_lifecycle_cli_e2e and two_token_cli_e2e return

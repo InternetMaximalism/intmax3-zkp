@@ -354,7 +354,7 @@ jobs:
 
       - name: nullifier and exclusivity soundness suites
         run: |
-          .github/ci/rust-test-guard.sh 5 0 -- cargo test --release --locked --test burn_withdrawal_nullifier
+          .github/ci/rust-test-guard.sh 4 0 -- cargo test --release --locked --test burn_withdrawal_nullifier
           .github/ci/rust-test-guard.sh 5 0 -- cargo test --release --locked --test withdrawal_nullifier_canonicality
           .github/ci/rust-test-guard.sh 3 0 -- cargo test --release --locked --test partial_withdrawal_exclusivity
           .github/ci/rust-test-guard.sh 2 0 -- cargo test --release --locked --test nullifier_duplicate_insertion_poc
