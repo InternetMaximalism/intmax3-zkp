@@ -239,13 +239,37 @@ jobs:
       # the `#[ignore]` attribute is ever removed, `passed` drops to 0 here and the step fails —
       # which is the correct signal, not a silent no-op.
       - name: close_lifecycle_cli_e2e — THE live close-lifecycle verification point [anvil 8554]
-        run: .github/ci/rust-test-guard.sh 1 0 -- cargo test --release --locked --test close_lifecycle_cli_e2e -- --ignored
+        # The memory samples are streamed into this step's own log: when the runner is torn down
+        # mid-step, the always-run report below never executes, and the last samples before the
+        # kill are the only evidence left.
+        run: |
+          tail -n 0 -F "$RUNNER_TEMP/memory.log" & tailer=$!
+          rc=0
+          .github/ci/rust-test-guard.sh 1 0 -- cargo test --release --locked --test close_lifecycle_cli_e2e -- --ignored || rc=$?
+          kill "$tailer" 2>/dev/null || true
+          exit "$rc"
 
       - name: two_token_cli_e2e [anvil 8557]
-        run: .github/ci/rust-test-guard.sh 1 0 -- cargo test --release --locked --test two_token_cli_e2e -- --ignored
+        # The memory samples are streamed into this step's own log: when the runner is torn down
+        # mid-step, the always-run report below never executes, and the last samples before the
+        # kill are the only evidence left.
+        run: |
+          tail -n 0 -F "$RUNNER_TEMP/memory.log" & tailer=$!
+          rc=0
+          .github/ci/rust-test-guard.sh 1 0 -- cargo test --release --locked --test two_token_cli_e2e -- --ignored || rc=$?
+          kill "$tailer" 2>/dev/null || true
+          exit "$rc"
 
       - name: itx_faucet_cli_e2e [anvil 8559]
-        run: .github/ci/rust-test-guard.sh 1 0 -- cargo test --release --locked --test itx_faucet_cli_e2e -- --ignored
+        # The memory samples are streamed into this step's own log: when the runner is torn down
+        # mid-step, the always-run report below never executes, and the last samples before the
+        # kill are the only evidence left.
+        run: |
+          tail -n 0 -F "$RUNNER_TEMP/memory.log" & tailer=$!
+          rc=0
+          .github/ci/rust-test-guard.sh 1 0 -- cargo test --release --locked --test itx_faucet_cli_e2e -- --ignored || rc=$?
+          kill "$tailer" 2>/dev/null || true
+          exit "$rc"
 
       # ── Moved from ci.yml on 2026-11-27 (the PR job hit its 60-minute limit with them). ───────
       #
