@@ -262,43 +262,6 @@ jobs:
         # a pass here as evidence that IntmaxRollup is deployable.
         run: .github/ci/rust-test-guard.sh 1 0 -- cargo test --release --locked --test partial_withdrawal_e2e
 
-      # ── The three `#[ignore]`d CLI lifecycles. ────────────────────────────────────────────────
-      # `--ignored` runs ONLY the ignored tests, so the guard expects 0 ignored and N passed. If
-      # the `#[ignore]` attribute is ever removed, `passed` drops to 0 here and the step fails —
-      # which is the correct signal, not a silent no-op.
-      - name: close_lifecycle_cli_e2e — THE live close-lifecycle verification point [anvil 8554]
-        # The memory samples are streamed into this step's own log: when the runner is torn down
-        # mid-step, the always-run report below never executes, and the last samples before the
-        # kill are the only evidence left.
-        run: |
-          tail -n 0 -F "$RUNNER_TEMP/memory.log" & tailer=$!
-          rc=0
-          .github/ci/rust-test-guard.sh 1 0 -- cargo test --release --locked --test close_lifecycle_cli_e2e -- --ignored || rc=$?
-          kill "$tailer" 2>/dev/null || true
-          exit "$rc"
-
-      - name: two_token_cli_e2e [anvil 8557]
-        # The memory samples are streamed into this step's own log: when the runner is torn down
-        # mid-step, the always-run report below never executes, and the last samples before the
-        # kill are the only evidence left.
-        run: |
-          tail -n 0 -F "$RUNNER_TEMP/memory.log" & tailer=$!
-          rc=0
-          .github/ci/rust-test-guard.sh 1 0 -- cargo test --release --locked --test two_token_cli_e2e -- --ignored || rc=$?
-          kill "$tailer" 2>/dev/null || true
-          exit "$rc"
-
-      - name: itx_faucet_cli_e2e [anvil 8559]
-        # The memory samples are streamed into this step's own log: when the runner is torn down
-        # mid-step, the always-run report below never executes, and the last samples before the
-        # kill are the only evidence left.
-        run: |
-          tail -n 0 -F "$RUNNER_TEMP/memory.log" & tailer=$!
-          rc=0
-          .github/ci/rust-test-guard.sh 1 0 -- cargo test --release --locked --test itx_faucet_cli_e2e -- --ignored || rc=$?
-          kill "$tailer" 2>/dev/null || true
-          exit "$rc"
-
       # ── Moved from ci.yml on 2026-11-27 (the PR job hit its 60-minute limit with them). ───────
       #
       # `mle_onchain_e2e` proves a validity proof end to end: prove -> 2x WrapperCircuit -> MLE ->
@@ -342,6 +305,49 @@ jobs:
       - name: cargo test --lib (opt-in; runtime unmeasured)
         if: ${{ github.event.inputs.include_lib_suite == 'true' }}
         run: .github/ci/rust-test-guard.sh 400 0 -- cargo test --release --locked --lib
+
+      # ── The three `#[ignore]`d CLI lifecycles. ────────────────────────────────────────────────
+      # `--ignored` runs ONLY the ignored tests, so the guard expects 0 ignored and N passed. If
+      # the `#[ignore]` attribute is ever removed, `passed` drops to 0 here and the step fails —
+      # which is the correct signal, not a silent no-op.
+      # ORDER: these three run LAST, smallest first. They are the suites a 16 GB hosted runner cannot
+      # hold: close_lifecycle_cli_e2e ended run 52797695450 with exit code 143 at 156 MiB available,
+      # and with 24 GB of swap added the runner itself stopped answering an hour into the same step
+      # (run 52815656144, "lost communication", no log kept). The suites above must get their
+      # verdict before these can take the runner down. Peak RSS on a 48 GB host: itx_faucet 20.0 GB, two_token 22.4 GB,
+      # close_lifecycle 27.8 GB.
+      - name: itx_faucet_cli_e2e [anvil 8559]
+        # The memory samples are streamed into this step's own log: when the runner is torn down
+        # mid-step, the always-run report below never executes, and the last samples before the
+        # kill are the only evidence left.
+        run: |
+          tail -n 0 -F "$RUNNER_TEMP/memory.log" & tailer=$!
+          rc=0
+          .github/ci/rust-test-guard.sh 1 0 -- cargo test --release --locked --test itx_faucet_cli_e2e -- --ignored || rc=$?
+          kill "$tailer" 2>/dev/null || true
+          exit "$rc"
+
+      - name: two_token_cli_e2e [anvil 8557]
+        # The memory samples are streamed into this step's own log: when the runner is torn down
+        # mid-step, the always-run report below never executes, and the last samples before the
+        # kill are the only evidence left.
+        run: |
+          tail -n 0 -F "$RUNNER_TEMP/memory.log" & tailer=$!
+          rc=0
+          .github/ci/rust-test-guard.sh 1 0 -- cargo test --release --locked --test two_token_cli_e2e -- --ignored || rc=$?
+          kill "$tailer" 2>/dev/null || true
+          exit "$rc"
+
+      - name: close_lifecycle_cli_e2e — THE live close-lifecycle verification point [anvil 8554]
+        # The memory samples are streamed into this step's own log: when the runner is torn down
+        # mid-step, the always-run report below never executes, and the last samples before the
+        # kill are the only evidence left.
+        run: |
+          tail -n 0 -F "$RUNNER_TEMP/memory.log" & tailer=$!
+          rc=0
+          .github/ci/rust-test-guard.sh 1 0 -- cargo test --release --locked --test close_lifecycle_cli_e2e -- --ignored || rc=$?
+          kill "$tailer" 2>/dev/null || true
+          exit "$rc"
 
       - name: Memory report (always)
         if: always()
