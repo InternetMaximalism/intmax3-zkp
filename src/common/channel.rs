@@ -1117,6 +1117,18 @@ impl InterChannelTx {
                 "receiver_deltas must contain exactly one receiver (detail2 §A-2)".to_string(),
             )
         })?;
+        // SECURITY (Immunefi #107669): `RegevCiphertext::digest` asserts canonicality, so validate
+        // both ciphertexts before hashing rather than aborting on a peer-supplied coefficient >= q.
+        self.sender_delta_ct.validate().map_err(|err| {
+            ChannelError::InvalidInterChannelTx(format!(
+                "sender_delta_ct is not canonical: {err}"
+            ))
+        })?;
+        receiver.amount.validate().map_err(|err| {
+            ChannelError::InvalidInterChannelTx(format!(
+                "receiver delta ciphertext is not canonical: {err}"
+            ))
+        })?;
         Ok(tx_leaf_hash(
             self.source_pk_g,
             self.sender_delta_ct.digest(),

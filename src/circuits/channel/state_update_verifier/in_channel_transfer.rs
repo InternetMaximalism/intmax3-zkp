@@ -72,6 +72,16 @@ impl InChannelTransferUpdateWitness {
                 "channel_tx sender hash-sig proof must not be empty".to_string(),
             ));
         }
+        // SECURITY (Immunefi #107669, #108002): validate canonicality BEFORE `signing_digest`
+        // hashes `enc_amount` (avoiding a panic in `RegevCiphertext::digest` on coefficients >= q)
+        // and apply the same key-independent screen enforced by the wallet send gates and the
+        // inter-channel verifiers.
+        self.channel_tx
+            .enc_amount
+            .reject_key_independent()
+            .map_err(|err| {
+                ChannelStateUpdateError::InvalidCiphertextTransition(format!("enc_amount: {err}"))
+            })?;
         let tx_digest = ChannelTx::signing_digest(
             self.prev_state.channel_id,
             self.prev_state.digest,
