@@ -21,7 +21,7 @@ into one row and named `op[a..b)`), with:
 
 | column | meaning |
 | --- | --- |
-| `op` | the Lean constructor, as spelled in the model |
+| `op` | the Lean constructor the row is meant to cover. The label is written by hand in the Rust test; it is not read from the model |
 | `source` | the Rust line the Lean docstring cites |
 | `kind` | which part of `holds` this row checks |
 | `verdict` | `ok` / `MISMATCH` / `not-static` / `trivial` / `mutation` / `not-injectable` |
@@ -47,14 +47,30 @@ An op may occupy several rows when its `holds` has both a structural and a non-s
 
 ### `verdict`
 
-* `ok` — the check ran against the built circuit and passed.
-* `MISMATCH` — the Lean `holds` claim does NOT hold in the built circuit. The generating test
-  fails on any such row; a table on disk should never contain one.
+* `ok` — the check written in the Rust test ran against the built circuit and passed.
+* `MISMATCH` — that check failed: the built circuit does not satisfy the claim as the Rust test
+  encodes it. The generating test fails on any such row; a table on disk should never contain one.
 * `not-static` — the claim is arithmetic or gadget semantics, invisible to the copy-constraint
   partition. It stays in the per-primitive premise.
 * `trivial` — the Lean `holds` is `True` (config choice, struct literal, profiling read).
 * `mutation` — covered by a proving test that violates exactly this claim; the `detail` names it.
 * `not-injectable` — the violation cannot be expressed through the circuit's public witness API.
+
+### What a verdict does not compare
+
+The generator does not read the Lean files. Each row's label, kind and boolean come from a
+`table.check(op, source, kind, holds, detail)` call in the Rust test
+([`src/faithfulness.rs`](../../../../src/faithfulness.rs), `EvidenceTable::check`), and the value
+it checks is usually a Rust constant, for example `BALANCE_SLOT_TREE_HEIGHT + 1`. So `ok` means
+the built circuit agrees with the claim as the test encodes it. If a source change and the matching
+test change land together, the row stays `ok`, and a re-bless records it, whether or not the Lean
+op was updated too. Agreement between a row and the Lean `holds` it names is a separate review step.
+
+The `.ops` expectation keeps only sorted `(op, kind, verdict)` lines, so it does not record the
+order of builder calls. Apart from numbers a few labels carry (such as `register 58`), widths and
+constants appear only in the `.tsv` `detail` text. A `constant` row such as
+`compareActive1025` checks that the comparison output is pinned to 1, not the bound it compares
+against.
 
 ### `CloseAssetBacking`
 
