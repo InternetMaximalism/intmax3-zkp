@@ -461,6 +461,41 @@ fn state_linkage_refuses_a_non_canonical_successor_instead_of_aborting() {
     }
 }
 
+/// Immunefi #107669, in-channel tx leg: `InChannelTransferUpdateWitness::verify` hashes
+/// `channel_tx.enc_amount` into the signing digest. A non-canonical coefficient (>= q) must
+/// return an error instead of aborting inside `RegevCiphertext::digest`.
+#[test]
+fn in_channel_transfer_refuses_non_canonical_enc_amount_instead_of_aborting() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    let mut fixture = in_channel_fixture();
+    fixture.witness.channel_tx.enc_amount.c1[0] = crate::regev::REGEV_Q;
+    match catch_unwind(AssertUnwindSafe(|| fixture.witness.verify(&VERIFIER))) {
+        Ok(Err(ChannelStateUpdateError::InvalidCiphertextTransition(reason))) => {
+            assert!(reason.contains("non-canonical"), "{reason}");
+        }
+        Ok(other) => panic!("expected InvalidCiphertextTransition, got {other:?}"),
+        Err(_) => panic!("non-canonical enc_amount must return Err, not abort"),
+    }
+}
+
+/// Immunefi #108002, bare native verifier leg: `InChannelTransferUpdateWitness::verify` screens
+/// `channel_tx.enc_amount` for key independence, matching the wallet send gates and the
+/// inter-channel verifiers.
+#[test]
+fn in_channel_transfer_refuses_key_independent_enc_amount() {
+    let mut fixture = in_channel_fixture();
+    let mut key_independent = RegevCiphertext::padding();
+    key_independent.c1[0] = 1;
+    key_independent.c2[0] = crate::regev::REGEV_Q / 2;
+    fixture.witness.channel_tx.enc_amount = key_independent;
+    match fixture.witness.verify(&VERIFIER) {
+        Err(ChannelStateUpdateError::InvalidCiphertextTransition(reason)) => {
+            assert!(reason.contains("key-independent"), "{reason}");
+        }
+        other => panic!("expected key-independent refusal, got {other:?}"),
+    }
+}
+
 #[test]
 fn in_channel_transfer_rejects_nonzero_h2_tag() {
     let mut fixture = in_channel_fixture();

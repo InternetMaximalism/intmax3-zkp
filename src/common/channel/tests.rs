@@ -977,6 +977,45 @@ fn inter_channel_tx_leaf_hash_requires_a_receiver() {
     ));
 }
 
+/// Immunefi #107669: `tx_leaf_hash` / `compute_tx_hash` must reject non-canonical ciphertexts
+/// with an error instead of panicking inside `RegevCiphertext::digest`.
+#[test]
+fn inter_channel_tx_leaf_hash_refuses_non_canonical_ciphertexts_instead_of_aborting() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    let state = sample_state();
+    let tx = sample_inter_channel_tx(&state);
+
+    let mut bad_sender = tx.clone();
+    bad_sender.sender_delta_ct.c1[0] = crate::regev::REGEV_Q;
+    for res in [
+        catch_unwind(AssertUnwindSafe(|| bad_sender.tx_leaf_hash())),
+        catch_unwind(AssertUnwindSafe(|| bad_sender.compute_tx_hash())),
+    ] {
+        match res {
+            Ok(Err(ChannelError::InvalidInterChannelTx(reason))) => {
+                assert!(reason.contains("not canonical"), "{reason}");
+            }
+            Ok(other) => panic!("expected InvalidInterChannelTx, got {other:?}"),
+            Err(_) => panic!("non-canonical sender_delta_ct must return Err, not abort"),
+        }
+    }
+
+    let mut bad_receiver = tx.clone();
+    bad_receiver.receiver_deltas[0].amount.c2[0] = crate::regev::REGEV_Q;
+    for res in [
+        catch_unwind(AssertUnwindSafe(|| bad_receiver.tx_leaf_hash())),
+        catch_unwind(AssertUnwindSafe(|| bad_receiver.compute_tx_hash())),
+    ] {
+        match res {
+            Ok(Err(ChannelError::InvalidInterChannelTx(reason))) => {
+                assert!(reason.contains("not canonical"), "{reason}");
+            }
+            Ok(other) => panic!("expected InvalidInterChannelTx, got {other:?}"),
+            Err(_) => panic!("non-canonical receiver delta must return Err, not abort"),
+        }
+    }
+}
+
 #[test]
 fn channel_tx_signing_digest_binds_all_components_except_zkp() {
     let state = sample_state();
